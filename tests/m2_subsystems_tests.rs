@@ -98,6 +98,8 @@ async fn skills_manager_discovers_loads_unloads_and_preserves_softened_prompt() 
     .unwrap();
 
     std::env::set_var("SUPERGRAVITY_HOME_DIR", &home_dir);
+    // Isolate from repo-bundled skills so this test only sees its own fixture.
+    std::env::set_var("SUPERGRAVITY_OFFLINE_NO_DISCOVER", "1");
     let config = ConfigManager::new_with_path(&cfg_path).await.unwrap();
     config
         .update(|c| {
@@ -130,6 +132,9 @@ async fn skills_manager_discovers_loads_unloads_and_preserves_softened_prompt() 
 
     let reloaded = sm.load_skill(&skills[0].id).await.unwrap();
     assert!(reloaded.loaded);
+
+    std::env::remove_var("SUPERGRAVITY_HOME_DIR");
+    std::env::remove_var("SUPERGRAVITY_OFFLINE_NO_DISCOVER");
 }
 
 #[tokio::test]

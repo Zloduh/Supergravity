@@ -77,33 +77,82 @@ impl SkillManager {
     /// Copy bundled default builtin skills from resources/ to ~/.supergravity/builtin/skills/
     /// so new users get them automatically on first launch.
     async fn copy_default_builtin_skills(&self) -> Result<()> {
-        // Skip when running under a custom home dir (tests, CI, portable installs)
-        if std::env::var_os("SUPERGRAVITY_HOME_DIR").is_some() {
+        // Respect offline/no-discover mode for tests
+        if std::env::var_os("SUPERGRAVITY_OFFLINE_NO_DISCOVER").is_some() {
             return Ok(());
         }
 
-        let home = Self::home_dir();
-        let dest_dir = home.join(".supergravity").join("builtin").join("skills");
+        let bundled_dir = match Self::bundled_skills_dir() {
+            Some(dir) => dir,
+            None => {
+                tracing::warn!(
+                    "Bundled builtin-skills resource directory not found; skipping skill seeding"
+                );
+                return Ok(());
+            }
+        };
+
+        let dest_dir = Self::home_dir()
+            .join(".supergravity")
+            .join("builtin")
+            .join("skills");
         std::fs::create_dir_all(&dest_dir)?;
 
-        let default_skills: &[(&str, &[u8])] = &[
-            (
-                "supergravity-expert/SKILL.md",
-                include_bytes!("../../resources/builtin-skills/supergravity-expert/SKILL.md"),
-            ),
-        ];
+        let mut subdirs: Vec<PathBuf> = std::fs::read_dir(&bundled_dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort();
 
-        for (rel_path, content) in default_skills {
-            let dest = dest_dir.join(rel_path);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            if !dest.exists() {
-                std::fs::write(dest, content)?;
+        let mut seeded = 0usize;
+        for subdir in subdirs {
+            let manifest_name = ["SKILL.md", "skill.json", "skill.yaml", "skill.yml"]
+                .iter()
+                .copied()
+                .find(|name| subdir.join(name).is_file());
+            let Some(manifest_name) = manifest_name else { continue };
+
+            let Some(name) = subdir.file_name() else {
+                continue;
+            };
+            let dest = dest_dir.join(name);
+            // Copy-if-missing: only seed when the dest manifest does not exist yet
+            if !dest.join(manifest_name).exists() {
+                Self::copy_dir_all(&subdir, &dest)?;
+                seeded += 1;
             }
         }
 
+        tracing::info!(
+            seeded,
+            dest = %dest_dir.display(),
+            "Seeded bundled builtin skills"
+        );
         Ok(())
+    }
+
+    /// Locate the bundled builtin-skills resource directory.
+    /// Candidates, first existing wins:
+    ///   1. dev:            <cwd>/resources/builtin-skills
+    ///   2. packaged macOS: <exe>/../../Resources/builtin-skills   (Contents/MacOS -> Contents/Resources)
+    ///   3. generic:        <exe>/../resources/builtin-skills      (linux/windows layouts)
+    fn bundled_skills_dir() -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("resources").join("builtin-skills"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_parent) = exe.parent() {
+                if let Some(grandparent) = exe_parent.parent() {
+                    candidates.push(grandparent.join("Resources").join("builtin-skills"));
+                }
+                candidates.push(exe_parent.join("resources").join("builtin-skills"));
+            }
+        }
+
+        candidates.into_iter().find(|p| p.is_dir())
     }
 
     pub async fn list_skills(&self, source: Option<&str>, skill_type: Option<&str>) -> Vec<Skill> {
@@ -399,35 +448,6 @@ impl SkillManager {
         }
     }
 
-    /// Copy bundled builtin skills from resources to user config directory on first run
-    async fn ensure_builtin_skills(home: &Path) -> Result<()> {
-        // Respect offline/no-discover mode for tests
-        if std::env::var("SUPERGRAVITY_OFFLINE_NO_DISCOVER").is_ok() {
-            return Ok(());
-        }
-
-        let target_dir = home.join(".supergravity").join("builtin").join("skills");
-        if target_dir.exists() {
-            return Ok(());
-        }
-
-        // Try to find bundled skills in the app resources
-        let resource_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-            .map(|p| p.join("resources").join("builtin-skills"));
-
-        if let Some(src_dir) = resource_dir {
-            if src_dir.exists() {
-                std::fs::create_dir_all(&target_dir)?;
-                Self::copy_dir_all(&src_dir, &target_dir)?;
-            }
-        }
-
-        Ok(())
-    }
-
     fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
         if !dst.exists() {
             std::fs::create_dir_all(dst)?;
@@ -448,9 +468,6 @@ impl SkillManager {
     async fn discover_skills(&self) -> Result<()> {
         let skills_config = self.config.get_skills_config().await;
         let home = Self::home_dir();
-
-        // Ensure bundled builtin skills are copied to user config on first run
-        Self::ensure_builtin_skills(&home).await?;
 
         // Include configured directories + builtin_skills_path + canonical directories
         let mut patterns = skills_config.directories.clone();
