@@ -57,6 +57,10 @@ pub struct LLMModel {
     pub capabilities: Option<serde_json::Value>,
     #[serde(default)]
     pub meta: Option<serde_json::Value>,
+    /// Top-level architecture block reported by some servers (e.g. basalt /
+    /// llama-swap): { input_modalities: ["text", "image", ...], output_modalities: [...] }.
+    #[serde(default)]
+    pub architecture: Option<serde_json::Value>,
 }
 
 fn default_true() -> bool {
@@ -419,6 +423,7 @@ impl LLMProviderManager {
             capabilities: None,
             owned_by: Some(config.provider_type.to_string()),
             meta: None,
+            architecture: None,
         }).collect();
 
         LLMProvider {
@@ -646,6 +651,28 @@ impl LLMProviderManager {
             if let Some(caps) = m.capabilities.as_ref().and_then(|c| c.as_object()) {
                 if let Some(v) = caps.get("vision").and_then(|v| v.as_bool()) {
                     m.supports_vision = v;
+                }
+            }
+            // Fall back to architecture.input_modalities (e.g. llama-swap / basalt
+            // servers report ["text", "image", "video"] instead of a capabilities
+            // flag). Some servers put `architecture` at the top level of the model
+            // object (sibling of `meta`), others nest it inside `meta`.
+            if !m.supports_vision {
+                let modalities = m
+                    .architecture
+                    .as_ref()
+                    .and_then(|arch| arch.get("input_modalities"))
+                    .or_else(|| {
+                        m.meta
+                            .as_ref()
+                            .and_then(|meta| meta.get("architecture"))
+                            .and_then(|arch| arch.get("input_modalities"))
+                    })
+                    .and_then(|v| v.as_array());
+                if let Some(modalities) = modalities {
+                    if modalities.iter().any(|v| v.as_str() == Some("image")) {
+                        m.supports_vision = true;
+                    }
                 }
             }
         }
@@ -1203,6 +1230,54 @@ mod tests {
             ProviderStatus::Error(_) => {}
             other => panic!("expected Error status, got {:?}", other),
         }
+    }
+
+    #[tokio::test]
+    async fn refresh_provider_models_detects_vision_from_input_modalities() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1. test_provider during add_provider + 2. refresh_provider_models
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut sock).await;
+                assert!(req.contains("GET /v1/models"));
+                // Real basalt/llama-swap payload shape: `architecture` is a
+                // top-level sibling of `meta`, not nested inside it.
+                let body = r#"{"object":"list","data":[{"id":"vision-model","object":"model","created":1700000000,"owned_by":"basalt","status":"ready","asleep":false,"meta":{"n_ctx":98304},"architecture":{"input_modalities":["text","image","video"],"output_modalities":["text"]}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = ConfigManager::new_with_path(tmp.path().join("cfg.toml")).await.unwrap();
+        let mgr = LLMProviderManager::new_offline(cfg).await.unwrap();
+
+        mgr.add_provider(LLMProviderConfig {
+            id: "mock".to_string(),
+            name: "Mock".to_string(),
+            provider_type: LLMProviderType::Custom,
+            base_url: format!("http://{}/v1", addr),
+            api_key: None,
+            models: vec![],
+            enabled: true,
+            headers: None,
+        })
+        .await
+        .unwrap();
+
+        mgr.refresh_provider_models("mock").await.unwrap();
+        let models = mgr.list_models(Some("mock")).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert!(models[0].supports_vision);
+
+        server.await.unwrap();
     }
 
     #[tokio::test]
