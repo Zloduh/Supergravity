@@ -44,7 +44,7 @@
       "icons/icon.ico"
     ],
     "resources": [
-      "resources/builtin_skills/**/*",
+      "resources/builtin-skills/**/*",
       "resources/plugins/**/*"
     ],
     "externalBin": [],

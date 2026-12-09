@@ -407,70 +407,12 @@ impl Default for SkillsConfig {
         let home = directories::BaseDirs::new()
             .map(|b| b.home_dir().to_path_buf())
             .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_string())));
-        let mut directories = vec![
+        let directories = vec![
             home.join(".supergravity").join("builtin").join("skills").to_string_lossy().to_string(),
             home.join(".supergravity").join("plugins").join("*").join("skills").to_string_lossy().to_string(),
             home.join(".supergravity").join("skills").to_string_lossy().to_string(),
             home.join(".agents").join("skills").to_string_lossy().to_string(),
         ];
-
-        // Bundle builtin skills and plugins with the app so they are always
-        // available, whether running from source or installed. Resolve relative
-        // to the executable (production) or current working directory (dev).
-        let bundled_candidates: Vec<PathBuf> = vec![
-            std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
-                .unwrap_or_default()
-                .join("resources")
-                .join("builtin_skills"),
-            std::env::current_dir()
-                .unwrap_or_default()
-                .join("resources")
-                .join("builtin_skills"),
-        ];
-        for candidate in bundled_candidates {
-            if candidate.is_dir()
-                && !directories.iter().any(|d| *d == candidate.to_string_lossy())
-            {
-                directories.push(candidate.to_string_lossy().to_string());
-            }
-        }
-
-        // Plugin skills use a glob pattern (plugins/*/skills) so each plugin's
-        // skills subdirectory is discovered individually.
-        let plugin_globs: Vec<PathBuf> = vec![
-            std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
-                .unwrap_or_default()
-                .join("resources")
-                .join("plugins")
-                .join("*")
-                .join("skills"),
-            std::env::current_dir()
-                .unwrap_or_default()
-                .join("resources")
-                .join("plugins")
-                .join("*")
-                .join("skills"),
-        ];
-        for pattern in plugin_globs {
-            let pattern_str = pattern.to_string_lossy().to_string();
-            if glob::glob(&pattern_str)
-                .ok()
-                .and_then(|paths| {
-                    paths
-                        .filter_map(|p| p.ok())
-                        .find(|p| p.is_dir())
-                        .map(|_| ())
-                })
-                .is_some()
-                && !directories.iter().any(|d| *d == pattern_str)
-            {
-                directories.push(pattern_str);
-            }
-        }
 
         Self {
             directories,
