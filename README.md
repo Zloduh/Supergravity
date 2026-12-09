@@ -49,8 +49,6 @@ The composer shows **live model state, tokens/sec and context fill**, so you alw
 
 ### Everything the agent touched, in one pane
 
-<img src="docs/screenshots/aux-pane.png" alt="Auxiliary pane with Artifacts, Diffs, Subagents, Tasks, Terminal and Workspace Files tabs" width="900">
-
 The **Auxiliary Pane** keeps chat clean while the work stays inspectable:
 
 | Tab | What you get |
