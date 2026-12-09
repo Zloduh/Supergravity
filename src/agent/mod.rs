@@ -29,6 +29,8 @@ use crate::skills::SkillManager;
 use crate::terminal::TerminalManager;
 use crate::fs as fs_mod;
 
+pub mod html_convert;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentTask {
     pub id: String,
@@ -1411,7 +1413,7 @@ impl AgentEngineInner {
             ),
             Self::tool_def(
                 "search_web",
-                "Search the web using DuckDuckGo or configured local SearXNG URL.",
+                "Search the web using a configured SearXNG instance. Returns the top results as markdown (title, URL, snippet).",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -1423,7 +1425,7 @@ impl AgentEngineInner {
             ),
             Self::tool_def(
                 "fetch_url",
-                "Fetch content from a URL. Respects internet_access_policy (deny/ask/allow).",
+                "Fetch content from a URL. HTML pages are converted to readable markdown with the page title and source URL; other content types are returned as-is. Respects internet_access_policy (deny/ask/allow).",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -3533,8 +3535,27 @@ impl AgentEngineInner {
                 if let Ok(resp) = client.get(&url).query(&[("q", q.as_str()), ("format", "json")]).send().await {
                     if let Ok(val) = resp.json::<serde_json::Value>().await {
                         if let Some(results) = val.get("results").and_then(|r| r.as_array()) {
-                            let summary: Vec<serde_json::Value> = results.iter().take(8).cloned().collect();
-                            return serde_json::to_string_pretty(&summary).unwrap_or_default();
+                            let mut md = String::from("## Search results\n\n");
+                            for (i, r) in results.iter().take(8).enumerate() {
+                                let title = r
+                                    .get("title")
+                                    .and_then(|t| t.as_str())
+                                    .unwrap_or("(untitled)");
+                                let url = r
+                                    .get("url")
+                                    .and_then(|u| u.as_str())
+                                    .unwrap_or("");
+                                let snippet = r
+                                    .get("content")
+                                    .and_then(|c| c.as_str())
+                                    .unwrap_or("");
+                                md.push_str(&format!("{}. [{}](<{}>)\n", i + 1, title, url));
+                                if !snippet.trim().is_empty() {
+                                    md.push_str(&format!("   {}\n", snippet.trim()));
+                                }
+                                md.push('\n');
+                            }
+                            return md;
                         }
                     }
                 }
@@ -3567,12 +3588,32 @@ impl AgentEngineInner {
                 if !resp.status().is_success() {
                     return format!("Fetch failed: HTTP {}", resp.status());
                 }
+                let content_type = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_lowercase();
                 match resp.text().await {
                     Ok(text) => {
-                        if text.len() > max_chars {
-                            format!("{}... [truncated to {} chars]", &text[..max_chars], max_chars)
+                        let body = if content_type.contains("text/html")
+                            || content_type.contains("application/xhtml")
+                        {
+                            let mut md = String::new();
+                            if let Some(title) = html_convert::extract_title(&text) {
+                                md.push_str(&format!("# {}\n\n", title));
+                            }
+                            md.push_str(&format!("Source: {}\n\n", url));
+                            md.push_str(&html_convert::html_to_markdown(&text));
+                            md
                         } else {
+                            // JSON, XML, plain text and anything else: raw body.
                             text
+                        };
+                        if body.len() > max_chars {
+                            format!("{}... [truncated to {} chars]", &body[..max_chars], max_chars)
+                        } else {
+                            body
                         }
                     }
                     Err(e) => format!("Fetch error reading body: {}", e),

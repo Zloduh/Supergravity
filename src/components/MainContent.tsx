@@ -85,6 +85,30 @@ function summarizeToolCall(toolName: string, argsText?: string): string {
   return toolName;
 }
 
+function buildWebToolPreview(
+  toolName: string,
+  argsText: string | undefined,
+  content: string
+): { title: string; content: string; language?: string } {
+  if (toolName === 'fetch_url' || toolName === 'search_web') {
+    let target = '';
+    try {
+      const args = JSON.parse(argsText || '{}');
+      target = (args.url || args.query || '').toString();
+    } catch {
+      // Ignore non-JSON args
+    }
+    const title =
+      toolName === 'fetch_url'
+        ? target || 'Fetched page'
+        : target
+          ? `Search: ${target}`
+          : 'Search results';
+    return { title, content, language: 'markdown' };
+  }
+  return { title: `Tool: ${toolName}`, content };
+}
+
 function ThinkingBlock({
   content,
   defaultOpen = false,
@@ -229,7 +253,7 @@ function AssistantActivityGroup({
   isLive?: boolean;
   elapsedSec?: number;
   liveThinking?: string;
-  onPreviewArtifact: (title: string, content: string) => void;
+  onPreviewArtifact: (title: string, content: string, language?: string) => void;
 }) {
   const [open, setOpen] = useState(false);
 
@@ -306,7 +330,10 @@ function AssistantActivityGroup({
                         output={toolRes?.content}
                         onPreview={
                           toolRes?.content
-                            ? () => onPreviewArtifact(`Tool: ${toolName}`, toolRes.content)
+                            ? () => {
+                                const preview = buildWebToolPreview(toolName, argsText, toolRes.content);
+                                onPreviewArtifact(preview.title, preview.content, preview.language);
+                              }
                             : undefined
                         }
                       />
@@ -1285,8 +1312,8 @@ export function MainContent() {
                 isLive={item.isLive}
                 elapsedSec={item.isLive ? streamElapsedSec : 0}
                 liveThinking={item.isLive ? streamingReasoning : ''}
-                onPreviewArtifact={(title, content) =>
-                  setActiveArtifact({ title, content })
+                onPreviewArtifact={(title, content, language) =>
+                  setActiveArtifact({ title, content, language })
                 }
               />
             );
@@ -1430,8 +1457,8 @@ export function MainContent() {
                     isLive={!body}
                     elapsedSec={!body ? streamElapsedSec : 0}
                     liveThinking={thinking}
-                    onPreviewArtifact={(title, content) =>
-                      setActiveArtifact({ title, content })
+                    onPreviewArtifact={(title, content, language) =>
+                      setActiveArtifact({ title, content, language })
                     }
                   />
                 )}
