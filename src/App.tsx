@@ -8,6 +8,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { ProjectModal } from './components/ProjectModal';
 import { useAppStore } from './stores/appStore';
 import { useConversationStore } from './stores/conversationStore';
+import { useTerminalStore } from './stores/terminalStore';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { safeListen } from './utils/tauri';
 
@@ -98,10 +99,12 @@ function App() {
 
   useEffect(() => {
     let cleanupListeners: (() => void) | undefined;
+    let cleanupTerminalListeners: (() => void) | undefined;
 
     async function init() {
       try {
         cleanupListeners = await initListeners();
+        cleanupTerminalListeners = await useTerminalStore.getState().initListeners();
         await Promise.all([
           fetchConfig(),
           fetchConversations(),
@@ -109,6 +112,7 @@ function App() {
           fetchSkills(),
           fetchMCPServers(),
         ]);
+        useAppStore.getState().checkForUpdates(false).catch(() => {});
       } catch (error) {
         console.error('Failed to initialize app:', error);
       } finally {
@@ -128,6 +132,7 @@ function App() {
 
     return () => {
       cleanupListeners?.();
+      cleanupTerminalListeners?.();
       unlistenPromise.then((fn) => fn());
     };
   }, [

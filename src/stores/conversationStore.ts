@@ -11,6 +11,7 @@ import type { WorktreeMode } from '../types/config';
 import * as agentIpc from '../ipc/agent';
 import { formatTauriError, isTauri } from '../utils/tauri';
 import { useAppStore } from './appStore';
+import { useTerminalStore } from './terminalStore';
 
 export type {
   AgentTask,
@@ -306,6 +307,17 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         }
       });
 
+      const un9 = await agentIpc.onAgentOpenTerminal((ev) => {
+        if (ev.terminal) {
+          useTerminalStore.getState().registerTerminal(ev.terminal);
+        }
+        if (ev.conversation_id === get().activeConversationId) {
+          const app = useAppStore.getState();
+          app.setArtifactPaneTab('terminal');
+          app.setArtifactPaneOpen(true);
+        }
+      });
+
       return () => {
         un1();
         un2();
@@ -315,6 +327,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         un6();
         un7();
         un8();
+        un9();
       };
     },
 

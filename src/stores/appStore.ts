@@ -136,6 +136,8 @@ interface AppState {
   clearNotifications: () => void;
 
   fetchConfig: () => Promise<AppConfig>;
+  updateInfo: configIpc.UpdateCheckResult | null;
+  checkForUpdates: (notifyIfLatest?: boolean) => Promise<configIpc.UpdateCheckResult | null>;
   saveConfig: (partialOrFull: PartialAppConfig | AppConfig) => Promise<boolean>;
   resetConfig: () => Promise<boolean>;
   fetchWorkspaceFiles: (path?: string, recursive?: boolean) => Promise<DirEntry[]>;
@@ -303,6 +305,29 @@ export const useAppStore = create<AppState>((set, get) => {
         notifications: state.notifications.filter((n) => n.id !== id),
       })),
     clearNotifications: () => set({ notifications: [] }),
+    updateInfo: null,
+
+    checkForUpdates: async (notifyIfLatest = false) => {
+      if (!isTauri()) return null;
+      try {
+        const res = await configIpc.checkForUpdates();
+        set({ updateInfo: res });
+        if (res.update_available && res.latest_version) {
+          get().addNotification(
+            'info',
+            `Supergravity v${res.latest_version} is available (current: v${res.current_version})`
+          );
+        } else if (notifyIfLatest) {
+          get().addNotification(
+            'success',
+            `You are on the latest version (v${res.current_version})`
+          );
+        }
+        return res;
+      } catch {
+        return null;
+      }
+    },
 
     fetchConfig: async () => {
       if (!isTauri()) return get().config;

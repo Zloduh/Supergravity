@@ -504,6 +504,87 @@ pub mod config {
     ) -> Result<(), String> {
         state.config.set(crate::config::AppConfig::default()).await.map_err(|e| e.to_string())
     }
+
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    pub struct UpdateCheckResult {
+        pub current_version: String,
+        pub latest_version: Option<String>,
+        pub update_available: bool,
+        pub release_url: String,
+        pub notes: Option<String>,
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let default_url = "https://github.com/Zloduh/Supergravity/releases/latest".to_string();
+
+        let offline = std::env::var("SUPERGRAVITY_OFFLINE_NO_DISCOVER")
+            .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if offline {
+            return Ok(UpdateCheckResult {
+                current_version: current,
+                latest_version: None,
+                update_available: false,
+                release_url: default_url,
+                notes: None,
+            });
+        }
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(8))
+            .user_agent(format!("Supergravity/{}", current))
+            .build()
+            .map_err(|e| e.to_string())?;
+
+        let resp = client
+            .get("https://api.github.com/repos/Zloduh/Supergravity/releases/latest")
+            .send()
+            .await
+            .map_err(|e| format!("Update check failed: {}", e))?;
+
+        if !resp.status().is_success() {
+            return Ok(UpdateCheckResult {
+                current_version: current,
+                latest_version: None,
+                update_available: false,
+                release_url: default_url,
+                notes: None,
+            });
+        }
+
+        let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        let tag = json
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().trim_start_matches('v').to_string());
+        let html_url = json
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or(default_url);
+        let notes = json
+            .get("body")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        let update_available = match (
+            semver::Version::parse(&current),
+            tag.as_deref().and_then(|t| semver::Version::parse(t).ok()),
+        ) {
+            (Ok(cur), Some(lat)) => lat > cur,
+            _ => false,
+        };
+
+        Ok(UpdateCheckResult {
+            current_version: current,
+            latest_version: tag,
+            update_available,
+            release_url: html_url,
+            notes,
+        })
+    }
 }
 
 pub mod window {

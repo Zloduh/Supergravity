@@ -260,6 +260,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::config::get_config,
             commands::config::set_config,
             commands::config::reset_config,
+            commands::config::check_for_updates,
             // Window operations
             commands::window::create_window,
             commands::window::close_window,

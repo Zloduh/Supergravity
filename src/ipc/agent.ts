@@ -170,3 +170,14 @@ export function onAgentBgTask(
 ): Promise<UnlistenFn> {
   return safeListen<AgentBgTaskEvent>('agent-bg-task', handler);
 }
+
+export interface AgentOpenTerminalEvent {
+  conversation_id: string;
+  terminal: import('../types/terminal').Terminal;
+}
+
+export function onAgentOpenTerminal(
+  handler: (payload: AgentOpenTerminalEvent) => void
+): Promise<UnlistenFn> {
+  return safeListen<AgentOpenTerminalEvent>('agent-open-terminal', handler);
+}

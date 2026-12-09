@@ -245,7 +245,7 @@ struct AgentEngineInner {
     llm_providers: Arc<LLMProviderManager>,
     mcp_client: Arc<MCPClientManager>,
     skill_manager: Arc<SkillManager>,
-    _terminal_manager: Arc<TerminalManager>,
+    terminal_manager: Arc<TerminalManager>,
     app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
 }
 
@@ -303,7 +303,7 @@ impl AgentEngine {
             llm_providers,
             mcp_client,
             skill_manager,
-            _terminal_manager: terminal_manager,
+            terminal_manager,
             app_handle: Arc::new(RwLock::new(None)),
         };
 
@@ -1502,6 +1502,18 @@ impl AgentEngineInner {
                             "Input": { "type": "string" }
                         },
                         "required": ["Action"]
+                    }),
+                ),
+                Self::tool_def(
+                    "open_terminal",
+                    "Open an interactive PTY terminal in the Aux Pane Terminal tab (and optionally run a command inside it, e.g. tail -f or a dev server) so the user can monitor and interact with it live.",
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "Command": { "type": "string", "description": "Optional command to run inside the terminal." },
+                            "Cwd": { "type": "string", "description": "Optional working directory (defaults to workspace)." },
+                            "TerminalId": { "type": "string", "description": "Optional existing terminal ID to reuse and send Command to." }
+                        }
                     }),
                 ),
                 Self::tool_def(
@@ -2789,6 +2801,80 @@ impl AgentEngineInner {
                 let out = self.handle_manage_task(action, task_id, input).await;
                 self.sync_conversation_telemetry(conversation_id).await;
                 out
+            }
+            "open_terminal" => {
+                let cmd = args.get("Command").and_then(|v| v.as_str());
+                let cwd = args
+                    .get("Cwd")
+                    .and_then(|v| v.as_str())
+                    .or(workspace_path)
+                    .map(|s| s.to_string());
+                let existing_id = args.get("TerminalId").and_then(|v| v.as_str());
+
+                let terminal = if let Some(tid) = existing_id {
+                    self.terminal_manager.get_terminal(tid).await
+                } else {
+                    None
+                };
+
+                let terminal = match terminal {
+                    Some(t) => t,
+                    None => {
+                        match self
+                            .terminal_manager
+                            .spawn_terminal(crate::terminal::SpawnTerminalRequest {
+                                shell: None,
+                                args: None,
+                                cwd,
+                                cols: Some(100),
+                                rows: Some(28),
+                            })
+                            .await
+                        {
+                            Ok(t) => t,
+                            Err(e) => return format!("Failed to open terminal: {}", e),
+                        }
+                    }
+                };
+
+                if let Some(cmd_str) = cmd {
+                    if !cmd_str.trim().is_empty() {
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        let payload = if cmd_str.ends_with('\n') {
+                            cmd_str.to_string()
+                        } else {
+                            format!("{}\n", cmd_str)
+                        };
+                        let _ = self
+                            .terminal_manager
+                            .write_terminal(crate::terminal::WriteTerminalRequest {
+                                terminal_id: terminal.id.clone(),
+                                data: payload,
+                            })
+                            .await;
+                    }
+                }
+
+                if let Some(handle) = self.app_handle.read().await.as_ref() {
+                    let _ = handle.emit(
+                        "agent-open-terminal",
+                        serde_json::json!({
+                            "conversation_id": conversation_id,
+                            "terminal": terminal,
+                        }),
+                    );
+                }
+
+                match cmd {
+                    Some(c) if !c.trim().is_empty() => format!(
+                        "Opened interactive terminal {} in Aux Pane Terminal tab and started: {}",
+                        terminal.id, c
+                    ),
+                    _ => format!(
+                        "Opened interactive terminal {} in Aux Pane Terminal tab.",
+                        terminal.id
+                    ),
+                }
             }
             "ask_question" => {
                 let question_id = Uuid::new_v4().to_string();

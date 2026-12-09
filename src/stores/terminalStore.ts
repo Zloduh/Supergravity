@@ -32,6 +32,7 @@ interface TerminalState {
   resizeTerminal: (terminalId: string, cols: number, rows: number) => Promise<void>;
   killTerminal: (terminalId: string) => Promise<void>;
   setActiveTerminal: (terminalId: string | null) => void;
+  registerTerminal: (terminal: Terminal) => void;
   appendOutput: (terminalId: string, data: string) => void;
   clearOutput: (terminalId: string) => void;
   clearError: () => void;
@@ -298,6 +299,24 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   },
 
   setActiveTerminal: (terminalId) => set({ activeTerminalId: terminalId }),
+
+  registerTerminal: (terminal) => {
+    set((state) => {
+      const exists = state.terminals.some((t) => t.id === terminal.id);
+      const nextTerminals = exists
+        ? state.terminals.map((t) => (t.id === terminal.id ? terminal : t))
+        : [...state.terminals, terminal];
+      const nextOutput = new Map(state.output);
+      if (!nextOutput.has(terminal.id)) {
+        nextOutput.set(terminal.id, '');
+      }
+      return {
+        terminals: nextTerminals,
+        activeTerminalId: terminal.id,
+        output: nextOutput,
+      };
+    });
+  },
 
   appendOutput: (terminalId, data) => {
     if (!data) return;
