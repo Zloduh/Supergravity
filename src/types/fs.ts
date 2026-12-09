@@ -7,6 +7,8 @@ export interface ReadFileResponse {
   content: string;
   size: number;
   is_binary: boolean;
+  /** Base64-encoded bytes for binary files (empty for text files). */
+  content_base64?: string;
 }
 
 export interface WriteFileRequest {

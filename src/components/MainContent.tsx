@@ -38,7 +38,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { cn } from '../utils/cn';
-import { isTauri } from '../utils/tauri';
+import { isLinux, isTauri } from '../utils/tauri';
 
 function extractThinkBlocks(
   content: string,
@@ -585,6 +585,7 @@ export function MainContent() {
   const [showSlashPicker, setShowSlashPicker] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
   const [showFilePicker, setShowFilePicker] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
   const [fileFilter, setFileFilter] = useState('');
   const [attachments, setAttachments] = useState<
     Array<{ name: string; type: string; content: string; isImage: boolean }>
@@ -777,6 +778,68 @@ export function MainContent() {
       }
     });
   };
+
+  // Attach files dropped from the OS (file paths, not File objects).
+  // Needed on Linux/WebKitGTK where native HTML5 drag events never fire.
+  const handleDroppedPaths = async (paths: string[]) => {
+    if (paths.length === 0) return;
+    // On macOS/Windows the native HTML5 onDrop already attached these files,
+    // so skip to avoid duplicates.
+    if (!isLinux()) return;
+    const { readFile } = await import('../ipc/fs');
+    const { basename } = await import('@tauri-apps/api/path');
+    for (const p of paths) {
+      try {
+        const name = await basename(p);
+        const ext = name.split('.').pop()?.toLowerCase() ?? '';
+        const mimeMap: Record<string, string> = {
+          png: 'image/png',
+          jpg: 'image/jpeg',
+          jpeg: 'image/jpeg',
+          gif: 'image/gif',
+          webp: 'image/webp',
+          bmp: 'image/bmp',
+          svg: 'image/svg+xml',
+        };
+        const mime = mimeMap[ext] ?? 'application/octet-stream';
+        const isImage = mime.startsWith('image/');
+        const res = await readFile({ path: p });
+        const content = res.is_binary
+          ? `data:${mime};base64,${res.content_base64 ?? ''}`
+          : res.content;
+        setAttachments((prev) => [...prev, { name, type: mime, content, isImage }]);
+      } catch (err) {
+        console.error('Failed to attach dropped file', p, err);
+      }
+    }
+  };
+
+  // Listen for OS-level drag & drop forwarded from Rust (tauri://drag-*).
+  // On Linux/WebKitGTK the native HTML5 onDrop never fires, so this is the
+  // only path that delivers dropped files.
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlistenDrop: (() => void) | undefined;
+    let unlistenLeave: (() => void) | undefined;
+    let cancelled = false;
+    (async () => {
+      const { listen } = await import('@tauri-apps/api/event');
+      if (cancelled) return;
+      unlistenDrop = await listen<string[]>('tauri://drag-drop', (e) => {
+        const paths = e.payload ?? [];
+        if (paths.length > 0) void handleDroppedPaths(paths);
+      });
+      unlistenLeave = await listen('tauri://drag-leave', () => {
+        setDragActive(false);
+      });
+    })();
+    return () => {
+      cancelled = true;
+      unlistenDrop?.();
+      unlistenLeave?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const handleSelectWorkspace = async () => {
     if (isTauri()) {
@@ -1627,12 +1690,23 @@ export function MainContent() {
 
           <form
             onSubmit={handleSendMessage}
-            onDragOver={(e) => e.preventDefault()}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragActive(true);
+            }}
+            onDragLeave={(e) => {
+              e.preventDefault();
+              setDragActive(false);
+            }}
             onDrop={(e) => {
               e.preventDefault();
+              setDragActive(false);
               handleFilesAttached(e.dataTransfer?.files || null);
             }}
-            className="flex flex-col gap-2 bg-gray-950/90 border border-gray-800 rounded-xl p-3 focus-within:border-blue-500/70 transition-colors shadow-inner"
+            className={cn(
+              'flex flex-col gap-2 bg-gray-950/90 border border-gray-800 rounded-xl p-3 focus-within:border-blue-500/70 transition-colors shadow-inner',
+              dragActive && 'border-blue-500/70 bg-blue-500/5'
+            )}
           >
             {attachments.length > 0 && (
               <div className="flex flex-wrap gap-1.5 pb-1">

@@ -345,6 +345,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
 
+            // Forward OS-level drag & drop events to the webview as tauri://drag-*
+            // events. On Linux (WebKitGTK) the native HTML5 dragover/drop events
+            // never reach the page, so the frontend listens for these instead.
+            #[cfg(desktop)]
+            if let Some(window) = app.get_webview_window("main") {
+                let win = window.clone();
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::DragDrop(drag_event) = event {
+                        use tauri::DragDropEvent;
+                        match drag_event {
+                            DragDropEvent::Enter { paths, .. } => {
+                                let _ = win.emit_to("main", "tauri://drag-enter", paths);
+                            }
+                            DragDropEvent::Over { .. } => {
+                                let _ = win.emit_to("main", "tauri://drag-over", ());
+                            }
+                            DragDropEvent::Drop { paths, .. } => {
+                                let _ = win.emit_to("main", "tauri://drag-drop", paths);
+                            }
+                            DragDropEvent::Leave => {
+                                let _ = win.emit_to("main", "tauri://drag-leave", ());
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+
             // System tray disabled - tauri-plugin-tray not available in v2
             // #[cfg(desktop)]
             // {

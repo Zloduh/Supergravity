@@ -25,6 +25,9 @@ pub struct ReadFileResponse {
     pub content: String,
     pub size: u64,
     pub is_binary: bool,
+    /// Base64-encoded bytes for binary files (empty for text files).
+    #[serde(default)]
+    pub content_base64: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,11 +136,14 @@ pub async fn read_file(request: ReadFileRequest) -> Result<ReadFileResponse> {
         .unwrap_or(bytes.len() as u64);
 
     if is_binary_bytes(&bytes) {
+        use base64::Engine;
+        let content_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         return Ok(ReadFileResponse {
             path: request.path,
             content: String::new(),
             size,
             is_binary: true,
+            content_base64,
         });
     }
 
@@ -148,6 +154,7 @@ pub async fn read_file(request: ReadFileRequest) -> Result<ReadFileResponse> {
         content,
         size,
         is_binary: false,
+        content_base64: String::new(),
     })
 }
 

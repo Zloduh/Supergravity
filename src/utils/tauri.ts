@@ -5,6 +5,13 @@ import { open as shellOpen } from '@tauri-apps/plugin-shell';
 
 export type { UnlistenFn };
 
+export function isLinux(): boolean {
+  return (
+    typeof navigator !== 'undefined' &&
+    /linux/i.test(navigator.platform || navigator.userAgent)
+  );
+}
+
 export function isTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
