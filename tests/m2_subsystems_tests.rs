@@ -351,6 +351,7 @@ async fn agent_engine_synchronous_user_message_scoped_provider_and_brain_isolati
         .send_message(SendMessageRequest {
             conversation_id: conv.id.clone(),
             content: "Test prompt for synchronous insertion".to_string(),
+            images: vec![],
             provider_id: Some("scoped-mock".to_string()),
             model: Some("mock-model".to_string()),
             workspace_path: None,
@@ -395,6 +396,7 @@ async fn agent_engine_synchronous_user_message_scoped_provider_and_brain_isolati
         .start_agent_task(StartAgentTaskRequest {
             conversation_id: None,
             prompt: "Direct task".to_string(),
+            images: vec![],
             system_prompt: None,
             provider_id: Some("scoped-mock".to_string()),
             model: None,

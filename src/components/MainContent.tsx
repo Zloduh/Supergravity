@@ -821,6 +821,9 @@ export function MainContent() {
     }
 
     let prompt = rawPrompt;
+    const imageDataUrls: string[] = attachments
+      .filter((att) => att.isImage)
+      .map((att) => att.content);
     if (attachments.length > 0) {
       const blocks = attachments.map((att) =>
         att.isImage
@@ -829,6 +832,8 @@ export function MainContent() {
       );
       prompt = `${prompt}\n\n${blocks.join('\n')}`.trim();
     }
+    // Strip attached_image tags from stored/displayed content; full images render from message.images
+    prompt = prompt.replace(/<attached_image[^>]*>\s*/g, '');
     if (prompt.startsWith('/plan ')) {
       prompt = `Create a detailed step-by-step implementation plan and save it as a plan.md artifact using write_file with ArtifactMetadata: { "Summary": "Implementation Plan", "UserFacing": true, "RequestFeedback": true } so the user can click Proceed before you edit code:\n\n${prompt.slice(6)}`;
     } else if (prompt === '/compact') {
@@ -866,7 +871,8 @@ export function MainContent() {
       selectedModel || undefined,
       effectiveWs,
       effectiveProjId,
-      effectiveMode
+      effectiveMode,
+      imageDataUrls
     );
   };
 
@@ -1231,9 +1237,19 @@ export function MainContent() {
                 className="flex flex-col items-end max-w-4xl mx-auto group animate-fade-in"
               >
                 <div className="rounded-2xl px-4 py-2.5 text-[14px] min-w-0 select-text bg-[#272a36]/90 border border-white/10 text-gray-100 max-w-[80%] shadow-sm">
-                  <p className="whitespace-pre-wrap break-words leading-relaxed">
-                    {message.content}
-                  </p>
+                  <div className="flex flex-col gap-2">
+                    {message.images?.map((img, i) => (
+                      <img
+                        key={i}
+                        src={img}
+                        alt={`attached image ${i + 1}`}
+                        className="max-h-48 max-w-[200px] rounded-lg object-cover border border-white/10"
+                      />
+                    ))}
+                    <p className="whitespace-pre-wrap break-words leading-relaxed">
+                      {message.content}
+                    </p>
+                  </div>
                 </div>
                 <div className="flex items-center gap-2 mt-1 text-[11px] text-gray-500 opacity-0 group-hover:opacity-100 transition-opacity">
                   <button

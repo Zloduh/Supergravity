@@ -27,6 +27,8 @@ export interface ConversationMessage {
   id: string;
   role: MessageRole | string;
   content: string;
+  /** Base64 data URLs of attached images (vision input). */
+  images?: string[];
   reasoning_content?: string;
   created_at: string;
   tool_calls?: ToolCall[];
@@ -82,6 +84,8 @@ export interface Conversation {
 export interface StartAgentTaskRequest {
   conversation_id?: string | null;
   prompt: string;
+  /** Base64 data URLs of attached images (vision input). */
+  images?: string[];
   system_prompt?: string | null;
   provider_id?: string | null;
   model?: string | null;
@@ -93,6 +97,8 @@ export interface StartAgentTaskRequest {
 export interface SendMessageRequest {
   conversation_id: string;
   content: string;
+  /** Base64 data URLs of attached images (vision input). */
+  images?: string[];
   provider_id?: string | null;
   model?: string | null;
   workspace_path?: string | null;

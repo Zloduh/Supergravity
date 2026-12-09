@@ -52,6 +52,9 @@ pub struct LLMModel {
     pub supports_vision: bool,
     #[serde(default)]
     pub owned_by: Option<String>,
+    /// Capabilities reported by the provider (e.g. { vision: true, tools: true }).
+    #[serde(default)]
+    pub capabilities: Option<serde_json::Value>,
     #[serde(default)]
     pub meta: Option<serde_json::Value>,
 }
@@ -60,11 +63,14 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ChatMessage {
     pub role: MessageRole,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_content")]
     pub content: String,
+    /// Base64 data URLs of attached images (vision input).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -73,6 +79,91 @@ pub struct ChatMessage {
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+}
+
+/// Deserialize `content` which may be a plain string or an array of
+/// `{"type": "text", ...}` / `{"type": "image_url", ...}` blocks (OpenAI vision format).
+fn deserialize_content<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::String(s) => Ok(s),
+        serde_json::Value::Array(blocks) => {
+            let mut parts = Vec::new();
+            for block in blocks {
+                if let Some(obj) = block.as_object() {
+                    if let Some(t) = obj.get("text").and_then(|v| v.as_str()) {
+                        parts.push(t.to_string());
+                    }
+                }
+            }
+            Ok(parts.join("\n"))
+        }
+        _ => Err(Error::custom("content must be a string or array of blocks")),
+    }
+}
+
+impl serde::Serialize for ChatMessage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "role".to_string(),
+            serde_json::to_value(&self.role).map_err(serde::ser::Error::custom)?,
+        );
+
+        if self.images.is_empty() {
+            obj.insert(
+                "content".to_string(),
+                serde_json::to_value(&self.content).map_err(serde::ser::Error::custom)?,
+            );
+        } else {
+            let mut blocks: Vec<serde_json::Value> =
+                Vec::with_capacity(self.images.len() + 1);
+            if !self.content.is_empty() {
+                blocks.push(serde_json::json!({"type": "text", "text": self.content}));
+            }
+            for img in &self.images {
+                blocks.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": {"url": img}
+                }));
+            }
+            obj.insert(
+                "content".to_string(),
+                serde_json::Value::Array(blocks),
+            );
+        }
+
+        if let Some(rc) = &self.reasoning_content {
+            obj.insert(
+                "reasoning_content".to_string(),
+                serde_json::to_value(rc).map_err(serde::ser::Error::custom)?,
+            );
+        }
+        if let Some(name) = &self.name {
+            obj.insert(
+                "name".to_string(),
+                serde_json::to_value(name).map_err(serde::ser::Error::custom)?,
+            );
+        }
+        if let Some(tc) = &self.tool_calls {
+            obj.insert(
+                "tool_calls".to_string(),
+                serde_json::to_value(tc).map_err(serde::ser::Error::custom)?,
+            );
+        }
+        if let Some(tcid) = &self.tool_call_id {
+            obj.insert(
+                "tool_call_id".to_string(),
+                serde_json::to_value(tcid).map_err(serde::ser::Error::custom)?,
+            );
+        }
+
+        serde_json::Value::Object(obj).serialize(serializer)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -101,6 +192,10 @@ pub struct ToolFunction {
 pub struct ChatCompletionRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
+    /// Base64 data URLs of attached images (vision input) for the whole request.
+    /// Not serialized — images are inlined as `image_url` blocks in `content`.
+    #[serde(default, skip_serializing)]
+    pub images: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -321,6 +416,7 @@ impl LLMProviderManager {
             supports_streaming: true,
             supports_tools: true,
             supports_vision: false,
+            capabilities: None,
             owned_by: Some(config.provider_type.to_string()),
             meta: None,
         }).collect();
@@ -544,6 +640,12 @@ impl LLMProviderManager {
                     }
                 } else {
                     m.name = m.id.clone();
+                }
+            }
+            // Read vision capability from provider-reported capabilities (e.g. NIM bridge).
+            if let Some(caps) = m.capabilities.as_ref().and_then(|c| c.as_object()) {
+                if let Some(v) = caps.get("vision").and_then(|v| v.as_bool()) {
+                    m.supports_vision = v;
                 }
             }
         }
@@ -1174,11 +1276,13 @@ mod tests {
             messages: vec![ChatMessage {
                 role: MessageRole::User,
                 content: "hi".to_string(),
+                images: vec![],
                 reasoning_content: None,
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,
             }],
+            images: vec![],
             temperature: None,
             max_tokens: None,
             stream: Some(false),
@@ -1259,6 +1363,7 @@ mod tests {
             ChatCompletionRequest {
                 model: "m1".to_string(),
                 messages: vec![],
+                images: vec![],
                 temperature: None,
                 max_tokens: None,
                 stream: Some(true),

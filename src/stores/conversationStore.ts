@@ -71,7 +71,8 @@ interface ConversationState {
     model?: string,
     workspacePath?: string,
     projectId?: string | null,
-    worktreeMode?: WorktreeMode | null
+    worktreeMode?: WorktreeMode | null,
+    images?: string[]
   ) => Promise<void>;
   regenerateLastResponse: (
     conversationId?: string,
@@ -493,13 +494,15 @@ export const useConversationStore = create<ConversationState>((set, get) => {
       model,
       workspacePath,
       projectId,
-      worktreeMode
+      worktreeMode,
+      images: string[] = []
     ) => {
       const effectiveMode = worktreeMode ?? get().activeWorktreeMode;
       const optimisticUserMsg: ConversationMessage = {
         id: `u-${Date.now()}`,
         role: 'user',
         content,
+        images,
         created_at: new Date().toISOString(),
       };
       set((state) => {
@@ -552,6 +555,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         const task = await agentIpc.startAgentTask({
           conversation_id: conversationId,
           prompt: content,
+          images,
           system_prompt: null,
           provider_id: providerId ?? null,
           model: model ?? null,
@@ -589,7 +593,8 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         model,
         workspacePath,
         conv?.project_id ?? null,
-        conv?.worktree_mode ?? get().activeWorktreeMode
+        conv?.worktree_mode ?? get().activeWorktreeMode,
+        lastUserMessage.images ?? []
       );
     },
 

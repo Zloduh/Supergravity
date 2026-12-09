@@ -151,6 +151,9 @@ pub struct ConversationMessage {
     pub id: String,
     pub role: String,
     pub content: String,
+    /// Base64 data URLs of attached images (vision input).
+    #[serde(default)]
+    pub images: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -166,6 +169,9 @@ pub struct ConversationMessage {
 pub struct StartAgentTaskRequest {
     pub conversation_id: Option<String>,
     pub prompt: String,
+    /// Base64 data URLs of attached images (vision input).
+    #[serde(default)]
+    pub images: Vec<String>,
     pub system_prompt: Option<String>,
     pub provider_id: Option<String>,
     pub model: Option<String>,
@@ -180,6 +186,9 @@ pub struct StartAgentTaskRequest {
 pub struct SendMessageRequest {
     pub conversation_id: String,
     pub content: String,
+    /// Base64 data URLs of attached images (vision input).
+    #[serde(default)]
+    pub images: Vec<String>,
     pub provider_id: Option<String>,
     pub model: Option<String>,
     pub workspace_path: Option<String>,
@@ -348,6 +357,7 @@ impl AgentEngine {
                         id: Uuid::new_v4().to_string(),
                         role: "user".to_string(),
                         content: request.prompt.clone(),
+                        images: request.images.clone(),
                         reasoning_content: None,
                         created_at: Utc::now(),
                         tool_calls: None,
@@ -376,6 +386,7 @@ impl AgentEngine {
                 id: Uuid::new_v4().to_string(),
                 role: "user".to_string(),
                 content: request.prompt.clone(),
+                images: request.images.clone(),
                 reasoning_content: None,
                 created_at: Utc::now(),
                 tool_calls: None,
@@ -621,6 +632,7 @@ impl AgentEngine {
             .start_agent_task(StartAgentTaskRequest {
                 conversation_id: Some(request.conversation_id.clone()),
                 prompt: request.content,
+                images: request.images,
                 system_prompt: None,
                 provider_id: request.provider_id,
                 model: request.model,
@@ -765,6 +777,7 @@ impl AgentEngine {
                                 .start_agent_task(StartAgentTaskRequest {
                                     conversation_id: None,
                                     prompt: format!("[Scheduled Cron Task] {}", prompt),
+                                    images: vec![],
                                     system_prompt: None,
                                     provider_id: None,
                                     model: None,
@@ -794,6 +807,7 @@ fn spawn_delayed_agent_task(
             .start_agent_task(StartAgentTaskRequest {
                 conversation_id: Some(conversation_id),
                 prompt: format!("[Scheduled Timer Fired] {}", prompt),
+                images: vec![],
                 system_prompt: None,
                 provider_id: None,
                 model: None,
@@ -952,6 +966,9 @@ impl AgentEngineInner {
         let nonce = Nonce::try_assume_unique_for_key(nonce_bytes).ok()?;
         let mut in_out = body.to_vec();
         key.open_in_place(nonce, ring::aead::Aad::empty(), &mut in_out).ok()?;
+        // ring decrypts in place but leaves the 16-byte GCM tag at the end;
+        // strip it so the plaintext is clean for deserialization.
+        in_out.truncate(in_out.len().saturating_sub(16));
         Some(in_out)
     }
 
@@ -1685,6 +1702,7 @@ impl AgentEngineInner {
                 id: Uuid::new_v4().to_string(),
                 role: "user".to_string(),
                 content: prompt,
+                images: vec![],
                 reasoning_content: None,
                 created_at: Utc::now(),
                 tool_calls: None,
@@ -1753,6 +1771,7 @@ impl AgentEngineInner {
                     id: Uuid::new_v4().to_string(),
                     role: "assistant".to_string(),
                     content: "Conversation is already compact (no older history to summarize).".to_string(),
+                    images: vec![],
                     reasoning_content: None,
                     created_at: Utc::now(),
                     tool_calls: None,
@@ -1822,12 +1841,48 @@ impl AgentEngineInner {
                 return Err(anyhow::anyhow!(err_msg));
             };
 
-            let chosen_model = model
-                .clone()
-                .or_else(|| conversation.model.clone())
-                .or_else(|| llm_config.default_model.clone())
-                .or_else(|| provider.models.first().map(|m| m.id.clone()))
-                .unwrap_or_default();
+            // Determine whether this turn carries image input (vision).
+            let has_images = conversation
+                .messages
+                .iter()
+                .any(|m| !m.images.is_empty());
+
+            let chosen_model = if has_images {
+                // Prefer an explicitly selected vision-capable model, then fall back
+                // to any vision-capable model on the provider. If none exists, fail
+                // instead of silently sending images to a text-only model.
+                let selected = model
+                    .clone()
+                    .or_else(|| conversation.model.clone())
+                    .and_then(|m| {
+                        provider
+                            .models
+                            .iter()
+                            .find(|mm| mm.id == m && mm.supports_vision)
+                            .map(|_| m)
+                    });
+                if let Some(m) = selected {
+                    m
+                } else if let Some(m) = provider
+                    .models
+                    .iter()
+                    .find(|m| m.supports_vision)
+                    .map(|m| m.id.clone())
+                {
+                    m
+                } else {
+                    return Err(anyhow::anyhow!(
+                        "images attached but no vision-capable model available on this provider"
+                    ));
+                }
+            } else {
+                model
+                    .clone()
+                    .or_else(|| conversation.model.clone())
+                    .or_else(|| llm_config.default_model.clone())
+                    .or_else(|| provider.models.first().map(|m| m.id.clone()))
+                    .unwrap_or_default()
+            };
 
             let effective_ctx = provider
                 .models
@@ -1875,6 +1930,7 @@ impl AgentEngineInner {
             let mut llm_messages = vec![ChatMessage {
                 role: MessageRole::System,
                 content: sys_prompt.clone(),
+                images: vec![],
                 reasoning_content: None,
                 name: None,
                 tool_calls: None,
@@ -1893,6 +1949,7 @@ impl AgentEngineInner {
                         _ => MessageRole::User,
                     },
                     content: m.content.clone(),
+                    images: m.images.clone(),
                     reasoning_content: None,
                     name: m.tool_name.clone(),
                     tool_calls: m.tool_calls.clone().map(|calls| {
@@ -1912,6 +1969,7 @@ impl AgentEngineInner {
                         role: MessageRole::User,
                         content: "Continue executing the task based on the context and tool results."
                             .to_string(),
+                        images: vec![],
                         reasoning_content: None,
                         name: None,
                         tool_calls: None,
@@ -1920,9 +1978,15 @@ impl AgentEngineInner {
                 );
             }
 
+            let request_images: Vec<String> = llm_messages
+                .iter()
+                .flat_map(|m| m.images.clone())
+                .collect();
+
             let llm_request = ChatCompletionRequest {
                 model: chosen_model,
                 messages: llm_messages,
+                images: request_images,
                 temperature: if llm_config.inherit_model_settings {
                     None
                 } else {
@@ -2024,6 +2088,7 @@ impl AgentEngineInner {
                                                 id: msg_id_clone.clone(),
                                                 role: "assistant".to_string(),
                                                 content: acc_content.clone(),
+                                                images: vec![],
                                                 reasoning_content: if acc_reasoning.is_empty() {
                                                     None
                                                 } else {
@@ -2116,6 +2181,7 @@ impl AgentEngineInner {
                 id: assistant_msg_id.clone(),
                 role: "assistant".to_string(),
                 content: full_content.clone(),
+                images: vec![],
                 reasoning_content: if full_reasoning.is_empty() {
                     None
                 } else {
@@ -2157,6 +2223,7 @@ impl AgentEngineInner {
                             id: Uuid::new_v4().to_string(),
                             role: "user".to_string(),
                             content: "[System: Your previous response was cut off mid-thought with no output or tool call. Keep reasoning brief and immediately emit your next tool call (split large file writes into small write_file + Append=true chunks) or your final response.]".to_string(),
+                            images: vec![],
                             reasoning_content: None,
                             created_at: Utc::now(),
                             tool_calls: None,
@@ -2295,6 +2362,7 @@ impl AgentEngineInner {
                     id: Uuid::new_v4().to_string(),
                     role: "tool".to_string(),
                     content: result_str,
+                    images: vec![],
                     reasoning_content: None,
                     created_at: Utc::now(),
                     tool_calls: None,
@@ -2319,6 +2387,7 @@ impl AgentEngineInner {
             id: Uuid::new_v4().to_string(),
             role: "assistant".to_string(),
             content: msg.clone(),
+            images: vec![],
             reasoning_content: None,
             created_at: Utc::now(),
             tool_calls: None,
@@ -3742,6 +3811,7 @@ impl AgentEngineInner {
                     ChatMessage {
                         role: MessageRole::System,
                         content: "Summarize the older conversation history concisely into: 1) User Goal & Constraints, 2) Completed Work & Modified Files, 3) Pending Next Steps. Keep file paths and symbol names exact.".to_string(),
+                        images: vec![],
                         reasoning_content: None,
                         name: None,
                         tool_calls: None,
@@ -3750,12 +3820,14 @@ impl AgentEngineInner {
                     ChatMessage {
                         role: MessageRole::User,
                         content: digest.clone(),
+                        images: vec![],
                         reasoning_content: None,
                         name: None,
                         tool_calls: None,
                         tool_call_id: None,
                     },
                 ],
+                images: vec![],
                 temperature: None,
                 max_tokens: Some(1024),
                 stream: Some(false),
@@ -3795,6 +3867,7 @@ impl AgentEngineInner {
                 "[Auto-Compacted Context at ~{} / {} tokens (80% threshold, 20% remaining)]\n\n{}{}",
                 estimated, effective_ctx, summary_body, files_note
             ),
+            images: vec![],
             reasoning_content: None,
             created_at: Utc::now(),
             tool_calls: None,
@@ -3835,6 +3908,7 @@ mod tests {
                 id: format!("u-{}", i),
                 role: "user".to_string(),
                 content: format!("Step {} {}", i, "x".repeat(400)),
+                images: vec![],
                 reasoning_content: None,
                 created_at: Utc::now(),
                 tool_calls: None,
@@ -3845,6 +3919,7 @@ mod tests {
                 id: format!("a-{}", i),
                 role: "assistant".to_string(),
                 content: "".to_string(),
+                images: vec![],
                 reasoning_content: None,
                 created_at: Utc::now(),
                 tool_calls: Some(vec![serde_json::json!({"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}})]),
@@ -3855,6 +3930,7 @@ mod tests {
                 id: format!("t-{}", i),
                 role: "tool".to_string(),
                 content: "file contents".to_string(),
+                images: vec![],
                 reasoning_content: None,
                 created_at: Utc::now(),
                 tool_calls: None,

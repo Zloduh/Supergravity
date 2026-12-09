@@ -48,6 +48,8 @@ export interface ToolCall {
 export interface ChatMessage {
   role: MessageRole;
   content: string;
+  /** Base64 data URLs of attached images (vision input). */
+  images?: string[];
   reasoning_content?: string;
   name?: string;
   tool_calls?: ToolCall[];
@@ -76,6 +78,8 @@ export type ToolChoice =
 export interface ChatCompletionRequest {
   model: string;
   messages: ChatMessage[];
+  /** Base64 data URLs of attached images (vision input). */
+  images?: string[];
   temperature?: number | null;
   max_tokens?: number | null;
   stream?: boolean | null;

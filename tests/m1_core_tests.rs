@@ -178,11 +178,13 @@ async fn concurrent_short_timeout_discovery_does_not_stall_on_unreachable_provid
             messages: vec![ChatMessage {
                 role: MessageRole::User,
                 content: "ping".to_string(),
+                images: vec![],
                 reasoning_content: None,
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,
             }],
+            images: vec![],
             temperature: None,
             max_tokens: None,
             stream: Some(false),
