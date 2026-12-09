@@ -140,7 +140,7 @@ jobs:
           su - builder -c "cd /tmp/archpkg && makepkg -f --noconfirm"
 
           mkdir -p dist-arch
-          cp /tmp/archpkg/*.pkg.tar.zst "dist-arch/Supergravity_${GITHUB_REF_NAME:-v0.1.2}_x86_64.pkg.tar.zst"
+          cp /tmp/archpkg/*.pkg.tar.zst "dist-arch/Supergravity_${PKG_VER}_x86_64.pkg.tar.zst"
 
       - name: Upload Arch artifact
         uses: actions/upload-artifact@v4
@@ -175,6 +175,7 @@ jobs:
           draft: false
           prerelease: false
           files: flat-assets/*
+          generate_release_notes: true
           body: |
             ## Supergravity ${{ github.ref_name }}
 
@@ -183,10 +184,3 @@ jobs:
             - **Linux (Debian/Ubuntu/Fedora/Universal)**: `.deb`, `.rpm`, `.AppImage`
             - **Windows**: `.msi`, `.exe` (NSIS installer)
             - **macOS (Apple Silicon)**: `.dmg`, `.app.tar.gz`
-
-            ### What's New
-            - Clean document-style chat UI with instant streaming scroll and collapsed live thinking/tool status
-            - Builtin skills including tutor/mentor
-            - Integrated PTY terminal in agent view
-            - Acceptance criteria persistence
-            - All 31 Rust + 20 frontend tests passing
