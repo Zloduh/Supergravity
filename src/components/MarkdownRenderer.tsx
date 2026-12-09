@@ -16,6 +16,7 @@ import rehypeHighlight from 'rehype-highlight';
 import mermaid from 'mermaid';
 import { AlertTriangle, Check, Copy } from 'lucide-react';
 import { cn } from '../utils/cn';
+import { openExternal } from '../utils/tauri';
 import { resolveTheme, useAppStore } from '../stores/appStore';
 import 'katex/dist/katex.min.css';
 import 'highlight.js/styles/github-dark.css';
@@ -398,8 +399,12 @@ const MARKDOWN_COMPONENTS: Components = {
     return (
       <a
         href={href}
-        target="_blank"
-        rel="noreferrer"
+        onClick={(e) => {
+          if (href && /^https?:\/\//i.test(href)) {
+            e.preventDefault();
+            void openExternal(href);
+          }
+        }}
         className="text-blue-400 hover:text-blue-300 underline underline-offset-2"
       >
         {children}

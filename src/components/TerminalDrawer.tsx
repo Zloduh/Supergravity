@@ -16,6 +16,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { cn } from '../utils/cn';
+import { openExternal } from '../utils/tauri';
 import 'xterm/css/xterm.css';
 
 interface TerminalDrawerProps {
@@ -155,8 +156,8 @@ function XTermViewport({
 
         const fitAddon = new FitAddon();
         const webLinksAddon = new WebLinksAddon((_event, uri) => {
-          if (/^https?:\/\//i.test(uri) && typeof window !== 'undefined') {
-            window.open(uri, '_blank', 'noopener,noreferrer');
+          if (/^https?:\/\//i.test(uri)) {
+            void openExternal(uri);
           }
         });
 

@@ -14,6 +14,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { useAppStore } from '../stores/appStore';
+import { openExternal } from '../utils/tauri';
 import type { ThemeMode, ApprovalMode } from '../types/config';
 
 type ModalTab = 'providers' | 'mcp' | 'skills' | 'preferences';
@@ -1292,14 +1293,13 @@ export function SettingsModal() {
                 </div>
                 <div className="flex items-center gap-2">
                   {updateInfo?.update_available && (
-                    <a
-                      href={updateInfo.release_url}
-                      target="_blank"
-                      rel="noreferrer"
+                    <button
+                      type="button"
+                      onClick={() => openExternal(updateInfo.release_url)}
                       className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium rounded-lg transition-colors"
                     >
                       Download v{updateInfo.latest_version}
-                    </a>
+                    </button>
                   )}
                   <button
                     type="button"

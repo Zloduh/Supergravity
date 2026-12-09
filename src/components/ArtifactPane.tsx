@@ -25,7 +25,7 @@ import { useTerminalStore, formatTerminalStatus, isTerminalAlive } from '../stor
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { DiffViewer } from './DiffViewer';
 import * as fsIpc from '../ipc/fs';
-import { formatTauriError, isTauri } from '../utils/tauri';
+import { formatTauriError, isTauri, openExternal } from '../utils/tauri';
 import { cn } from '../utils/cn';
 import 'xterm/css/xterm.css';
 
@@ -132,8 +132,8 @@ function XTermViewport({
 
         const fitAddon = new FitAddon();
         const webLinksAddon = new WebLinksAddon((_event, uri) => {
-          if (/^https?:\/\//i.test(uri) && typeof window !== 'undefined') {
-            window.open(uri, '_blank', 'noopener,noreferrer');
+          if (/^https?:\/\//i.test(uri)) {
+            void openExternal(uri);
           }
         });
 

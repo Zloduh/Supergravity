@@ -1,11 +1,27 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { UnlistenFn } from '@tauri-apps/api/event';
+import { open as shellOpen } from '@tauri-apps/plugin-shell';
 
 export type { UnlistenFn };
 
 export function isTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+// Opens a URL in the system default browser. Plain <a target="_blank"> links
+// do not work inside the Tauri webview, so external links must go through
+// the shell plugin's open API (falls back to window.open in dev/browser).
+export async function openExternal(url: string): Promise<void> {
+  if (isTauri()) {
+    try {
+      await shellOpen(url);
+      return;
+    } catch {
+      // fall through to window.open
+    }
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
 }
 
 export function formatTauriError(err: unknown): string {
