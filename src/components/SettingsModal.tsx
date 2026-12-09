@@ -44,7 +44,7 @@ export function SettingsModal() {
     unloadSkill,
     reloadSkills,
     getSkillSchema,
-    fetchMCPServers,
+    reloadMCPServers,
     addServer,
     removeServer,
     connectServer,
@@ -665,11 +665,11 @@ export function SettingsModal() {
                 </p>
                 <button
                   type="button"
-                  onClick={() => fetchMCPServers()}
+                  onClick={() => reloadMCPServers()}
                   className="text-xs text-blue-400 hover:text-blue-300 flex items-center gap-1"
                 >
                   <RefreshCw className="w-3 h-3" />
-                  Refresh
+                  Reload MCP
                 </button>
               </div>
 

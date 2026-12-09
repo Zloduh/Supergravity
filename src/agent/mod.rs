@@ -95,6 +95,19 @@ pub struct AgentTelemetryEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentBgTaskEvent {
+    pub conversation_id: String,
+    pub task_id: String,
+    pub command: String,
+    pub cwd: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub output_preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: String,
     pub title: String,
@@ -2764,7 +2777,7 @@ impl AgentEngineInner {
                 }
 
                 let out = self
-                    .run_shell_command(cmd_line, workspace_path, wait_ms, is_daemon, task_id)
+                    .run_shell_command(conversation_id, cmd_line, workspace_path, wait_ms, is_daemon, task_id)
                     .await;
                 self.sync_conversation_telemetry(conversation_id).await;
                 out
@@ -3095,8 +3108,15 @@ impl AgentEngineInner {
         result
     }
 
+    async fn emit_bg_task_event(&self, event: AgentBgTaskEvent) {
+        if let Some(handle) = self.app_handle.read().await.as_ref() {
+            let _ = handle.emit("agent-bg-task", event);
+        }
+    }
+
     async fn run_shell_command(
         &self,
+        conversation_id: &str,
         cmd_line: &str,
         workspace_path: Option<&str>,
         wait_ms: u64,
@@ -3164,7 +3184,7 @@ impl AgentEngineInner {
         let bg = Arc::new(BackgroundCommandTask {
             id: task_id.to_string(),
             command: cmd_line.to_string(),
-            cwd,
+            cwd: cwd.clone(),
             status: Arc::new(Mutex::new("running".to_string())),
             exit_code: Arc::new(Mutex::new(None)),
             output: output.clone(),
@@ -3178,11 +3198,23 @@ impl AgentEngineInner {
 
         if is_daemon {
             tokio::time::sleep(std::time::Duration::from_millis(wait_ms.min(1000))).await;
-            return format!("Started daemon task {}:\n{}", task_id, output.lock().await.clone());
+            let preview = output.lock().await.clone();
+            self.emit_bg_task_event(AgentBgTaskEvent {
+                conversation_id: conversation_id.to_string(),
+                task_id: task_id.to_string(),
+                command: cmd_line.to_string(),
+                cwd: cwd.clone(),
+                status: "running".to_string(),
+                exit_code: None,
+                output_preview: preview.chars().rev().take(600).collect::<String>().chars().rev().collect(),
+            })
+            .await;
+            return format!("Started daemon task {}:\n{}", task_id, preview);
         }
 
         let start = std::time::Instant::now();
         let timeout = std::time::Duration::from_millis(wait_ms.max(100));
+        let mut emitted_running = false;
         loop {
             if let Some(child_ref) = bg.child.lock().await.as_mut() {
                 if let Ok(Some(status)) = child_ref.try_wait() {
@@ -3195,13 +3227,49 @@ impl AgentEngineInner {
                         let _ = h.await;
                     }
                     let out = output.lock().await.clone();
+                    if emitted_running {
+                        self.emit_bg_task_event(AgentBgTaskEvent {
+                            conversation_id: conversation_id.to_string(),
+                            task_id: task_id.to_string(),
+                            command: cmd_line.to_string(),
+                            cwd: cwd.clone(),
+                            status: "completed".to_string(),
+                            exit_code: Some(code),
+                            output_preview: out.chars().rev().take(600).collect::<String>().chars().rev().collect(),
+                        })
+                        .await;
+                    }
                     // Prune the completed entry so the map does not grow unboundedly.
                     self.bg_commands.write().await.remove(task_id);
                     return format!("Command exited with code {}.\nOutput:\n{}", code, out);
                 }
             }
+            if !emitted_running && start.elapsed() >= std::time::Duration::from_millis(350) {
+                emitted_running = true;
+                let preview = output.lock().await.clone();
+                self.emit_bg_task_event(AgentBgTaskEvent {
+                    conversation_id: conversation_id.to_string(),
+                    task_id: task_id.to_string(),
+                    command: cmd_line.to_string(),
+                    cwd: cwd.clone(),
+                    status: "running".to_string(),
+                    exit_code: None,
+                    output_preview: preview.chars().rev().take(600).collect::<String>().chars().rev().collect(),
+                })
+                .await;
+            }
             if start.elapsed() >= timeout {
                 let out = output.lock().await.clone();
+                self.emit_bg_task_event(AgentBgTaskEvent {
+                    conversation_id: conversation_id.to_string(),
+                    task_id: task_id.to_string(),
+                    command: cmd_line.to_string(),
+                    cwd: cwd.clone(),
+                    status: "running".to_string(),
+                    exit_code: None,
+                    output_preview: out.chars().rev().take(600).collect::<String>().chars().rev().collect(),
+                })
+                .await;
                 return format!(
                     "Command still running in background (TaskId: {}). Partial output:\n{}",
                     task_id, out

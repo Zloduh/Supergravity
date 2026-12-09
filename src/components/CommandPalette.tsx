@@ -140,6 +140,13 @@ const COMMANDS: CommandItem[] = [
     icon: RefreshCw,
   },
   {
+    id: 'reload-mcp',
+    title: 'Reload MCP Servers from Disk',
+    description: 'Re-scan mcp_config.json and plugin .mcp.json files without restarting',
+    category: 'Actions',
+    icon: RefreshCw,
+  },
+  {
     id: 'theme-dark',
     title: 'Theme: Dark Mode',
     description: 'Switch application appearance to dark theme',
@@ -185,6 +192,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
     saveConfig,
     refreshProviderModels,
     reloadSkills,
+    reloadMCPServers,
     fetchWorkspaceFiles,
     addNotification,
   } = useAppStore();
@@ -322,6 +330,9 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
         break;
       case 'reload-skills':
         await reloadSkills();
+        break;
+      case 'reload-mcp':
+        await reloadMCPServers();
         break;
       case 'theme-dark':
         setTheme('dark');

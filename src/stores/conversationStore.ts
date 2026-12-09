@@ -10,6 +10,7 @@ import type {
 import type { WorktreeMode } from '../types/config';
 import * as agentIpc from '../ipc/agent';
 import { formatTauriError, isTauri } from '../utils/tauri';
+import { useAppStore } from './appStore';
 
 export type {
   AgentTask,
@@ -263,6 +264,48 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         });
       });
 
+      const un8 = await agentIpc.onAgentBgTask((ev) => {
+        set((state) => {
+          const upsertBg = (conv: Conversation): Conversation => {
+            const prev = conv.background_tasks || [];
+            const idx = prev.findIndex((t) => t.task_id === ev.task_id);
+            const entry = {
+              task_id: ev.task_id,
+              command: ev.command,
+              cwd: ev.cwd,
+              status: ev.status,
+              exit_code: ev.exit_code ?? null,
+              output_preview: ev.output_preview || '',
+            };
+            const next =
+              idx >= 0
+                ? prev.map((t, i) => (i === idx ? entry : t))
+                : [...prev, entry];
+            return { ...conv, background_tasks: next };
+          };
+
+          return {
+            conversations: state.conversations.map((c) =>
+              c.id === ev.conversation_id ? upsertBg(c) : c
+            ),
+            activeConversation:
+              state.activeConversation &&
+              state.activeConversation.id === ev.conversation_id
+                ? upsertBg(state.activeConversation)
+                : state.activeConversation,
+          };
+        });
+
+        if (
+          ev.status === 'running' &&
+          ev.conversation_id === get().activeConversationId
+        ) {
+          const app = useAppStore.getState();
+          app.setArtifactPaneTab('tasks');
+          app.setArtifactPaneOpen(true);
+        }
+      });
+
       return () => {
         un1();
         un2();
@@ -271,6 +314,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         un5();
         un6();
         un7();
+        un8();
       };
     },
 

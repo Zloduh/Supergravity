@@ -11,6 +11,10 @@ export function listServers(): Promise<MCPServer[]> {
   return safeInvoke<MCPServer[]>('list_servers');
 }
 
+export function reloadServers(): Promise<MCPServer[]> {
+  return safeInvoke<MCPServer[]>('reload_servers');
+}
+
 export function addServer(config: MCPServerConfig): Promise<MCPServer> {
   return safeInvoke<MCPServer>('add_server', { config });
 }

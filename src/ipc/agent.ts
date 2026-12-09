@@ -154,3 +154,19 @@ export function onAgentTelemetry(
 ): Promise<UnlistenFn> {
   return safeListen<AgentTelemetryEvent>('agent-telemetry', handler);
 }
+
+export interface AgentBgTaskEvent {
+  conversation_id: string;
+  task_id: string;
+  command: string;
+  cwd: string;
+  status: string;
+  exit_code?: number | null;
+  output_preview?: string;
+}
+
+export function onAgentBgTask(
+  handler: (payload: AgentBgTaskEvent) => void
+): Promise<UnlistenFn> {
+  return safeListen<AgentBgTaskEvent>('agent-bg-task', handler);
+}

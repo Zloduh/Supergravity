@@ -304,12 +304,12 @@ function HeadlessTerminalFallback({
   );
 }
 
-type AuxTab = 'artifacts' | 'changes' | 'subagents' | 'tasks' | 'files' | 'terminal';
-
 export function ArtifactPane() {
   const {
     artifactPaneOpen,
     setArtifactPaneOpen,
+    artifactPaneTab: tab,
+    setArtifactPaneTab: setTab,
     activeArtifact,
     setActiveArtifact,
     artifacts,
@@ -340,7 +340,6 @@ export function ArtifactPane() {
     ? activeConversation.workspace_path || convProject?.folders?.[0]?.path || null
     : convProject?.folders?.[0]?.path || (activeWorkspace !== '.' ? activeWorkspace : null);
 
-  const [tab, setTab] = useState<AuxTab>('artifacts');
   const [browsingDir, setBrowsingDir] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'rendered' | 'source'>('rendered');
   const [copied, setCopied] = useState(false);

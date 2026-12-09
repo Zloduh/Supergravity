@@ -82,6 +82,8 @@ function cloneDefaultConfig(): AppConfig {
   return mergeAppConfig(DEFAULT_APP_CONFIG, {});
 }
 
+export type AuxTab = 'artifacts' | 'changes' | 'subagents' | 'tasks' | 'files' | 'terminal';
+
 interface AppState {
   sidebarOpen: boolean;
   terminalOpen: boolean;
@@ -89,6 +91,7 @@ interface AppState {
   settingsOpen: boolean;
   settingsTab: 'providers' | 'mcp' | 'skills';
   artifactPaneOpen: boolean;
+  artifactPaneTab: AuxTab;
   activeArtifact: { title: string; content: string; path?: string; language?: string } | null;
   artifacts: ArtifactItem[];
   theme: ThemeMode;
@@ -114,6 +117,7 @@ interface AppState {
   setSettingsOpen: (open: boolean, tab?: 'providers' | 'mcp' | 'skills') => void;
   setProjectModalOpen: (open: boolean, projectId?: string | null) => void;
   setArtifactPaneOpen: (open: boolean) => void;
+  setArtifactPaneTab: (tab: AuxTab) => void;
   setActiveArtifact: (
     artifact: { title: string; content: string; path?: string; language?: string } | null
   ) => void;
@@ -150,6 +154,7 @@ interface AppState {
   getSkillSchema: (id: string) => Promise<SkillSchema | null>;
 
   fetchMCPServers: () => Promise<void>;
+  reloadMCPServers: () => Promise<MCPServer[]>;
   addServer: (config: MCPServerConfig) => Promise<MCPServer | null>;
   addMCPServer: (config: MCPServerConfig) => Promise<MCPServer | null>;
   removeServer: (id: string) => Promise<boolean>;
@@ -222,6 +227,7 @@ export const useAppStore = create<AppState>((set, get) => {
     settingsOpen: false,
     settingsTab: 'providers',
     artifactPaneOpen: false,
+    artifactPaneTab: 'artifacts' as AuxTab,
     activeArtifact: null,
     artifacts: [],
     theme: 'dark',
@@ -249,7 +255,13 @@ export const useAppStore = create<AppState>((set, get) => {
     setProjectModalOpen: (open, projectId = null) =>
       set({ projectModalOpen: open, editingProjectId: open ? projectId ?? null : null }),
     setArtifactPaneOpen: (open) => set({ artifactPaneOpen: open }),
-    setActiveArtifact: (artifact) => set({ activeArtifact: artifact, artifactPaneOpen: !!artifact }),
+    setArtifactPaneTab: (tab) => set({ artifactPaneTab: tab }),
+    setActiveArtifact: (artifact) =>
+      set((state) => ({
+        activeArtifact: artifact,
+        artifactPaneOpen: !!artifact,
+        artifactPaneTab: artifact ? 'artifacts' : state.artifactPaneTab,
+      })),
     setTheme: (theme) => {
       ensureSystemThemeListener();
       applyThemeToDocument(theme);
@@ -658,6 +670,18 @@ export const useAppStore = create<AppState>((set, get) => {
         set({ mcpServers });
       } catch (err) {
         notifyAndSetError(err, 'Failed to load MCP servers');
+      }
+    },
+
+    reloadMCPServers: async () => {
+      if (!isTauri()) return get().mcpServers;
+      try {
+        const mcpServers = await mcpIpc.reloadServers();
+        set({ mcpServers });
+        return mcpServers;
+      } catch (err) {
+        notifyAndSetError(err, 'Failed to reload MCP servers');
+        return get().mcpServers;
       }
     },
 

@@ -258,6 +258,13 @@ pub mod mcp {
     }
 
     #[tauri::command(rename_all = "snake_case")]
+    pub async fn reload_servers(
+        state: State<'_, AppState>,
+    ) -> Result<Vec<crate::mcp::MCPServer>, String> {
+        state.mcp_client.reload_servers().await.map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
     pub async fn add_server(
         state: State<'_, AppState>,
         config: crate::config::MCPServerConfig,

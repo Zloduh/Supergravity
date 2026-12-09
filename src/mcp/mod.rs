@@ -250,6 +250,50 @@ impl MCPClientManager {
         self.servers.read().await.values().cloned().collect()
     }
 
+    /// Re-scan AppConfig and MCP config files on disk (~/.supergravity/mcp_config.json,
+    /// ~/.mcp.json, ~/.supergravity/plugins/*/.mcp.json) without restarting the app.
+    pub async fn reload_servers(self: &Arc<Self>) -> Result<Vec<MCPServer>> {
+        let mcp_config = self.config.get_mcp_config().await;
+        for server_config in mcp_config.servers {
+            let server = MCPServer {
+                id: server_config.id.clone(),
+                name: server_config.name,
+                transport: server_config.transport,
+                enabled: server_config.enabled,
+                auto_start: server_config.auto_start,
+                status: MCPServerStatus::Disconnected,
+                tools: vec![],
+            };
+            self.servers.write().await.entry(server_config.id).or_insert(server);
+        }
+
+        self.discover_mcp_configs().await;
+
+        let skip_auto = std::env::var("SUPERGRAVITY_OFFLINE_NO_DISCOVER")
+            .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if mcp_config.auto_connect && !skip_auto {
+            let auto_ids: Vec<String> = self
+                .servers
+                .read()
+                .await
+                .values()
+                .filter(|s| {
+                    s.enabled && s.auto_start && s.status == MCPServerStatus::Disconnected
+                })
+                .map(|s| s.id.clone())
+                .collect();
+            for id in auto_ids {
+                let mgr = self.clone();
+                tokio::spawn(async move {
+                    let _ = mgr.connect_server(&id).await;
+                });
+            }
+        }
+
+        Ok(self.list_servers().await)
+    }
+
     pub async fn get_server(&self, id: &str) -> Option<MCPServer> {
         self.servers.read().await.get(id).cloned()
     }

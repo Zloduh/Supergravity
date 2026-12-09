@@ -231,6 +231,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::llm::refresh_provider_models,
             // MCP operations
             commands::mcp::list_servers,
+            commands::mcp::reload_servers,
             commands::mcp::add_server,
             commands::mcp::remove_server,
             commands::mcp::connect_server,
