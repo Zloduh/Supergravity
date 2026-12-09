@@ -441,9 +441,16 @@ impl AgentEngine {
         // leave orphaned shells running.
         if let Some(pids) = self.inner.task_children.write().await.remove(task_id) {
             for pid in pids {
+                #[cfg(unix)]
                 unsafe {
                     let _ = libc::kill(-(pid as i32), libc::SIGTERM);
                     let _ = libc::kill(pid as i32, libc::SIGTERM);
+                }
+                #[cfg(windows)]
+                {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .output();
                 }
             }
         }

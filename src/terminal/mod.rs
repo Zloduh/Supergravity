@@ -3,7 +3,10 @@
 //! Manages pseudo-terminals (PTY) for the integrated terminal drawer.
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::os::unix::io::{FromRawFd, RawFd};
+#[cfg(not(unix))]
+type RawFd = i32;
 use std::sync::Arc;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -194,6 +197,7 @@ impl TerminalManager {
         }
 
         // Attempt real Unix PTY creation first
+        #[cfg(unix)]
         if let Some((master, slave)) = Self::open_unix_pty(cols, rows) {
             unsafe {
                 let slave_in = libc::dup(slave);
@@ -237,6 +241,7 @@ impl TerminalManager {
         }
 
         // Fallback to standard pipes if PTY allocation is unavailable
+        let _ = (cols, rows);
         command.stdin(std::process::Stdio::piped());
         command.stdout(std::process::Stdio::piped());
         command.stderr(std::process::Stdio::piped());
@@ -244,6 +249,7 @@ impl TerminalManager {
         Ok((child, None, None))
     }
 
+    #[cfg(unix)]
     fn open_unix_pty(cols: u16, rows: u16) -> Option<(RawFd, RawFd)> {
         unsafe {
             let mut master: libc::c_int = -1;
@@ -317,6 +323,7 @@ impl TerminalManager {
         }
         drop(terminals);
 
+        #[cfg(unix)]
         if let Some(fd) = master_fd {
             unsafe {
                 let ws = libc::winsize {
@@ -328,6 +335,8 @@ impl TerminalManager {
                 libc::ioctl(fd, libc::TIOCSWINSZ as _, &ws);
             }
         }
+        #[cfg(not(unix))]
+        let _ = master_fd;
 
         Ok(())
     }
@@ -351,26 +360,35 @@ impl TerminalManager {
 
         if let Some(sess) = session {
             if let Some(pid) = sess.pid {
-                let pid_i32 = pid as i32;
-                unsafe {
-                    // Signal only the direct pid, not the whole process group.
-                    libc::kill(pid_i32, libc::SIGTERM);
-                }
-                // Give the process a grace period to exit gracefully before SIGKILL
-                let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
-                let grace = std::time::Duration::from_secs(2);
-                let mut elapsed = std::time::Duration::ZERO;
-                while elapsed < grace {
-                    interval.tick().await;
-                    elapsed += std::time::Duration::from_millis(100);
-                    if unsafe { libc::kill(pid_i32, 0) } != 0 {
-                        break; // process no longer exists
-                    }
-                }
-                if unsafe { libc::kill(pid_i32, 0) } == 0 {
+                #[cfg(unix)]
+                {
+                    let pid_i32 = pid as i32;
                     unsafe {
-                        libc::kill(pid_i32, libc::SIGKILL);
+                        // Signal only the direct pid, not the whole process group.
+                        libc::kill(pid_i32, libc::SIGTERM);
                     }
+                    // Give the process a grace period to exit gracefully before SIGKILL
+                    let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+                    let grace = std::time::Duration::from_secs(2);
+                    let mut elapsed = std::time::Duration::ZERO;
+                    while elapsed < grace {
+                        interval.tick().await;
+                        elapsed += std::time::Duration::from_millis(100);
+                        if unsafe { libc::kill(pid_i32, 0) } != 0 {
+                            break; // process no longer exists
+                        }
+                    }
+                    if unsafe { libc::kill(pid_i32, 0) } == 0 {
+                        unsafe {
+                            libc::kill(pid_i32, libc::SIGKILL);
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .output();
                 }
             }
         }
@@ -425,9 +443,16 @@ impl TerminalManagerInner {
         mut child: tokio::process::Child,
         master_fd: Option<RawFd>,
         _slave_fd: Option<RawFd>,
-        mut rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+        rx: tokio::sync::mpsc::UnboundedReceiver<String>,
     ) {
+        #[allow(unused_mut)]
+        let mut use_pipes = true;
+        #[allow(unused_mut)]
+        let mut rx_opt = Some(rx);
+
+        #[cfg(unix)]
         if let Some(fd) = master_fd {
+            use_pipes = false;
             let read_fd = unsafe { libc::dup(fd) };
             let write_fd = fd;
 
@@ -465,8 +490,9 @@ impl TerminalManagerInner {
                 });
             }
 
-            tokio::spawn(async move {
-                while let Some(data) = rx.recv().await {
+            if let Some(mut rx) = rx_opt.take() {
+                tokio::spawn(async move {
+                    while let Some(data) = rx.recv().await {
                     let bytes = data.into_bytes();
                     let ok = tokio::task::spawn_blocking(move || {
                         let mut offset = 0;
@@ -491,8 +517,13 @@ impl TerminalManagerInner {
                         break;
                     }
                 }
-            });
-        } else {
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = master_fd;
+
+        if use_pipes {
             if let Some(mut stdout) = child.stdout.take() {
                 let tid = terminal_id.clone();
                 let manager_clone = self.clone();
@@ -532,15 +563,17 @@ impl TerminalManagerInner {
             }
 
             if let Some(mut stdin) = child.stdin.take() {
-                tokio::spawn(async move {
-                    use tokio::io::AsyncWriteExt;
-                    while let Some(data) = rx.recv().await {
-                        if stdin.write_all(data.as_bytes()).await.is_err() {
-                            break;
+                if let Some(mut rx) = rx_opt.take() {
+                    tokio::spawn(async move {
+                        use tokio::io::AsyncWriteExt;
+                        while let Some(data) = rx.recv().await {
+                            if stdin.write_all(data.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            let _ = stdin.flush().await;
                         }
-                        let _ = stdin.flush().await;
-                    }
-                });
+                    });
+                }
             }
         }
 
@@ -551,11 +584,14 @@ impl TerminalManagerInner {
 
         let removed_session = self.sessions.write().await.remove(&terminal_id);
         if let Some(sess) = removed_session {
+            #[cfg(unix)]
             if let Some(fd) = sess.master_fd {
                 unsafe {
                     libc::close(fd);
                 }
             }
+            #[cfg(not(unix))]
+            let _ = sess.master_fd;
         }
 
         let final_status = {
