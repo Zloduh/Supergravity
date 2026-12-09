@@ -248,7 +248,7 @@ impl TerminalManager {
         unsafe {
             let mut master: libc::c_int = -1;
             let mut slave: libc::c_int = -1;
-            let ws = libc::winsize {
+            let mut ws = libc::winsize {
                 ws_row: rows.max(1),
                 ws_col: cols.max(1),
                 ws_xpixel: 0,
@@ -259,7 +259,7 @@ impl TerminalManager {
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &ws,
+                &mut ws,
             );
             if rc == 0 && master >= 0 && slave >= 0 {
                 // Set non-blocking mode on master fd works cleanly with async / spawn_blocking
