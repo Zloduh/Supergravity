@@ -191,7 +191,7 @@ jobs:
           - **Arch / CachyOS**: `.pkg.tar.zst` (`sudo pacman -U Supergravity_*.pkg.tar.zst`)
           - **Linux (Debian/Ubuntu/Fedora/Universal)**: `.deb`, `.rpm`, `.AppImage`
           - **Windows**: `.msi`, `.exe` (NSIS installer)
-          - **macOS (Apple Silicon)**: `.dmg`, `.app.tar.gz`
+          - **macOS (Apple Silicon)**: `.dmg`
           EOF
 
       - name: Publish GitHub Release
