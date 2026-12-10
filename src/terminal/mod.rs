@@ -75,6 +75,48 @@ struct TerminalSessionControl {
     pid: Option<u32>,
 }
 
+/// Decode as much of `pending` as forms complete UTF-8 sequences, leaving any
+/// trailing partial sequence buffered for the next read.
+///
+/// PTY and pipe reads are byte-oriented, so a multi-byte character (box
+/// drawing, emoji, or any non-ASCII text) can straddle two reads. Decoding
+/// each read independently with `from_utf8_lossy` replaces the split
+/// character with U+FFFD and discards its remaining bytes, which corrupts
+/// escape sequences and leaves full-screen TUIs rendering as raw codes.
+///
+/// Returns `None` when nothing complete is available yet.
+pub fn decode_utf8_boundary(pending: &mut Vec<u8>) -> Option<String> {
+    if pending.is_empty() {
+        return None;
+    }
+
+    let complete = match std::str::from_utf8(pending) {
+        Ok(s) => s.len(),
+        Err(err) => err.valid_up_to(),
+    };
+
+    if complete == 0 {
+        // Nothing decodable yet; guard against unbounded growth if a
+        // multi-byte sequence never completes.
+        if pending.len() > 8 {
+            let data = String::from_utf8_lossy(pending).to_string();
+            pending.clear();
+            return Some(data);
+        }
+        return None;
+    }
+
+    let data = String::from_utf8(pending[..complete].to_vec())
+        .ok()
+        .or_else(|| Some(String::from_utf8_lossy(&pending[..complete]).to_string()))?;
+    pending.drain(..complete);
+
+    if data.is_empty() {
+        return None;
+    }
+    Some(data)
+}
+
 pub struct TerminalManager {
     terminals: Arc<RwLock<HashMap<String, Terminal>>>,
     config: Arc<ConfigManager>,
@@ -460,6 +502,7 @@ impl TerminalManagerInner {
                 let manager_clone = self.clone();
                 let tid = terminal_id.clone();
                 tokio::spawn(async move {
+                    let mut pending: Vec<u8> = Vec::new();
                     loop {
                         let chunk = tokio::task::spawn_blocking(move || {
                             let mut buf = [0u8; 4096];
@@ -478,10 +521,22 @@ impl TerminalManagerInner {
 
                         match chunk {
                             Some(bytes) => {
-                                let data = String::from_utf8_lossy(&bytes).to_string();
-                                let _ = manager_clone.emit_terminal_output(&tid, &data).await;
+                                pending.extend_from_slice(&bytes);
+                                if let Some(data) = decode_utf8_boundary(&mut pending) {
+                                    let _ =
+                                        manager_clone.emit_terminal_output(&tid, &data).await;
+                                }
                             }
-                            None => break,
+                            None => {
+                                // Flush any trailing partial sequence so the
+                                // final bytes are not silently dropped.
+                                if !pending.is_empty() {
+                                    let data = String::from_utf8_lossy(&pending).to_string();
+                                    pending.clear();
+                                    let _ = manager_clone.emit_terminal_output(&tid, &data).await;
+                                }
+                                break;
+                            }
                         }
                     }
                     unsafe {
@@ -530,14 +585,31 @@ impl TerminalManagerInner {
                 tokio::spawn(async move {
                     use tokio::io::AsyncReadExt;
                     let mut buffer = [0u8; 4096];
+                    let mut pending: Vec<u8> = Vec::new();
                     loop {
                         match stdout.read(&mut buffer).await {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                let data = String::from_utf8_lossy(&buffer[..n]).to_string();
-                                let _ = manager_clone.emit_terminal_output(&tid, &data).await;
+                            Ok(0) => {
+                                if !pending.is_empty() {
+                                    let data = String::from_utf8_lossy(&pending).to_string();
+                                    pending.clear();
+                                    let _ = manager_clone.emit_terminal_output(&tid, &data).await;
+                                }
+                                break;
                             }
-                            Err(_) => break,
+                            Ok(n) => {
+                                pending.extend_from_slice(&buffer[..n]);
+                                if let Some(data) = decode_utf8_boundary(&mut pending) {
+                                    let _ = manager_clone.emit_terminal_output(&tid, &data).await;
+                                }
+                            }
+                            Err(_) => {
+                                if !pending.is_empty() {
+                                    let data = String::from_utf8_lossy(&pending).to_string();
+                                    pending.clear();
+                                    let _ = manager_clone.emit_terminal_output(&tid, &data).await;
+                                }
+                                break;
+                            }
                         }
                     }
                 });
@@ -549,14 +621,31 @@ impl TerminalManagerInner {
                 tokio::spawn(async move {
                     use tokio::io::AsyncReadExt;
                     let mut buffer = [0u8; 4096];
+                    let mut pending: Vec<u8> = Vec::new();
                     loop {
                         match stderr.read(&mut buffer).await {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                let data = String::from_utf8_lossy(&buffer[..n]).to_string();
-                                let _ = manager_clone.emit_terminal_output(&tid, &data).await;
+                            Ok(0) => {
+                                if !pending.is_empty() {
+                                    let data = String::from_utf8_lossy(&pending).to_string();
+                                    pending.clear();
+                                    let _ = manager_clone.emit_terminal_output(&tid, &data).await;
+                                }
+                                break;
                             }
-                            Err(_) => break,
+                            Ok(n) => {
+                                pending.extend_from_slice(&buffer[..n]);
+                                if let Some(data) = decode_utf8_boundary(&mut pending) {
+                                    let _ = manager_clone.emit_terminal_output(&tid, &data).await;
+                                }
+                            }
+                            Err(_) => {
+                                if !pending.is_empty() {
+                                    let data = String::from_utf8_lossy(&pending).to_string();
+                                    pending.clear();
+                                    let _ = manager_clone.emit_terminal_output(&tid, &data).await;
+                                }
+                                break;
+                            }
                         }
                     }
                 });
