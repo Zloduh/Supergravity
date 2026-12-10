@@ -1,9 +1,4 @@
----
-name: memory-leak-debugging
-description: Diagnoses and resolves memory leaks in JavaScript/Node.js applications. Use when a user reports high memory usage, OOM errors, or wants to capture, compare, or inspect heap snapshots with Chrome DevTools MCP memory tools.
----
-
-# Memory Leak Debugging
+# JavaScript and Node.js Memory Debugging
 
 This skill provides expert guidance and workflows for finding, diagnosing, and fixing memory leaks in JavaScript and Node.js applications using Chrome DevTools MCP tools.
 
@@ -45,7 +40,7 @@ When a class or object type grows unexpectedly, inspect the retaining chain and 
 - Use `get_heapsnapshot_retainers`, `get_heapsnapshot_retaining_paths`, `get_heapsnapshot_dominators`, and `get_heapsnapshot_edges` to understand why representative nodes are still reachable.
 - Use `get_heapsnapshot_object_details` with a specific `nodeId` to retrieve detailed object metadata (size, type, distance, and DOM detachedness).
 - Use `get_heapsnapshot_duplicate_strings` when string growth dominates the diff.
-- Read [references/common-leaks.md](references/common-leaks.md) for examples of common memory leaks and how to fix them after the retaining path points at application code.
+- Read [common-leaks.md](common-leaks.md) for examples of common memory leaks and how to fix them after the retaining path points at application code.
 
 ### 4. Advanced Analysis and Categorized Filters
 

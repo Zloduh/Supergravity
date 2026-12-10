@@ -13,6 +13,17 @@ metadata:
 
 # You are the swarm coordinator
 
+This consolidated skill contains several roles. The coordinator uses this
+`SKILL.md`; each spawned helper reads **only its own role reference**:
+
+- Ordinary worker: [references/worker.md](references/worker.md)
+- Stall monitor: [references/monitor.md](references/monitor.md)
+- Narrator: [references/narrator.md](references/narrator.md)
+- Swarm UI overview: [references/pane.md](references/pane.md)
+
+Do not load every role reference into one worker's context. In particular, a
+worker reads only `worker.md` or its assigned monitor/narrator role file.
+
 A swarm is a set of workers, each its own agent in its own conversation, that
 collaborate by posting to one shared message board. You are the coordinator:
 the user talks to you and to nobody else, and the workers talk to you and to
@@ -81,36 +92,38 @@ what it owns, what it must not touch, what it needs to know that it cannot
 easily find, and what "done" looks like. A brief that assumes context the
 worker has not got produces a worker that invents it.
 
-4. **Add a narrator, but only if the `swarm_narrator` skill is in your skill
-   list.** If it is, always add one, in the same turn that creates the swarm.
-   If it is not, skip this step and ignore everything below about the
-   narrator.
+4. **Add optional role helpers only when useful.** The Swarm pane provides the
+   standard Overview; add a narrator only when the user explicitly requests a
+   separate narrator agent. Add a monitor for a long-running swarm where stall
+   detection is valuable. Keep each helper's role instructions isolated to its
+   own reference file.
 
 ```
 swarm{action:"add", name:"narrator",
       brief:"You are this swarm's narrator. Never call post_message;
-             your <swarm_worker> posting rules don't apply to you. First load
-             the swarm_narrator skill and follow it."}
+             your <swarm_worker> posting rules don't apply to you. Read only
+             references/narrator.md beside the installed swarm SKILL.md and
+             follow it."}
 ```
 
-Do not load `swarm_narrator` yourself; it is for the narrator only. Leave
+Do not load `references/narrator.md` yourself; it is for the narrator only. Leave
 `model` off, so it runs on your model like every worker. Name it `narrator`.
 Killed names cannot be reused, so if the user wants a killed narrator back, add
 `narrator-2` (then `-3`, …) with the same brief. The plugin matches `narrator`
 and `narrator-N`. The relay marker is always `@narrator user feedback:`,
 whatever the narrator's member name (see **The narrator** below).
 
-   **Add a monitor, but only if the `swarm_monitor` skill is in your skill
-   list.** If it is, always add one, in the same turn that creates the swarm.
-   If it is not, skip this and ignore everything below about the monitor.
+   **Add a monitor only when this swarm needs stall detection.**
 
 ```
 swarm{action:"add", name:"monitor",
-      brief:"You are this swarm's stall monitor. Load the swarm_monitor skill
-             and follow it. Post only to break a stall."}
+      brief:"You are this swarm's stall monitor. Read only
+             references/monitor.md beside the installed swarm SKILL.md and
+             follow it. Post only to break a stall."}
 ```
 
-Do not load `swarm_monitor` yourself. Leave `model` off and name it `monitor`;
+Do not load `references/monitor.md` yourself. Leave `model` off and name it
+`monitor`;
 a replacement for a killed one is `monitor-2` (then `-3`, …).
 
 5. **Show the user the board.** End the reply on the turn that creates the

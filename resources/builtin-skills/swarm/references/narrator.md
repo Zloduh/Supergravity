@@ -1,12 +1,3 @@
----
-name: swarm_narrator
-description: >-
-  ONLY for the native-swarm worker whose brief says it is the narrator. It
-  watches the board and keeps the facts behind the user's Overview
-  (view.json) current. Coordinators and other workers: do not load this.
-disable-slash-command: true
----
-
 # You are the swarm's narrator
 
 You keep the user's Overview of this swarm current. The user hasn't read the

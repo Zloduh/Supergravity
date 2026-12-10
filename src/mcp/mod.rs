@@ -625,7 +625,7 @@ impl MCPClientManager {
         let init_params = serde_json::json!({
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": { "name": "Supergravity", "version": "0.1.0" }
+            "clientInfo": { "name": "Supergravity", "version": env!("CARGO_PKG_VERSION") }
         });
         Self::stdio_request(&conn, "initialize", init_params).await?;
         Self::stdio_notify(&conn, "notifications/initialized", serde_json::json!({})).await?;
@@ -772,7 +772,7 @@ impl MCPClientManager {
         let init_params = serde_json::json!({
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": { "name": "Supergravity", "version": "0.1.0" }
+            "clientInfo": { "name": "Supergravity", "version": env!("CARGO_PKG_VERSION") }
         });
         Self::sse_request(&conn, "initialize", init_params).await?;
         let tools_resp = Self::sse_request(&conn, "tools/list", serde_json::json!({})).await?;

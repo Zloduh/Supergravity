@@ -165,7 +165,7 @@ Enter the base URL (e.g. `http://127.0.0.1:11434/v1`) and, if needed, an API key
 |---|---|
 | App config | Platform config directory (`~/Library/Application Support/com.supergravity.Supergravity/config.toml` on macOS; `~/.config/supergravity/config.toml` on Linux; override with `SUPERGRAVITY_CONFIG_PATH`) |
 | MCP servers | `~/.supergravity/mcp_config.json`, `~/.supergravity/plugins/*.mcp.json` |
-| Skills | `~/.agents/skills`, `~/.claude/skills`, workspace dirs, built-ins |
+| Skills | `~/.agents/skills`, `~/.claude/skills`, workspace dirs, built-ins ([update policy](./docs/BUILTIN_SKILLS.md)) |
 | Rules | `AGENTS.md`, `.agents/rules/*.md`, `.cursorrules` |
 | Hooks | `.agents/hooks.json` |
 

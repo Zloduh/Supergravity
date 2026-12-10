@@ -17,6 +17,33 @@ use walkdir::WalkDir;
 
 use crate::config::ConfigManager;
 
+const LEGACY_BUILTIN_SKILL_DIRS: &[&str] = &[
+    "a11y-debugging",
+    "agy-customizations",
+    "automation",
+    "chrome-devtools",
+    "conversations",
+    "cookie-debugging",
+    "debug-optimize-lcp",
+    "generative_ui",
+    "mcp-app-development",
+    "memory-leak-debugging",
+    "migrate-agent-settings",
+    "migrate-workflows",
+    "native_swarm",
+    "permissioned-github",
+    "plugin",
+    "run-workflow",
+    "supergravity-expert",
+    "supergravity_guide",
+    "swarm_monitor",
+    "swarm_narrator",
+    "swarm_pane",
+    "troubleshooting",
+    "tutor",
+    "ui-plugin-navigation",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Skill {
     pub id: String,
@@ -74,10 +101,9 @@ impl SkillManager {
         Ok(manager)
     }
 
-    /// Copy bundled default builtin skills from resources/ to ~/.supergravity/builtin/skills/
-    /// so new users get them automatically on first launch.
+    /// Reconcile app-owned builtin skills with the bundled source of truth.
     async fn copy_default_builtin_skills(&self) -> Result<()> {
-        // Respect offline/no-discover mode for tests
+        // Respect offline/no-discover mode for tests and explicitly offline launches.
         if std::env::var_os("SUPERGRAVITY_OFFLINE_NO_DISCOVER").is_some() {
             return Ok(());
         }
@@ -92,44 +118,106 @@ impl SkillManager {
             }
         };
 
-        let dest_dir = Self::home_dir()
-            .join(".supergravity")
-            .join("builtin")
-            .join("skills");
+        let builtin_root = Self::home_dir().join(".supergravity").join("builtin");
+        let dest_dir = builtin_root.join("skills");
+        let manifest_path = builtin_root.join("skills-manifest.json");
         std::fs::create_dir_all(&dest_dir)?;
 
-        let mut subdirs: Vec<PathBuf> = std::fs::read_dir(&bundled_dir)?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
+        let mut subdirs = Vec::new();
+        for entry in std::fs::read_dir(&bundled_dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                subdirs.push(path);
+            }
+        }
         subdirs.sort();
 
-        let mut seeded = 0usize;
+        let mut shipped = Vec::new();
         for subdir in subdirs {
-            let manifest_name = ["SKILL.md", "skill.json", "skill.yaml", "skill.yml"]
+            let has_manifest = ["SKILL.md", "skill.json", "skill.yaml", "skill.yml"]
                 .iter()
-                .copied()
-                .find(|name| subdir.join(name).is_file());
-            let Some(manifest_name) = manifest_name else { continue };
-
-            let Some(name) = subdir.file_name() else {
+                .any(|name| subdir.join(name).is_file());
+            if !has_manifest {
                 continue;
+            }
+
+            let Some(name) = subdir.file_name().and_then(|name| name.to_str()) else {
+                anyhow::bail!("Bundled skill directory has a non-UTF8 name: {}", subdir.display());
             };
+            let name = name.to_string();
+            if !Self::is_safe_skill_directory_name(&name) {
+                anyhow::bail!("Invalid bundled skill directory name: {}", name);
+            }
+            shipped.push((subdir, name));
+        }
+
+        let shipped_names: std::collections::HashSet<String> =
+            shipped.iter().map(|(_, name)| name.clone()).collect();
+        let previously_managed: Vec<String> = if manifest_path.is_file() {
+            let bytes = std::fs::read(&manifest_path)?;
+            match serde_json::from_slice::<Vec<String>>(&bytes) {
+                Ok(names) => names,
+                Err(error) => {
+                    tracing::warn!(
+                        path = %manifest_path.display(),
+                        %error,
+                        "Invalid builtin skill ownership manifest; using legacy shipped names"
+                    );
+                    LEGACY_BUILTIN_SKILL_DIRS.iter().map(|name| name.to_string()).collect()
+                }
+            }
+        } else {
+            LEGACY_BUILTIN_SKILL_DIRS.iter().map(|name| name.to_string()).collect()
+        };
+
+        let mut replaced = 0usize;
+        for (source, name) in &shipped {
             let dest = dest_dir.join(name);
-            // Copy-if-missing: only seed when the dest manifest does not exist yet
-            if !dest.join(manifest_name).exists() {
-                Self::copy_dir_all(&subdir, &dest)?;
-                seeded += 1;
+            if dest.is_dir() {
+                std::fs::remove_dir_all(&dest)?;
+            } else if dest.exists() {
+                std::fs::remove_file(&dest)?;
+            }
+            Self::copy_dir_all(source, &dest)?;
+            replaced += 1;
+        }
+
+        let mut pruned = 0usize;
+        for name in previously_managed {
+            if !Self::is_safe_skill_directory_name(&name) {
+                tracing::warn!(skill_dir = %name, "Ignoring unsafe skill ownership manifest entry");
+                continue;
+            }
+            if shipped_names.contains(&name) {
+                continue;
+            }
+            let stale = dest_dir.join(&name);
+            if stale.is_dir() {
+                std::fs::remove_dir_all(&stale)?;
+                pruned += 1;
+            } else if stale.exists() {
+                std::fs::remove_file(&stale)?;
+                pruned += 1;
             }
         }
 
+        let mut manifest_names: Vec<String> = shipped_names.into_iter().collect();
+        manifest_names.sort();
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest_names)?)?;
         tracing::info!(
-            seeded,
+            replaced,
+            pruned,
+            skill_count = manifest_names.len(),
             dest = %dest_dir.display(),
-            "Seeded bundled builtin skills"
+            "Reconciled bundled builtin skills"
         );
         Ok(())
+    }
+
+    fn is_safe_skill_directory_name(name: &str) -> bool {
+        let path = Path::new(name);
+        path.components().count() == 1
+            && path.file_name().and_then(|value| value.to_str()) == Some(name)
     }
 
     /// Locate the bundled builtin-skills resource directory.

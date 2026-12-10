@@ -1,5 +1,5 @@
 ---
-name: agy-customizations
+name: customizations
 description: >-
   Comprehensive guide and reference for the Supergravity Customization System.
   Use to explain how customizations work, their loading priority, discovery mechanisms,
@@ -27,6 +27,7 @@ Type            | Config File/Folder           | Scope                     | Bes
 **Plugins**     | `plugins/<name>/plugin.json` | Bundle                    | Packaging related skills, rules, and MCP configs into a single unit.                    | [Plugins Guide](./docs/plugins.md)
 **Hooks**       | `hooks.json`                 | Lifecycle Event           | Running scripts/commands at specific agent lifecycle points (e.g., pre-tool execution). | [Hooks Guide](./docs/hooks.md)
 **MCP Servers** | `mcp_config.json`            | Tool Integration          | Connecting the agent to external services and custom tool providers.                    | [MCP Guide](./docs/mcp_servers.md)
+**Sidecars**    | Plugin sidecar documentation | Auxiliary Processes        | Running supporting processes alongside a customization.                                 | [Sidecars Guide](https://supergravity.dev/docs/sidecars.md)
 
 --------------------------------------------------------------------------------
 

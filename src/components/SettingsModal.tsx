@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { getVersion } from '@tauri-apps/api/app';
 import {
   X,
   Server,
@@ -14,7 +15,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { useAppStore } from '../stores/appStore';
-import { openExternal } from '../utils/tauri';
+import { isTauri, openExternal } from '../utils/tauri';
 import type { ThemeMode, ApprovalMode } from '../types/config';
 
 type ModalTab = 'providers' | 'mcp' | 'skills' | 'preferences';
@@ -62,6 +63,7 @@ export function SettingsModal() {
   } = useAppStore();
 
   const [tab, setTab] = useState<ModalTab>(settingsTab);
+  const [applicationVersion, setApplicationVersion] = useState<string | null>(null);
   const defaultModelId = selectedModel || config.llm.default_model || '';
   const providerContextLength = providers
     .find((provider) => provider.id === activeProviderId)
@@ -127,6 +129,22 @@ export function SettingsModal() {
   useEffect(() => {
     setTab(settingsTab);
   }, [settingsTab]);
+
+  useEffect(() => {
+    if (!settingsOpen || !isTauri()) return;
+    let active = true;
+    getVersion()
+      .then((version) => {
+        if (active) setApplicationVersion(version);
+      })
+      .catch((error) => {
+        console.error('Failed to read application version:', error);
+        if (active) setApplicationVersion(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [settingsOpen]);
 
   useEffect(() => {
     if (!settingsOpen) return;
@@ -1301,7 +1319,12 @@ export function SettingsModal() {
               <div className="pt-4 border-t border-gray-800 flex items-center justify-between gap-3 flex-wrap">
                 <div className="text-xs text-gray-400">
                   <span className="font-medium text-gray-200">
-                    Supergravity {updateInfo?.current_version ? `v${updateInfo.current_version}` : 'v0.1.3'}
+                    Supergravity{' '}
+                    {applicationVersion
+                      ? `v${applicationVersion}`
+                      : updateInfo?.current_version
+                        ? `v${updateInfo.current_version}`
+                        : 'version unavailable'}
                   </span>
                   {updateInfo?.update_available && updateInfo.latest_version ? (
                     <span className="ml-2 text-emerald-400">

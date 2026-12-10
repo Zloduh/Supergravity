@@ -1,11 +1,50 @@
 ---
-name: supergravity-expert
-description: Expert knowledge of Supergravity architecture, codebase, and internals. Use for questions about how Supergravity works, debugging issues, configuration, or understanding internal systems.
+name: supergravity
+description: >-
+  Unified guide to using and understanding Supergravity: its desktop app,
+  configuration, architecture, CLI, IDE, SDK, and customization system. Use
+  for product questions, troubleshooting, and internal codebase questions.
 ---
 
-# Supergravity Expert Skill
+# Supergravity Guide and Internals
 
 This skill provides deep knowledge of Supergravity's architecture, codebase, and internals. It can answer questions about how Supergravity works, help debug issues, explain configuration, and guide users through internal systems.
+
+## Choose the relevant product surface
+
+These references cover more than one Supergravity product. Identify the product
+the user means before applying instructions; the application in this repository
+is a Tauri v2 desktop app.
+
+- CLI usage: [references/cli.md](references/cli.md)
+- IDE usage: [references/ide.md](references/ide.md)
+- Desktop app usage: [references/app.md](references/app.md)
+- Python SDK: [references/sdk.md](references/sdk.md)
+- Customizations include skills, rules, plugins, hooks, MCP, and sidecars. Use
+  the dedicated `customizations` skill for detailed setup instructions.
+- For the latest public documentation, use the official sitemap and fetch the
+  relevant Markdown page rather than treating an old reference as authoritative.
+
+## Public documentation map
+
+The public documentation index is `https://supergravity.dev/llms.txt`. Append
+`.md` to documentation page URLs to fetch their Markdown versions. Useful
+starting points:
+
+- Getting started: `https://supergravity.dev/docs/getting-started.md`
+- Skills, rules, hooks, plugins, and sidecars:
+  `https://supergravity.dev/docs/skills.md`,
+  `https://supergravity.dev/docs/rules.md`,
+  `https://supergravity.dev/docs/hooks.md`,
+  `https://supergravity.dev/docs/plugins.md`,
+  `https://supergravity.dev/docs/sidecars.md`
+- MCP: `https://supergravity.dev/docs/mcp.md`
+- Browser automation: `https://supergravity.dev/docs/ide/browser.md`
+- Permissions and terminal sandbox:
+  `https://supergravity.dev/docs/permissions.md`,
+  `https://supergravity.dev/docs/sandbox.md`
+- Changelog: `https://supergravity.dev/docs/changelog.md`. Search the saved
+  content for the requested product heading and read only its newest entries.
 
 ## Core Architecture
 
@@ -117,4 +156,5 @@ Ask me about:
 - Image/vision handling and the recent fixes
 - Building, testing, releasing
 
-I have full context of the codebase from recent debugging sessions.
+Use this as a navigation guide, not as proof of current behavior. Inspect the
+current source and verify behavior before reporting implementation details.

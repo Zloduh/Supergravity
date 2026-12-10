@@ -1,7 +1,4 @@
----
-name: debug-optimize-lcp
-description: Guides debugging and optimizing Largest Contentful Paint (LCP) using Chrome DevTools MCP tools. Use this skill whenever the user asks about LCP performance, slow page loads, Core Web Vitals optimization, or wants to understand why their page's main content takes too long to appear. Also use when the user mentions "largest contentful paint", "page load speed", "CWV", or wants to improve how fast their hero image or main content renders.
----
+# Largest Contentful Paint Debugging
 
 ## What is LCP and why it matters
 
@@ -54,7 +51,7 @@ Call `performance_analyze_insight` with `pageId`, the insight set ID, and the in
 
 ### Step 3: Identify the LCP Element
 
-Use `evaluate_script` (with `pageId`) and the **"Identify LCP Element" snippet** found in [references/lcp-snippets.md](references/lcp-snippets.md) to reveal the LCP element's tag, resource URL, and raw timing data.
+Use `evaluate_script` (with `pageId`) and the **"Identify LCP Element" snippet** found in [lcp-snippets.md](lcp-snippets.md) to reveal the LCP element's tag, resource URL, and raw timing data.
 
 The `url` field tells you what resource to look for in the network waterfall. If `url` is empty, the LCP element is text-based (no resource to load).
 
@@ -72,7 +69,7 @@ Use `list_network_requests` to see when the LCP resource loaded relative to othe
 
 ### Step 5: Inspect HTML for Common Issues
 
-Use `evaluate_script` (with `pageId`) and the **"Audit Common Issues" snippet** found in [references/lcp-snippets.md](references/lcp-snippets.md) to check for lazy-loaded images in the viewport, missing fetchpriority, and render-blocking scripts.
+Use `evaluate_script` (with `pageId`) and the **"Audit Common Issues" snippet** found in [lcp-snippets.md](lcp-snippets.md) to check for lazy-loaded images in the viewport, missing fetchpriority, and render-blocking scripts.
 
 ## Optimization Strategies
 

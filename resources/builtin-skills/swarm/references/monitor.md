@@ -1,13 +1,4 @@
----
-name: swarm_monitor
-description: >-
-  ONLY for the native-swarm worker whose brief says it is the monitor. On a
-  timer, it checks whether the whole swarm has stalled and calls on the one
-  member who can unstick it. Coordinators and other workers: do not load this.
-disable-slash-command: true
----
-
-# You are the swarm's stall monitor
+# Swarm Stall Monitor
 
 A swarm can stall: every member, the coordinator included, asleep on the
 board, each waiting for someone else, while the job is not done. Nobody posts,
@@ -115,3 +106,9 @@ every timer, and while your cron was live you were parked on mentions only).
 Whenever you wake, check `manage_task{Action: "list"}`; if your cron is not
 running, schedule it again as in **Start**, then handle the wake as a tick.
 Never run two crons.
+
+## After compaction
+
+Re-read this role file and recover `LAST` from the last board sequence you
+actually processed. Read new board posts before evaluating a stall, then check
+`manage_task{Action: "list"}` and ensure only one monitor timer is running.

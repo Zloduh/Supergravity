@@ -1,13 +1,3 @@
----
-name: swarm_pane
-description: >-
-  ONLY for the coordinator of an active /swarm session. What the coordinator
-  writes so the Swarm UI's Overview can show the swarm's goal, its groups of
-  work and a screenshot timeline; load it before you brief and add the first
-  workers. Outside /swarm, do not load this.
-disable-slash-command: true
----
-
 # The Swarm UI's Overview
 
 The Swarm UI builds its Overview from the board and roster. Two small things

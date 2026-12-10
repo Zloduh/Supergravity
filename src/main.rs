@@ -43,7 +43,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(subcmd) = args.get(1).map(|s| s.as_str()) {
         match subcmd {
             "--help" | "-h" | "help" => {
-                println!("Supergravity (v0.1.0) - Local-First Agentic AI IDE & CLI");
+                println!(
+                    "Supergravity (v{}) - Local-First Agentic AI IDE & CLI",
+                    env!("CARGO_PKG_VERSION")
+                );
                 println!("Usage:");
                 println!("  supergravity                        Launch Tauri Desktop App");
                 println!("  supergravity run <prompt>           Run an agent task from the terminal CLI");
@@ -53,7 +56,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--version" | "-V" => {
-                println!("supergravity 0.1.0");
+                println!("supergravity {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             _ => {}
