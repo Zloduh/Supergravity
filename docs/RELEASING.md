@@ -19,19 +19,11 @@ Do not confuse dependency versions in either lockfile with the application
 version. Do not rely on updating only one manifest: the build, update checker,
 bundle metadata, and displayed version use different sources.
 
-Before tagging, audit version display paths. The update checker derives its
-current version from `CARGO_PKG_VERSION`; also verify the CLI `--version`,
-Settings display, and MCP `clientInfo` values. Product version strings should
-come from the package version, not hard-coded literals.
-
-Known version-display follow-ups for the next application release:
-
-- `src/main.rs` CLI `--version` currently prints `0.1.0`.
-- Both stdio and SSE MCP `clientInfo` blocks in `src/mcp/mod.rs` currently send
-  `0.1.0`.
-- `src/components/SettingsModal.tsx` has a `v0.1.3` fallback when updater data is
-  unavailable; retain a fallback only if it is derived from the package
-  version.
+Before tagging, audit version display paths. The update checker and CLI derive
+their version from `CARGO_PKG_VERSION`; Tauri's Settings display uses
+`getVersion()`, and MCP `clientInfo` uses the same package version. Verify the
+CLI `--version` and Settings display against the intended release version.
+Product version strings must not be hard-coded.
 
 ## Release checklist
 

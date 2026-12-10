@@ -6,6 +6,7 @@ writing a bug report or preparing a release:
 - [Bug reporting](docs/BUG_REPORTING.md)
 - [Versioning and releases](docs/RELEASING.md)
 - [Release notes template](docs/RELEASE_NOTES_TEMPLATE.md)
+- [Built-in skill lifecycle](docs/BUILTIN_SKILLS.md)
 
 ## Engineering work
 
