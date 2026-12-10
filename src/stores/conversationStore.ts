@@ -13,6 +13,8 @@ import { formatTauriError, isTauri } from '../utils/tauri';
 import { useAppStore } from './appStore';
 import { useTerminalStore } from './terminalStore';
 
+const DEFAULT_CONTEXT_LIMIT = 262144;
+
 export type {
   AgentTask,
   Conversation,
@@ -151,7 +153,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
       tokensGenerated: 0,
       tokensPerSec: 0,
       contextTokens: 0,
-      contextLimit: 131072,
+      contextLimit: DEFAULT_CONTEXT_LIMIT,
     },
     loading: false,
     error: null,
@@ -339,10 +341,22 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         const conversations = await agentIpc.listConversations();
         set((state) => {
           const activeId = state.activeConversationId || conversations[0]?.id || null;
+          const activeChanged = activeId !== state.activeConversationId;
           return {
             conversations,
             activeConversationId: activeId,
             activeConversation: conversations.find((c) => c.id === activeId) || null,
+            ...(activeChanged
+              ? {
+                  telemetry: {
+                    modelState: 'ready',
+                    tokensGenerated: 0,
+                    tokensPerSec: 0,
+                    contextTokens: 0,
+                    contextLimit: DEFAULT_CONTEXT_LIMIT,
+                  },
+                }
+              : {}),
             loading: false,
           };
         });
@@ -373,6 +387,13 @@ export const useConversationStore = create<ConversationState>((set, get) => {
             conversations: upsertConversation(state.conversations, conv),
             activeConversationId: conv.id,
             activeConversation: conv,
+            telemetry: {
+              modelState: 'ready',
+              tokensGenerated: 0,
+              tokensPerSec: 0,
+              contextTokens: 0,
+              contextLimit: DEFAULT_CONTEXT_LIMIT,
+            },
           }));
           return conv;
         }
@@ -389,6 +410,13 @@ export const useConversationStore = create<ConversationState>((set, get) => {
             conversations: upsertConversation(state.conversations, conversation),
             activeConversationId: conversation.id,
             activeConversation: conversation,
+            telemetry: {
+              modelState: 'ready',
+              tokensGenerated: 0,
+              tokensPerSec: 0,
+              contextTokens: 0,
+              contextLimit: DEFAULT_CONTEXT_LIMIT,
+            },
             loading: false,
           }));
           return conversation;
@@ -467,6 +495,13 @@ export const useConversationStore = create<ConversationState>((set, get) => {
                   streamingContent: '',
                   streamingReasoning: '',
                   streamingMessageId: null,
+                  telemetry: {
+                    modelState: 'ready',
+                    tokensGenerated: 0,
+                    tokensPerSec: 0,
+                    contextTokens: 0,
+                    contextLimit: DEFAULT_CONTEXT_LIMIT,
+                  },
                 }
               : {}),
           };
@@ -480,6 +515,13 @@ export const useConversationStore = create<ConversationState>((set, get) => {
       set((state) => ({
         activeConversationId: conversationId,
         activeConversation: state.conversations.find((c) => c.id === conversationId) || null,
+        telemetry: {
+          modelState: 'ready',
+          tokensGenerated: 0,
+          tokensPerSec: 0,
+          contextTokens: 0,
+          contextLimit: DEFAULT_CONTEXT_LIMIT,
+        },
         streamingContent: '',
         streamingReasoning: '',
         streamingMessageId: null,
@@ -641,6 +683,17 @@ export const useConversationStore = create<ConversationState>((set, get) => {
                 conversations: upsertConversation(state.conversations, conv),
                 activeConversationId: state.activeConversationId ?? conv.id,
                 activeConversation: state.activeConversation ?? conv,
+                ...(!state.activeConversationId
+                  ? {
+                      telemetry: {
+                        modelState: 'ready',
+                        tokensGenerated: 0,
+                        tokensPerSec: 0,
+                        contextTokens: 0,
+                        contextLimit: DEFAULT_CONTEXT_LIMIT,
+                      },
+                    }
+                  : {}),
               }));
             })
             .catch(() => {});

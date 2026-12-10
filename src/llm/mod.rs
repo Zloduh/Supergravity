@@ -12,7 +12,10 @@ use anyhow::Result;
 use uuid::Uuid;
 use chrono::{DateTime, Utc};
 
-use crate::config::{LLMProviderConfig, LLMProviderType};
+use crate::config::{
+    LLMProviderConfig, LLMProviderType, INHERITED_CONTEXT_FALLBACK,
+};
+use url::{Host, Url};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LLMProvider {
@@ -323,6 +326,75 @@ pub struct ModelsResponse {
     pub data: Vec<LLMModel>,
 }
 
+struct ProviderContextInfo {
+    context_length: u32,
+    model: Option<String>,
+}
+
+fn is_local_provider_host(host: Host<&str>) -> bool {
+    match host {
+        Host::Domain(domain) => {
+            domain.eq_ignore_ascii_case("localhost")
+                || domain.to_ascii_lowercase().ends_with(".localhost")
+        }
+        Host::Ipv4(address) => {
+            address.is_private()
+                || address.is_loopback()
+                || (address.octets()[0] == 169 && address.octets()[1] == 254)
+        }
+        Host::Ipv6(address) => {
+            address.is_loopback() || (address.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+async fn get_provider_json(client: &Client, url: Url) -> Option<serde_json::Value> {
+    let response = client.get(url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json().await.ok()
+}
+
+fn context_length_from_payload(value: &serde_json::Value) -> Option<u32> {
+    let meta = value.get("meta");
+    let generation = value.get("default_generation_settings");
+    let candidates = [
+        value.get("context_length"),
+        value.get("max_context"),
+        value.get("max_context_length"),
+        value.get("ctx_size"),
+        value.get("n_ctx"),
+        meta.and_then(|meta| meta.get("context_length")),
+        meta.and_then(|meta| meta.get("max_context")),
+        meta.and_then(|meta| meta.get("max_context_length")),
+        meta.and_then(|meta| meta.get("ctx_size")),
+        meta.and_then(|meta| meta.get("n_ctx")),
+        generation.and_then(|settings| settings.get("context_length")),
+        generation.and_then(|settings| settings.get("max_context")),
+        generation.and_then(|settings| settings.get("ctx_size")),
+        generation.and_then(|settings| settings.get("n_ctx")),
+    ];
+    candidates.into_iter().flatten().find_map(|candidate| {
+        let value = candidate
+            .as_u64()
+            .or_else(|| candidate.as_str().and_then(|value| value.parse::<u64>().ok()))?;
+        u32::try_from(value).ok().filter(|value| *value > 0)
+    })
+}
+
+fn provider_context_matches_model(reported_model: &str, model: &LLMModel) -> bool {
+    let reported_model = reported_model.trim();
+    model.id.eq_ignore_ascii_case(reported_model)
+        || model.name.eq_ignore_ascii_case(reported_model)
+        || model
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("label"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|label| label.eq_ignore_ascii_case(reported_model))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LLMManagerOptions {
     pub skip_discovery: bool,
@@ -564,6 +636,45 @@ impl LLMProviderManager {
         Self::probe_provider_with_client(&self.probe_client, provider).await
     }
 
+    async fn local_provider_context(&self, provider: &LLMProvider) -> Option<ProviderContextInfo> {
+        let mut root = Url::parse(&provider.base_url).ok()?;
+        if !matches!(root.scheme(), "http" | "https") || !is_local_provider_host(root.host()?) {
+            return None;
+        }
+        root.set_path("/");
+        root.set_query(None);
+        root.set_fragment(None);
+        let _ = root.set_username("");
+        let _ = root.set_password(None);
+        let health_url = root.join("health").ok()?;
+        let props_url = root.join("props").ok()?;
+
+        let (health, props) = tokio::join!(
+            get_provider_json(&self.probe_client, health_url),
+            get_provider_json(&self.probe_client, props_url)
+        );
+        let context_length = props
+            .as_ref()
+            .and_then(context_length_from_payload)
+            .or_else(|| health.as_ref().and_then(context_length_from_payload))?;
+        let model = health
+            .as_ref()
+            .and_then(|value| value.get("model"))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                props
+                    .as_ref()
+                    .and_then(|value| value.get("model"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(str::to_string);
+
+        Some(ProviderContextInfo {
+            context_length,
+            model,
+        })
+    }
+
     pub async fn refresh_provider_models(&self, id: &str) -> Result<()> {
         let provider = {
             let providers = self.providers.read().await;
@@ -615,20 +726,23 @@ impl LLMProviderManager {
             }
         };
 
+        let local_context = self.local_provider_context(&provider).await;
+        let model_count = models_resp.data.len();
         for m in &mut models_resp.data {
-            if m.context_length.is_none() {
-                if let Some(ctx) = m
-                    .meta
-                    .as_ref()
-                    .and_then(|meta| {
-                        meta.get("context_length")
-                            .or_else(|| meta.get("ctx_size"))
-                            .or_else(|| meta.get("n_ctx"))
-                            .or_else(|| meta.get("max_context_length"))
-                    })
-                    .and_then(|v| v.as_u64())
-                {
-                    m.context_length = Some(ctx as u32);
+            let context_from_model = m
+                .context_length
+                .filter(|context_length| *context_length > 0)
+                .or_else(|| m.meta.as_ref().and_then(context_length_from_payload));
+            if let Some(context_length) = context_from_model {
+                m.context_length = Some(context_length);
+            } else if let Some(context) = &local_context {
+                let matches_reported_model = context
+                    .model
+                    .as_deref()
+                    .map(|name| provider_context_matches_model(name, m))
+                    .unwrap_or(model_count == 1);
+                if matches_reported_model || model_count == 1 {
+                    m.context_length = Some(context.context_length);
                 }
             }
             if m.name.is_empty() {
@@ -681,7 +795,28 @@ impl LLMProviderManager {
         provider.last_checked = Some(Utc::now());
 
         self.providers.write().await.insert(id.to_string(), provider.clone());
-        self.save_provider_to_config(&provider).await
+        self.save_provider_to_config(&provider).await?;
+
+        let llm_config = self.config.get_llm_config().await;
+        let configured_active_provider = llm_config
+            .active_provider
+            .as_deref()
+            .or_else(|| llm_config.providers.first().map(|provider| provider.id.as_str()));
+        if llm_config.inherit_model_settings && configured_active_provider == Some(id) {
+            let selected_model = llm_config
+                .default_model
+                .as_deref()
+                .or_else(|| provider.models.first().map(|model| model.id.as_str()));
+            let context_length = selected_model
+                .and_then(|model_id| provider.models.iter().find(|model| model.id == model_id))
+                .and_then(|model| model.context_length.filter(|context_length| *context_length > 0))
+                .unwrap_or(INHERITED_CONTEXT_FALLBACK);
+            self.config
+                .update(|config| config.llm.context_length = Some(context_length))
+                .await?;
+        }
+
+        Ok(())
     }
 
     async fn apply_llm_config_defaults(
@@ -700,21 +835,13 @@ impl LLMProviderManager {
                 .unwrap_or_default();
         }
 
-        if llm_cfg.inherit_model_settings {
-            // Inherit model's own context length, max_tokens, and temperature configured on provider
-            // by omitting explicit overrides unless the caller passed them directly.
-        } else {
+        if request.max_tokens.is_none() {
+            request.max_tokens = llm_cfg.max_tokens;
+        }
+
+        if !llm_cfg.inherit_model_settings {
             if request.temperature.is_none() {
                 request.temperature = llm_cfg.temperature;
-            }
-
-            if request.max_tokens.is_none() {
-                request.max_tokens = llm_cfg.max_tokens;
-            }
-
-            if let Some(ctx) = llm_cfg.context_length {
-                let cap = ctx.max(1);
-                request.max_tokens = Some(request.max_tokens.map(|m| m.min(cap)).unwrap_or(cap));
             }
         }
 
@@ -1165,7 +1292,19 @@ mod tests {
                 sock.write_all(resp.as_bytes()).await.unwrap();
             }
 
-            // 3. HTTP 500
+            // Optional local context probes are unauthenticated and may be unsupported.
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut sock).await;
+                assert!(req.contains("GET /health") || req.contains("GET /props"));
+                sock.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            }
+
+            // 5. HTTP 500
             let (mut sock, _) = listener.accept().await.unwrap();
             let _ = read_http_request(&mut sock).await;
             sock.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror")
@@ -1276,25 +1415,78 @@ mod tests {
         let models = mgr.list_models(Some("mock")).await.unwrap();
         assert_eq!(models.len(), 1);
         assert!(models[0].supports_vision);
+        assert_eq!(models[0].context_length, Some(98304));
 
         server.await.unwrap();
     }
 
     #[tokio::test]
-    async fn chat_completion_wires_config_defaults_context_clamping_and_timeout() {
+    async fn refresh_provider_models_reads_context_from_local_health_and_props() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
         let server = tokio::spawn(async move {
-            // 1. Check wired defaults & context_length clamping
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_http_request(&mut socket).await;
+                let path = request.lines().next().unwrap_or_default();
+                let body = if path.contains("/v1/models") {
+                    r#"{"data":[{"id":"qwen-model","name":"Qwen"}]}"#
+                } else if path.contains("/health") {
+                    r#"{"status":"ok","max_context":262144,"model":"qwen-model"}"#
+                } else {
+                    r#"{"default_generation_settings":{"n_ctx":262144},"meta":{"n_ctx":262144}}"#
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = ConfigManager::new_with_path(tmp.path().join("cfg.toml")).await.unwrap();
+        cfg.update(|config| {
+            config.llm.providers = vec![LLMProviderConfig {
+                id: "local".to_string(),
+                name: "Local".to_string(),
+                provider_type: LLMProviderType::Custom,
+                base_url: format!("http://{}/v1", addr),
+                api_key: None,
+                models: vec![],
+                enabled: true,
+                headers: None,
+            }];
+            config.llm.active_provider = Some("local".to_string());
+            config.llm.default_model = Some("qwen-model".to_string());
+        })
+        .await
+        .unwrap();
+
+        let manager = LLMProviderManager::new_offline(cfg.clone()).await.unwrap();
+        manager.refresh_provider_models("local").await.unwrap();
+        let model = manager.list_models(Some("local")).await.unwrap().remove(0);
+        assert_eq!(model.context_length, Some(262144));
+        assert_eq!(cfg.get_llm_config().await.context_length, Some(262144));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chat_completion_keeps_max_tokens_independent_of_context_and_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1. Check wired defaults and independent output token limit
             let (mut sock, _) = listener.accept().await.unwrap();
             let raw = read_http_request(&mut sock).await;
             let body_start = raw.find("\r\n\r\n").unwrap() + 4;
             let sent: serde_json::Value = serde_json::from_str(&raw[body_start..]).unwrap();
             assert_eq!(sent["model"], "custom-default");
             assert!((sent["temperature"].as_f64().unwrap() - 0.35).abs() < 1e-4);
-            // max_tokens=8192 clamped to context_length=2048
-            assert_eq!(sent["max_tokens"], 2048);
+            assert_eq!(sent["max_tokens"], 8192);
 
             let reply = serde_json::json!({
                 "id": "cmpl-1",

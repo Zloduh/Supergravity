@@ -544,6 +544,7 @@ const SLASH_COMMANDS = [
   { cmd: '/schedule', desc: 'Run an instruction on a recurring cron schedule or timer' },
   { cmd: '/browser', desc: 'Delegate web navigation and UI testing to the browser subagent' },
 ];
+const INHERITED_CONTEXT_FALLBACK = 262144;
 
 export function MainContent() {
   const {
@@ -640,6 +641,7 @@ export function MainContent() {
   const { containerRef, bottomRef, showScrollButton, scrollToBottom, handleScroll } =
     useAutoScroll([
       activeConversation?.messages.length,
+      activeConversation?.archived_messages?.length,
       streamingContent,
       streamingReasoning,
       pendingQuestions.length,
@@ -980,22 +982,28 @@ export function MainContent() {
   };
 
   // Pair assistant tool_calls with subsequent tool messages
+  const transcriptMessages = useMemo(
+    () => [
+      ...(activeConversation?.archived_messages || []),
+      ...(activeConversation?.messages || []),
+    ],
+    [activeConversation?.archived_messages, activeConversation?.messages]
+  );
+
   const toolResultsMap = useMemo(() => {
     const map = new Map<string, ConversationMessage>();
-    for (const m of activeConversation?.messages || []) {
+    for (const m of transcriptMessages) {
       if (m.role === 'tool' && m.tool_call_id) {
         map.set(m.tool_call_id, m);
       }
     }
     return map;
-  }, [activeConversation?.messages]);
+  }, [transcriptMessages]);
 
   const visibleMessages = useMemo(
     () =>
-      (activeConversation?.messages || []).filter(
-        (m) => m.role !== 'tool' && m.role !== 'system'
-      ),
-    [activeConversation?.messages]
+      transcriptMessages.filter((m) => m.role !== 'tool' && m.role !== 'system'),
+    [transcriptMessages]
   );
 
   const [streamElapsedSec, setStreamElapsedSec] = useState(0);
@@ -1104,7 +1112,7 @@ export function MainContent() {
               {activeConversation?.title || 'Supergravity Local'}
             </h2>
             <p className="text-[11px] text-gray-400 truncate">
-              {activeConversation?.messages.length || 0} messages
+              {transcriptMessages.length} messages
               {activeProvider ? ` • ${activeProvider.name}` : ''}
             </p>
           </div>
@@ -1538,15 +1546,22 @@ export function MainContent() {
               ? telemetry.contextTokens
               : Math.max(fallbackCtxTokens, telemetry.contextTokens > 0 && activeConversation?.messages.length ? telemetry.contextTokens : 0);
           const selectedModelObj = activeProvider?.models.find((m) => m.id === selectedModel);
-          const ctxLimit =
-            selectedModelObj?.context_length ||
-            telemetry.contextLimit ||
-            (config.llm?.inherit_model_settings ?? true
-              ? Math.max(config.llm?.context_length || 32768, 131072)
-              : config.llm?.context_length || 32768);
-          const ctxPct = Math.min(100, Math.round((ctxTokens / Math.max(1, ctxLimit)) * 100));
+          const providerWindow = selectedModelObj?.context_length;
+          const configuredWindow =
+            config.llm?.context_length || INHERITED_CONTEXT_FALLBACK;
+          const configuredPct = Math.min(
+            100,
+            Math.round((ctxTokens / Math.max(1, configuredWindow)) * 100)
+          );
+          const appWindow = (config.llm?.inherit_model_settings ?? true)
+            ? providerWindow || telemetry.contextLimit || INHERITED_CONTEXT_FALLBACK
+            : configuredWindow;
+          const appPct = Math.min(100, Math.round((ctxTokens / Math.max(1, appWindow)) * 100));
+          const providerPct = providerWindow
+            ? Math.min(100, Math.round((ctxTokens / providerWindow) * 100))
+            : null;
           const ctxColor =
-            ctxPct >= 80 ? '#f87171' : ctxPct >= 60 ? '#fbbf24' : '#34d399';
+            appPct >= 80 ? '#f87171' : appPct >= 60 ? '#fbbf24' : '#34d399';
           const formatK = (n: number) =>
             n >= 1000 ? `${Math.round(n / 1000)}k` : `${n}`;
           const formatLimitK = (n: number) =>
@@ -1554,7 +1569,7 @@ export function MainContent() {
           const arcRadius = 26;
           const arcCirc = 2 * Math.PI * arcRadius;
           const arcSpan = arcCirc * 0.75; // 270-degree open arc
-          const arcFilled = arcSpan * (ctxPct / 100);
+          const arcFilled = arcSpan * (appPct / 100);
 
           const mState = isStreaming
             ? telemetry.modelState && telemetry.modelState !== 'ready'
@@ -1594,10 +1609,19 @@ export function MainContent() {
                   <div className="flex items-center gap-1.5 font-mono text-gray-300">
                     <span className="text-gray-400">Context fill</span>
                     <span style={{ color: ctxColor }} className="font-semibold">
-                      {ctxPct}%
+                      {appPct}%
                     </span>
-                    <span className="text-gray-500">
-                      ({formatK(ctxTokens)}/{formatLimitK(ctxLimit)})
+                    <span
+                      className="text-gray-500"
+                      title={`Estimated/observed prompt usage: ${ctxTokens} tokens. Effective app window: ${appWindow} tokens. Configured window: ${configuredWindow} tokens. Provider-reported window: ${providerWindow ?? 'unavailable'} tokens.`}
+                    >
+                      {formatK(ctxTokens)} used · app {formatLimitK(appWindow)} ({appPct}%) ·
+                      {' provider '}
+                      {providerWindow
+                        ? `${formatLimitK(providerWindow)} (${providerPct}%)`
+                        : `unreported (using ${formatLimitK(telemetry.contextLimit || INHERITED_CONTEXT_FALLBACK)} fallback)`}
+                      {' · configured '}
+                      {formatLimitK(configuredWindow)} ({configuredPct}%)
                     </span>
                   </div>
                 </div>
@@ -1942,11 +1966,19 @@ export function MainContent() {
                     />
                   </svg>
                   <div className="absolute inset-0 flex flex-col items-center justify-center pt-1">
-                    <span className="text-sm font-bold text-white leading-none">{ctxPct}%</span>
+                    <span className="text-sm font-bold text-white leading-none">{appPct}%</span>
                   </div>
                 </div>
-                <span className="text-[10px] text-gray-400 font-mono">
-                  {formatK(ctxTokens)} / {formatLimitK(ctxLimit)}
+                <span
+                  className="text-[10px] text-gray-400 font-mono"
+                  title={`Effective app window: ${appWindow} tokens. Configured window: ${configuredWindow} tokens. Provider-reported window: ${providerWindow ?? 'unavailable'} tokens.`}
+                >
+                  {formatK(ctxTokens)} used · app {formatLimitK(appWindow)} ({appPct}%) ·
+                  {' provider '}
+                  {providerWindow
+                    ? `${formatLimitK(providerWindow)} (${providerPct}%)`
+                    : 'unknown'}{' '}
+                  · configured {formatLimitK(configuredWindow)} ({configuredPct}%)
                 </span>
               </div>
               )}

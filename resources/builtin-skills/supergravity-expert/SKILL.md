@@ -23,6 +23,12 @@ This skill provides deep knowledge of Supergravity's architecture, codebase, and
 - `refresh_provider_models` reads `capabilities.vision` for vision model detection
 - Vision fallback in `run_agent_loop`: selects vision-capable model when images present
 
+#### Context sizing and provider concurrency
+- With `inherit_model_settings = true`, context sizing uses the selected model's reported window from model metadata or a local provider's `/health` and `/props` endpoints. If unavailable, the safe fallback is 262,144 tokens.
+- `max_tokens` independently limits generated output; it is not the input context window and is not clamped to `context_length`.
+- The context meter compares current prompt usage with the app's active limit and, when reported, the provider's model window.
+- Provider `total_slots` is provider-side concurrency. A provider with one slot may queue simultaneous conversations; Supergravity does not change that limit.
+
 #### Agent Loop (src/agent/mod.rs)
 - `run_agent_loop` — main agent execution, threads `m.images` into `ChatMessage` and `request_images`
 - `persist_conversation` / `load_saved_conversations` — saves to `~/.supergravity/brain/<conversation-id>/` (metadata.json + transcript.jsonl)
@@ -32,6 +38,7 @@ This skill provides deep knowledge of Supergravity's architecture, codebase, and
 - Directory: `~/.supergravity/brain/<conversation-id>/`
 - Files: `metadata.json` (conversation metadata), `transcript.jsonl` (message stream)
 - `ConversationMessage` includes `images?: string[]` (base64 data URLs)
+- Pre-compaction messages are archived separately from the compact model context and remain visible in the conversation.
 
 #### Skills System (src/skills/mod.rs)
 - Discovers `SKILL.md` files from:

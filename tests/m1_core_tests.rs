@@ -26,7 +26,7 @@ async fn config_and_llm_manager_have_no_providers_offline() {
 
     let app_cfg = cfg.get().await;
     assert_eq!(app_cfg.llm.active_provider, None);
-    assert_eq!(app_cfg.llm.context_length, Some(32768));
+    assert_eq!(app_cfg.llm.context_length, Some(262144));
 
     let providers = mgr.list_providers().await;
     assert!(providers.is_empty());
@@ -47,7 +47,7 @@ async fn config_corrupt_recovery_and_update_isolation() {
 
     let reloaded = ConfigManager::new_with_path(&cfg_path).await.unwrap();
     assert_eq!(reloaded.get().await.ui.sidebar_width, 340);
-    assert_eq!(reloaded.get().await.llm.context_length, Some(32768));
+    assert_eq!(reloaded.get().await.llm.context_length, Some(262144));
 }
 
 #[tokio::test]

@@ -18,6 +18,8 @@ import { openExternal } from '../utils/tauri';
 import type { ThemeMode, ApprovalMode } from '../types/config';
 
 type ModalTab = 'providers' | 'mcp' | 'skills' | 'preferences';
+const INHERITED_CONTEXT_FALLBACK = 262144;
+const DEFAULT_MAX_TOKENS = 32768;
 
 export function SettingsModal() {
   const {
@@ -27,6 +29,7 @@ export function SettingsModal() {
     config,
     providers,
     activeProviderId,
+    selectedModel,
     skills,
     mcpServers,
     actionStatus,
@@ -59,6 +62,13 @@ export function SettingsModal() {
   } = useAppStore();
 
   const [tab, setTab] = useState<ModalTab>(settingsTab);
+  const defaultModelId = selectedModel || config.llm.default_model || '';
+  const providerContextLength = providers
+    .find((provider) => provider.id === activeProviderId)
+    ?.models.find((model) => model.id === defaultModelId)?.context_length;
+  const inheritedContextLength =
+    providerContextLength ??
+    Math.max(config.llm.context_length ?? 0, INHERITED_CONTEXT_FALLBACK);
 
   // Add Provider form state
   const [name, setName] = useState('');
@@ -68,8 +78,8 @@ export function SettingsModal() {
   const [savingProvider, setSavingProvider] = useState(false);
 
   // LLM Parameters state
-  const [contextLength, setContextLength] = useState(32768);
-  const [maxTokens, setMaxTokens] = useState(4096);
+  const [contextLength, setContextLength] = useState(INHERITED_CONTEXT_FALLBACK);
+  const [maxTokens, setMaxTokens] = useState(DEFAULT_MAX_TOKENS);
   const [temperature, setTemperature] = useState(0.7);
   const [timeoutSeconds, setTimeoutSeconds] = useState(120);
   const [searxngUrl, setSearxngUrl] = useState('');
@@ -121,8 +131,8 @@ export function SettingsModal() {
   useEffect(() => {
     if (!settingsOpen) return;
     fetchConfig().then((cfg) => {
-      setContextLength(cfg.llm.context_length ?? 32768);
-      setMaxTokens(cfg.llm.max_tokens ?? 4096);
+      setContextLength(cfg.llm.context_length ?? INHERITED_CONTEXT_FALLBACK);
+      setMaxTokens(cfg.llm.max_tokens ?? DEFAULT_MAX_TOKENS);
       setTemperature(cfg.llm.temperature ?? 0.7);
       setTimeoutSeconds(cfg.llm.timeout_seconds ?? 120);
       setSearxngUrl(cfg.llm.searxng_url ?? '');
@@ -199,7 +209,7 @@ export function SettingsModal() {
     await saveConfig({
       llm: {
         ...config.llm,
-        context_length: contextLength,
+        context_length: inheritModelSettings ? inheritedContextLength : contextLength,
         max_tokens: maxTokens,
         temperature,
         timeout_seconds: timeoutSeconds,
@@ -595,7 +605,7 @@ export function SettingsModal() {
                       onChange={(e) => setInheritModelSettings(e.target.checked)}
                       className="rounded border-gray-700 bg-gray-900 text-indigo-500"
                     />
-                    Inherit Context, Max Tokens & Temperature from Provider
+                    Inherit Context & Temperature from Provider
                   </label>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -605,7 +615,7 @@ export function SettingsModal() {
                       aria-label="Context Length"
                       type="number"
                       disabled={inheritModelSettings}
-                      value={contextLength}
+                      value={inheritModelSettings ? inheritedContextLength : contextLength}
                       onChange={(e) => setContextLength(Number(e.target.value))}
                       className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded text-sm text-white disabled:opacity-45"
                     />
@@ -615,7 +625,6 @@ export function SettingsModal() {
                     <input
                       aria-label="Max Tokens"
                       type="number"
-                      disabled={inheritModelSettings}
                       value={maxTokens}
                       onChange={(e) => setMaxTokens(Number(e.target.value))}
                       className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded text-sm text-white disabled:opacity-45"
@@ -647,6 +656,9 @@ export function SettingsModal() {
                     />
                   </div>
                 </div>
+                <p className="text-[11px] text-gray-500">
+                  Inherited context uses the selected model's reported window; if unavailable, Supergravity uses a 256K fallback. Max Tokens independently caps generated output.
+                </p>
                 <div>
                   <label className="block text-xs text-gray-400 mb-1">
                     SearXNG URL (optional local web search endpoint)

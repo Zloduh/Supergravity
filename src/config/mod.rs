@@ -9,6 +9,9 @@ use anyhow::Result;
 use directories::ProjectDirs;
 use config::{Config, Environment};
 
+pub const INHERITED_CONTEXT_FALLBACK: u32 = 262_144;
+pub const DEFAULT_MAX_TOKENS: u32 = 32_768;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -380,8 +383,8 @@ impl Default for LLMConfig {
             providers: vec![],
             active_provider: None,
             default_model: None,
-            max_tokens: Some(4096),
-            context_length: Some(32768),
+            max_tokens: Some(DEFAULT_MAX_TOKENS),
+            context_length: Some(INHERITED_CONTEXT_FALLBACK),
             temperature: Some(0.7),
             timeout_seconds: Some(120),
             searxng_url: None,
@@ -653,6 +656,12 @@ impl ConfigManager {
 
         // Migrate legacy skill directories to Supergravity's own ~/.supergravity folders
         let mut migrated = false;
+        if config.llm.inherit_model_settings
+            && config.llm.context_length == Some(32_768)
+        {
+            config.llm.context_length = Some(INHERITED_CONTEXT_FALLBACK);
+            migrated = true;
+        }
         for server in &mut config.mcp.servers {
             if server.id.trim().is_empty() {
                 server.id = uuid::Uuid::new_v4().to_string();
@@ -812,8 +821,8 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.llm.active_provider, None);
         assert_eq!(cfg.llm.default_model, None);
-        assert_eq!(cfg.llm.context_length, Some(32768));
-        assert_eq!(cfg.llm.max_tokens, Some(4096));
+        assert_eq!(cfg.llm.context_length, Some(INHERITED_CONTEXT_FALLBACK));
+        assert_eq!(cfg.llm.max_tokens, Some(DEFAULT_MAX_TOKENS));
         assert_eq!(cfg.llm.temperature, Some(0.7));
         assert_eq!(cfg.llm.timeout_seconds, Some(120));
 
@@ -836,9 +845,8 @@ mod tests {
         assert_eq!(cfg.ui.theme, UITheme::Light);
         assert_eq!(cfg.ui.sidebar_width, 280);
         assert_eq!(cfg.llm.temperature, Some(0.2));
-        // Critical: context_length must fall back to Some(32768), NOT None
-        assert_eq!(cfg.llm.context_length, Some(32768));
-        assert_eq!(cfg.llm.max_tokens, Some(4096));
+        assert_eq!(cfg.llm.context_length, Some(INHERITED_CONTEXT_FALLBACK));
+        assert_eq!(cfg.llm.max_tokens, Some(DEFAULT_MAX_TOKENS));
         assert!(cfg.mcp.auto_connect);
         assert_eq!(cfg.agent.max_iterations, 50);
         assert_eq!(cfg.terminal.cols, 120);
@@ -853,8 +861,48 @@ mod tests {
         let mgr = ConfigManager::new_with_path(&cfg_path).await.unwrap();
         let cfg = mgr.get().await;
         assert_eq!(cfg.llm.active_provider, None);
-        assert_eq!(cfg.llm.context_length, Some(32768));
+        assert_eq!(cfg.llm.context_length, Some(INHERITED_CONTEXT_FALLBACK));
         assert!(cfg.llm.providers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn inherited_context_values_survive_two_config_reloads() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        tokio::fs::write(
+            &cfg_path,
+            "[llm]\ncontext_length = 262144\nmax_tokens = 32768\ninherit_model_settings = true\n",
+        )
+        .await
+        .unwrap();
+
+        for _ in 0..2 {
+            let manager = ConfigManager::new_with_path(&cfg_path).await.unwrap();
+            let llm = manager.get_llm_config().await;
+            assert!(llm.inherit_model_settings);
+            assert_eq!(llm.context_length, Some(262144));
+            assert_eq!(llm.max_tokens, Some(32768));
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_inherited_32k_window_migrates_to_safe_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("legacy.toml");
+        tokio::fs::write(
+            &cfg_path,
+            "[llm]\ncontext_length = 32768\ninherit_model_settings = true\n",
+        )
+        .await
+        .unwrap();
+
+        let manager = ConfigManager::new_with_path(&cfg_path).await.unwrap();
+        assert_eq!(
+            manager.get_llm_config().await.context_length,
+            Some(INHERITED_CONTEXT_FALLBACK)
+        );
+        let saved = tokio::fs::read_to_string(&cfg_path).await.unwrap();
+        assert!(saved.contains("context_length = 262144"));
     }
 
     #[tokio::test]
@@ -979,7 +1027,7 @@ url = "http://localhost:3001/sse"
         let mgr = ConfigManager::new_with_path(&cfg_path).await.unwrap();
         let cfg = mgr.get().await;
         assert_eq!(cfg.llm.active_provider, None);
-        assert_eq!(cfg.llm.context_length, Some(32768));
+        assert_eq!(cfg.llm.context_length, Some(INHERITED_CONTEXT_FALLBACK));
 
         let bak_path = tmp.path().join("config.toml.bak");
         assert!(bak_path.exists());
@@ -1110,6 +1158,6 @@ enabled = true
         let partial_cfg_json = r#"{"ui": {"theme": "dark"}}"#;
         let cfg: AppConfig = serde_json::from_str(partial_cfg_json).unwrap();
         assert_eq!(cfg.ui.theme, UITheme::Dark);
-        assert_eq!(cfg.llm.context_length, Some(32768));
+        assert_eq!(cfg.llm.context_length, Some(INHERITED_CONTEXT_FALLBACK));
     }
 }

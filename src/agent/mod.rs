@@ -114,6 +114,8 @@ pub struct Conversation {
     pub id: String,
     pub title: String,
     pub messages: Vec<ConversationMessage>,
+    #[serde(default)]
+    pub archived_messages: Vec<ConversationMessage>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub system_prompt: Option<String>,
@@ -399,6 +401,7 @@ impl AgentEngine {
                 id: Uuid::new_v4().to_string(),
                 title: request.prompt.chars().take(48).collect(),
                 messages: vec![user_msg],
+                archived_messages: Vec::new(),
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
                 system_prompt: request.system_prompt.clone(),
@@ -570,6 +573,7 @@ impl AgentEngine {
             id: Uuid::new_v4().to_string(),
             title: title.unwrap_or_else(|| "New Conversation".to_string()),
             messages: vec![],
+            archived_messages: Vec::new(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
             system_prompt,
@@ -993,7 +997,7 @@ impl AgentEngineInner {
 
         let transcript_path = dir.join("transcript.jsonl");
         let mut lines = String::new();
-        for msg in &conv.messages {
+        for msg in conv.archived_messages.iter().chain(&conv.messages) {
             if let Ok(line) = serde_json::to_string(msg) {
                 lines.push_str(&line);
                 lines.push('\n');
@@ -1036,7 +1040,39 @@ impl AgentEngineInner {
                         }
                         None => content,
                     };
-                    if let Ok(conv) = serde_json::from_slice::<Conversation>(&plaintext) {
+                    if let Ok(mut conv) = serde_json::from_slice::<Conversation>(&plaintext) {
+                        let active_ids: std::collections::HashSet<_> =
+                            conv.messages.iter().map(|message| message.id.as_str()).collect();
+                        let mut archived_ids: std::collections::HashSet<_> = conv
+                            .archived_messages
+                            .iter()
+                            .map(|message| message.id.clone())
+                            .collect();
+                        let transcript_path = entry.path().join("transcript.jsonl");
+                        if let Ok(contents) = tokio::fs::read(&transcript_path).await {
+                            let transcript = if let Some(key_bytes) = &key {
+                                let key = Self::aes_key(key_bytes);
+                                Self::decrypt_aead(&key, &contents)
+                            } else {
+                                Some(contents)
+                            };
+                            if let Some(transcript) =
+                                transcript.and_then(|bytes| String::from_utf8(bytes).ok())
+                            {
+                                for line in transcript.lines() {
+                                    let Ok(message) =
+                                        serde_json::from_str::<ConversationMessage>(line)
+                                    else {
+                                        continue;
+                                    };
+                                    if !active_ids.contains(message.id.as_str())
+                                        && archived_ids.insert(message.id.clone())
+                                    {
+                                        conv.archived_messages.push(message);
+                                    }
+                                }
+                            }
+                        }
                         self.conversations.write().await.insert(conv.id.clone(), conv);
                     }
                 }
@@ -1779,16 +1815,13 @@ impl AgentEngineInner {
                 .or_else(|| llm_config.default_model.clone())
                 .or_else(|| provider.as_ref().and_then(|p| p.models.first().map(|m| m.id.clone())))
                 .unwrap_or_default();
-            let effective_ctx = provider
-                .as_ref()
-                .and_then(|p| p.models.iter().find(|m| m.id == chosen_model).and_then(|m| m.context_length))
-                .unwrap_or_else(|| {
-                    if llm_config.inherit_model_settings {
-                        llm_config.context_length.unwrap_or(32768).max(131072)
-                    } else {
-                        llm_config.context_length.unwrap_or(32768)
-                    }
-                });
+            let effective_ctx = AgentEngineInner::effective_context_length(
+                provider
+                    .as_ref()
+                    .and_then(|p| p.models.iter().find(|m| m.id == chosen_model))
+                    .and_then(|model| model.context_length),
+                &llm_config,
+            );
             let compacted = self
                 .compact_conversation_with_force(
                     &mut conversation,
@@ -1918,18 +1951,14 @@ impl AgentEngineInner {
                     .unwrap_or_default()
             };
 
-            let effective_ctx = provider
-                .models
-                .iter()
-                .find(|m| m.id == chosen_model)
-                .and_then(|m| m.context_length)
-                .unwrap_or_else(|| {
-                    if llm_config.inherit_model_settings {
-                        llm_config.context_length.unwrap_or(32768).max(131072)
-                    } else {
-                        llm_config.context_length.unwrap_or(32768)
-                    }
-                });
+            let effective_ctx = AgentEngineInner::effective_context_length(
+                provider
+                    .models
+                    .iter()
+                    .find(|model| model.id == chosen_model)
+                    .and_then(|model| model.context_length),
+                &llm_config,
+            );
 
             if self
                 .maybe_compact_conversation(
@@ -2026,11 +2055,7 @@ impl AgentEngineInner {
                 } else {
                     llm_config.temperature
                 },
-                max_tokens: if llm_config.inherit_model_settings {
-                    None
-                } else {
-                    llm_config.max_tokens
-                },
+                max_tokens: llm_config.max_tokens,
                 stream: Some(agent_config.enable_streaming),
                 tools: if tool_defs.is_empty() { None } else { Some(tool_defs.clone()) },
                 tool_choice: None,
@@ -3691,6 +3716,7 @@ impl AgentEngineInner {
             id: conv_id.clone(),
             title: format!("[Subagent: {}] {}", role, prompt.chars().take(30).collect::<String>()),
             messages: vec![],
+            archived_messages: Vec::new(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
             system_prompt: Some(def.system_prompt.clone()),
@@ -3777,6 +3803,22 @@ impl AgentEngineInner {
         match Box::pin(self.run_agent_loop(task_id, message.to_string(), None, None, None, true, true, true)).await {
             Ok(text) => text,
             Err(e) => format!("Error: {}", e),
+        }
+    }
+
+    fn effective_context_length(
+        provider_context_length: Option<u32>,
+        llm_config: &crate::config::LLMConfig,
+    ) -> u32 {
+        if llm_config.inherit_model_settings {
+            provider_context_length
+                .filter(|context_length| *context_length > 0)
+                .unwrap_or(crate::config::INHERITED_CONTEXT_FALLBACK)
+        } else {
+            llm_config
+                .context_length
+                .filter(|context_length| *context_length > 0)
+                .unwrap_or(crate::config::INHERITED_CONTEXT_FALLBACK)
         }
     }
 
@@ -3949,6 +3991,9 @@ impl AgentEngineInner {
         };
 
         let mut new_msgs = Vec::with_capacity(1 + (conversation.messages.len() - split_idx));
+        conversation
+            .archived_messages
+            .extend_from_slice(&conversation.messages[..split_idx]);
         new_msgs.push(compacted_msg);
         new_msgs.extend(conversation.messages.drain(split_idx..));
         conversation.messages = new_msgs;
@@ -3961,9 +4006,43 @@ impl AgentEngineInner {
 mod tests {
     use super::*;
 
+    #[test]
+    fn inherited_context_uses_provider_window_or_large_fallback() {
+        let mut config = crate::config::LLMConfig::default();
+        config.context_length = Some(32768);
+        assert_eq!(
+            AgentEngineInner::effective_context_length(None, &config),
+            crate::config::INHERITED_CONTEXT_FALLBACK
+        );
+        assert_eq!(
+            AgentEngineInner::effective_context_length(Some(262144), &config),
+            262144
+        );
+
+        config.inherit_model_settings = false;
+        config.context_length = Some(8192);
+        assert_eq!(
+            AgentEngineInner::effective_context_length(Some(262144), &config),
+            8192
+        );
+    }
+
     #[tokio::test]
     async fn auto_compaction_triggers_at_80_percent_and_preserves_recent_tool_pairs() {
+        struct BrainDirRestore(Option<std::ffi::OsString>);
+        impl Drop for BrainDirRestore {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    std::env::set_var("SUPERGRAVITY_BRAIN_DIR", path);
+                } else {
+                    std::env::remove_var("SUPERGRAVITY_BRAIN_DIR");
+                }
+            }
+        }
+
         let tmp = tempfile::tempdir().unwrap();
+        let _brain_dir_restore = BrainDirRestore(std::env::var_os("SUPERGRAVITY_BRAIN_DIR"));
+        std::env::set_var("SUPERGRAVITY_BRAIN_DIR", tmp.path().join("brain"));
         let cfg_mgr = crate::config::ConfigManager::new_with_path(tmp.path().join("config.toml"))
             .await
             .unwrap();
@@ -4016,6 +4095,7 @@ mod tests {
             id: "conv-1".to_string(),
             title: "Test".to_string(),
             messages: msgs,
+            archived_messages: Vec::new(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
             system_prompt: None,
@@ -4040,7 +4120,35 @@ mod tests {
         assert_eq!(conv.messages[0].role, "user");
         assert!(conv.messages[0].content.contains("[Auto-Compacted Context"));
         assert!(conv.messages.len() < 12);
+        assert_eq!(conv.archived_messages.len(), 24);
         // Must not start the preserved tail with an orphaned tool result
         assert_ne!(conv.messages[1].role, "tool");
+
+        engine.inner.persist_conversation(&conv).await.unwrap();
+        let transcript_path = tmp
+            .path()
+            .join("brain")
+            .join("conv-1")
+            .join("transcript.jsonl");
+        let encrypted_transcript = tokio::fs::read(&transcript_path).await.unwrap();
+        let encryption_key =
+            AgentEngineInner::aes_key(&AgentEngineInner::load_brain_key().unwrap());
+        let transcript = AgentEngineInner::decrypt_aead(&encryption_key, &encrypted_transcript)
+            .unwrap();
+        let transcript = String::from_utf8(transcript).unwrap();
+        assert_eq!(
+            transcript.lines().count(),
+            conv.archived_messages.len() + conv.messages.len()
+        );
+        engine.inner.load_saved_conversations().await;
+        let loaded = engine
+            .inner
+            .conversations
+            .read()
+            .await
+            .get("conv-1")
+            .cloned()
+            .unwrap();
+        assert_eq!(loaded.archived_messages.len(), 24);
     }
 }

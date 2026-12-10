@@ -67,6 +67,7 @@ export interface Conversation {
   id: string;
   title: string;
   messages: ConversationMessage[];
+  archived_messages?: ConversationMessage[];
   created_at: string;
   updated_at: string;
   system_prompt?: string;
