@@ -9,9 +9,9 @@
 //! Implements real stdio and SSE JSON-RPC 2.0 transports.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, Mutex, oneshot};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -67,6 +67,7 @@ struct StdioConnection {
     stdin: Mutex<ChildStdin>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<serde_json::Value>>>>,
     next_id: AtomicU64,
+    closing: AtomicBool,
 }
 
 struct SseConnection {
@@ -86,14 +87,23 @@ pub struct MCPClientManager {
     servers: RwLock<HashMap<String, MCPServer>>,
     connections: RwLock<HashMap<String, ActiveTransport>>,
     config: Arc<crate::config::ConfigManager>,
+    log_path: PathBuf,
+    log_lock: Mutex<()>,
 }
 
 impl MCPClientManager {
     pub async fn new(config: Arc<crate::config::ConfigManager>) -> Result<Arc<Self>> {
+        let log_dir = config
+            .config_path()
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let manager = Arc::new(Self {
             servers: RwLock::new(HashMap::new()),
             connections: RwLock::new(HashMap::new()),
             config: config.clone(),
+            log_path: log_dir.join("mcp.log"),
+            log_lock: Mutex::new(()),
         });
 
         // Load servers from AppConfig
@@ -118,20 +128,55 @@ impl MCPClientManager {
             .or_else(|_| std::env::var("SUPERGRAVITY_OFFLINE_NO_DISCOVER"))
             .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        if mcp_config.auto_connect && !skip_auto {
+        for server in manager.list_servers().await {
+            if !should_auto_connect(server.enabled, server.auto_start, mcp_config.auto_connect)
+                || skip_auto
+            {
+                let status = if server.enabled {
+                    "not_started"
+                } else {
+                    "disabled"
+                };
+                let reason = skip_auto.then_some("automatic MCP startup disabled by environment");
+                manager
+                    .write_server_log(
+                        &server.name,
+                        &manager.resolved_server_command(&server.transport),
+                        status,
+                        "not_started",
+                        0,
+                        reason,
+                    )
+                    .await;
+            }
+        }
+        if !skip_auto {
             let auto_ids: Vec<String> = manager
                 .servers
                 .read()
                 .await
                 .values()
-                .filter(|s| s.enabled && s.auto_start)
+                .filter(|s| should_auto_connect(s.enabled, s.auto_start, mcp_config.auto_connect))
                 .map(|s| s.id.clone())
                 .collect();
-            for id in auto_ids {
-                let mgr = manager.clone();
-                tokio::spawn(async move {
-                    let _ = mgr.connect_server(&id).await;
-                });
+            let connections: Vec<_> = auto_ids
+                .into_iter()
+                .map(|id| {
+                    let mgr = manager.clone();
+                    tokio::spawn(async move { (id.clone(), mgr.connect_server(&id).await) })
+                })
+                .collect();
+            for connection in connections {
+                match connection.await {
+                    Ok((_id, Ok(_))) => {}
+                    Ok((id, Err(error))) => {
+                        tracing::error!(server_id = %id, %error, "Failed to auto-connect MCP server");
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "MCP auto-connect task failed");
+                    }
+                }
+
             }
         }
 
@@ -272,22 +317,35 @@ impl MCPClientManager {
         let skip_auto = std::env::var("SUPERGRAVITY_OFFLINE_NO_DISCOVER")
             .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        if mcp_config.auto_connect && !skip_auto {
+        if !skip_auto {
             let auto_ids: Vec<String> = self
                 .servers
                 .read()
                 .await
                 .values()
                 .filter(|s| {
-                    s.enabled && s.auto_start && s.status == MCPServerStatus::Disconnected
+                    should_auto_connect(s.enabled, s.auto_start, mcp_config.auto_connect)
+                        && s.status == MCPServerStatus::Disconnected
                 })
                 .map(|s| s.id.clone())
                 .collect();
-            for id in auto_ids {
-                let mgr = self.clone();
-                tokio::spawn(async move {
-                    let _ = mgr.connect_server(&id).await;
-                });
+            let connections: Vec<_> = auto_ids
+                .into_iter()
+                .map(|id| {
+                    let mgr = self.clone();
+                    tokio::spawn(async move { (id.clone(), mgr.connect_server(&id).await) })
+                })
+                .collect();
+            for connection in connections {
+                match connection.await {
+                    Ok((_id, Ok(_))) => {}
+                    Ok((id, Err(error))) => {
+                        tracing::error!(server_id = %id, %error, "Failed to auto-connect MCP server");
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "MCP auto-connect task failed");
+                    }
+                }
             }
         }
 
@@ -298,7 +356,10 @@ impl MCPClientManager {
         self.servers.read().await.get(id).cloned()
     }
 
-    pub async fn add_server(&self, config: MCPServerConfig) -> Result<MCPServer> {
+    pub async fn add_server(&self, mut config: MCPServerConfig) -> Result<MCPServer> {
+        if config.id.trim().is_empty() {
+            config.id = uuid::Uuid::new_v4().to_string();
+        }
         let server = MCPServer {
             id: config.id.clone(),
             name: config.name.clone(),
@@ -321,7 +382,7 @@ impl MCPClientManager {
         self.remove_server_from_config(id).await
     }
 
-    pub async fn connect_server(&self, id: &str) -> Result<MCPServer> {
+    pub async fn connect_server(self: &Arc<Self>, id: &str) -> Result<MCPServer> {
         let mut server = {
             let servers = self.servers.read().await;
             servers
@@ -333,6 +394,7 @@ impl MCPClientManager {
         server.status = MCPServerStatus::Connecting;
         self.servers.write().await.insert(id.to_string(), server.clone());
 
+        let resolved_command = self.resolved_server_command(&server.transport);
         let result = match &server.transport {
             MCPTransportConfig::Stdio { command, args, env, cwd } => {
                 self.connect_stdio(id, command, args, env.as_ref(), cwd.as_deref()).await
@@ -342,24 +404,74 @@ impl MCPClientManager {
             }
         };
 
+        let mut stdio_monitor = None;
+        let mut exit_status = "unknown";
+        let mut error_message = None;
         match result {
             Ok((transport, tools)) => {
+                if let ActiveTransport::Stdio(connection) = &transport {
+                    stdio_monitor = Some(connection.clone());
+                    exit_status = "running";
+                } else {
+                    exit_status = "not_applicable";
+                }
                 self.connections.write().await.insert(id.to_string(), transport);
                 server.status = MCPServerStatus::Connected;
                 server.tools = tools;
             }
             Err(e) => {
-                server.status = MCPServerStatus::Error(e.to_string());
+                let message = e.to_string();
+                if message.contains("command is empty")
+                    || message.contains("Failed to spawn MCP server")
+                {
+                    exit_status = "not_started";
+                }
+                tracing::error!(
+                    target: "supergravity::mcp",
+                    server_name = %server.name,
+                    resolved_command = %resolved_command,
+                    %message,
+                    "MCP server connection failed"
+                );
+                error_message = Some(message.clone());
+                server.status = MCPServerStatus::Error(message);
             }
         }
 
         self.servers.write().await.insert(id.to_string(), server.clone());
+        let status = if matches!(&server.status, MCPServerStatus::Connected) {
+            "connected"
+        } else {
+            "error"
+        };
+        let tool_count = server.tools.len();
+        self.write_server_log(
+            &server.name,
+            &resolved_command,
+            status,
+            exit_status,
+            tool_count,
+            error_message.as_deref(),
+        )
+        .await;
+
+        if let Some(connection) = stdio_monitor {
+            self.monitor_stdio_process(
+                id.to_string(),
+                server.name.clone(),
+                resolved_command,
+                connection,
+                tool_count,
+            );
+        }
+
         Ok(server)
     }
 
     pub async fn disconnect_server(&self, id: &str) -> Result<MCPServer> {
         if let Some(conn) = self.connections.write().await.remove(id) {
             if let ActiveTransport::Stdio(stdio) = conn {
+                stdio.closing.store(true, Ordering::SeqCst);
                 let mut child = stdio.child.lock().await;
                 let _ = child.kill().await;
             }
@@ -447,22 +559,38 @@ impl MCPClientManager {
         env: Option<&HashMap<String, String>>,
         cwd: Option<&str>,
     ) -> Result<(ActiveTransport, Vec<MCPTool>)> {
-        let mut cmd = Command::new(command);
+        if command.trim().is_empty() {
+            anyhow::bail!("MCP stdio server command is empty");
+        }
+
+        let child_path = default_stdio_path(env);
+        let executable = resolve_stdio_command(command, &child_path, cwd)
+            .unwrap_or_else(|| PathBuf::from(command));
+        let mut cmd = Command::new(&executable);
         cmd.args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
 
         if let Some(envs) = env {
             for (k, v) in envs {
                 cmd.env(k, v);
             }
         }
+        cmd.env("PATH", &child_path);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
 
-        let mut child = cmd.spawn()?;
+        let mut child = cmd.spawn().map_err(|error| {
+            anyhow::anyhow!(
+                "Failed to spawn MCP server '{}' using '{}': {}",
+                server_id,
+                executable.display(),
+                error
+            )
+        })?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("Failed to open stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("Failed to open stdout"))?;
 
@@ -490,6 +618,7 @@ impl MCPClientManager {
             stdin: Mutex::new(stdin),
             pending,
             next_id: AtomicU64::new(1),
+            closing: AtomicBool::new(false),
         });
 
         // Initialize MCP session
@@ -700,6 +829,162 @@ impl MCPClientManager {
         Ok(streamed_val)
     }
 
+    fn resolved_server_command(&self, transport: &MCPTransportConfig) -> String {
+        match transport {
+            MCPTransportConfig::Stdio {
+                command,
+                env,
+                cwd,
+                ..
+            } => {
+                if command.trim().is_empty() {
+                    return "(empty)".to_string();
+                }
+                let path = default_stdio_path(env.as_ref());
+                resolve_stdio_command(command, &path, cwd.as_deref())
+                    .unwrap_or_else(|| PathBuf::from(command))
+                    .to_string_lossy()
+                    .into_owned()
+            }
+            MCPTransportConfig::SSE { url, .. } => url.clone(),
+        }
+    }
+
+    async fn write_server_log(
+        &self,
+        name: &str,
+        resolved_command: &str,
+        status: &str,
+        exit_status: &str,
+        tool_count: usize,
+        error: Option<&str>,
+    ) {
+        let error = error
+            .map(|message| format!(" error={message:?}"))
+            .unwrap_or_default();
+        let line = format!(
+            "{} name={name:?} resolved_command={resolved_command:?} status={status} exit_status={exit_status} tool_count={tool_count}{error}\n",
+            chrono::Utc::now().to_rfc3339()
+        );
+        tracing::info!(
+            target: "supergravity::mcp",
+            server_name = name,
+            resolved_command,
+            status,
+            exit_status,
+            tool_count,
+            error = ?error,
+            "MCP server status"
+        );
+
+        let _guard = self.log_lock.lock().await;
+        let write_result = async {
+            if let Some(parent) = self.log_path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let mut file = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.log_path)
+                .await?;
+            file.write_all(line.as_bytes()).await
+        }
+        .await;
+
+        if let Err(error) = write_result {
+            tracing::warn!(
+                target: "supergravity::mcp",
+                path = %self.log_path.display(),
+                %error,
+                "Failed to write MCP server log"
+            );
+        }
+    }
+
+    fn monitor_stdio_process(
+        self: &Arc<Self>,
+        server_id: String,
+        server_name: String,
+        resolved_command: String,
+        connection: Arc<StdioConnection>,
+        tool_count: usize,
+    ) {
+        let manager = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let wait_result = {
+                    let mut child = connection.child.lock().await;
+                    child.try_wait()
+                };
+                match wait_result {
+                    Ok(Some(exit)) => {
+                        let exit_status = exit
+                            .code()
+                            .map(|code| format!("code:{code}"))
+                            .unwrap_or_else(|| "signal".to_string());
+                        if connection.closing.load(Ordering::SeqCst) {
+                            if let Some(manager) = manager.upgrade() {
+                                manager
+                                    .write_server_log(
+                                        &server_name,
+                                        &resolved_command,
+                                        "disconnected",
+                                        &exit_status,
+                                        0,
+                                        None,
+                                    )
+                                    .await;
+                            }
+                            break;
+                        }
+
+                        let error = format!("MCP server process exited with {exit_status}");
+                        tracing::error!(
+                            target: "supergravity::mcp",
+                            server_name = %server_name,
+                            resolved_command = %resolved_command,
+                            exit_status = %exit_status,
+                            tool_count,
+                            "MCP server process exited unexpectedly"
+                        );
+                        if let Some(manager) = manager.upgrade() {
+                            let mut servers = manager.servers.write().await;
+                            if let Some(server) = servers.get_mut(&server_id) {
+                                if server.status == MCPServerStatus::Connected {
+                                    server.status = MCPServerStatus::Error(error.clone());
+                                    server.tools.clear();
+                                }
+                            }
+                            drop(servers);
+                            manager.connections.write().await.remove(&server_id);
+                            manager
+                                .write_server_log(
+                                    &server_name,
+                                    &resolved_command,
+                                    "error",
+                                    &exit_status,
+                                    tool_count,
+                                    Some(&error),
+                                )
+                                .await;
+                        }
+                        break;
+                    }
+                    Ok(None) => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "supergravity::mcp",
+                            server_name = %server_name,
+                            %error,
+                            "Failed to check MCP server process status"
+                        );
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
     fn parse_tools(server_id: &str, resp: &serde_json::Value) -> Vec<MCPTool> {
         let mut out = Vec::new();
         if let Some(tools) = resp
@@ -723,6 +1008,7 @@ impl MCPClientManager {
                         server_id: server_id.to_string(),
                     });
                 }
+
             }
         }
         out
@@ -756,5 +1042,87 @@ impl MCPClientManager {
             enabled: server.enabled,
             auto_start: server.auto_start,
         }
+    }
+}
+
+fn should_auto_connect(enabled: bool, auto_start: bool, auto_connect: bool) -> bool {
+    enabled && (auto_connect || auto_start)
+}
+
+fn default_stdio_path(env: Option<&HashMap<String, String>>) -> std::ffi::OsString {
+    let mut paths = Vec::new();
+    if let Some(path) = env.and_then(|vars| vars.get("PATH")) {
+        paths.extend(std::env::split_paths(path));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&path));
+    }
+    paths.extend(
+        [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ]
+        .into_iter()
+        .map(PathBuf::from),
+    );
+
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|path| seen.insert(path.clone()));
+    match std::env::join_paths(paths) {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::warn!(%error, "Could not compose MCP child PATH; using inherited PATH");
+            std::env::var_os("PATH").unwrap_or_default()
+        }
+    }
+}
+
+fn resolve_stdio_command(command: &str, path: &std::ffi::OsStr, cwd: Option<&str>) -> Option<PathBuf> {
+    let requested = Path::new(command);
+    if requested.is_absolute() || command.contains(std::path::MAIN_SEPARATOR) {
+        let candidate = if requested.is_absolute() {
+            requested.to_path_buf()
+        } else {
+            cwd.map(PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+                .join(requested)
+        };
+        return candidate
+            .is_file()
+            .then(|| candidate.canonicalize().unwrap_or(candidate));
+    }
+
+    for directory in std::env::split_paths(path) {
+        let candidate = directory.join(requested);
+        if candidate.is_file() {
+            return Some(candidate.canonicalize().unwrap_or(candidate));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_auto_connect_starts_enabled_servers_and_server_flag_is_opt_in() {
+        assert!(should_auto_connect(true, false, true));
+        assert!(should_auto_connect(true, true, false));
+        assert!(!should_auto_connect(false, true, true));
+        assert!(!should_auto_connect(true, false, false));
+    }
+
+    #[test]
+    fn child_path_keeps_configured_entries_and_includes_homebrew() {
+        let env = HashMap::from([("PATH".to_string(), "/custom/bin".to_string())]);
+        let path = default_stdio_path(Some(&env));
+        let entries: Vec<_> = std::env::split_paths(&path).collect();
+        assert_eq!(entries.first(), Some(&PathBuf::from("/custom/bin")));
+        assert!(entries.contains(&PathBuf::from("/opt/homebrew/bin")));
     }
 }

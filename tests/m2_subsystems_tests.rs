@@ -268,6 +268,122 @@ async fn mcp_client_handles_mock_http_jsonrpc_and_unreachable_errors_gracefully(
 
     let bad = mcp.connect_server("bad-sse").await.unwrap();
     assert!(matches!(bad.status, MCPServerStatus::Error(_)));
+
+    let empty_command = mcp
+        .add_server(MCPServerConfig {
+            id: String::new(),
+            name: "Empty Command".to_string(),
+            transport: MCPTransportConfig::Stdio {
+                command: String::new(),
+                args: vec![],
+                env: None,
+                cwd: None,
+            },
+            enabled: true,
+            auto_start: false,
+        })
+        .await
+        .unwrap();
+    assert!(!empty_command.id.is_empty());
+    let failed = mcp.connect_server(&empty_command.id).await.unwrap();
+    assert!(matches!(
+        failed.status,
+        MCPServerStatus::Error(message) if message.contains("command is empty")
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_discovery_autostarts_json_server_and_writes_startup_log() {
+    let _guard = TEST_ENV_LOCK.lock().await;
+    struct EnvRestore {
+        home: Option<std::ffi::OsString>,
+        offline: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            if let Some(value) = self.home.take() {
+                std::env::set_var("SUPERGRAVITY_HOME_DIR", value);
+            } else {
+                std::env::remove_var("SUPERGRAVITY_HOME_DIR");
+            }
+            if let Some(value) = self.offline.take() {
+                std::env::set_var("SUPERGRAVITY_OFFLINE_NO_DISCOVER", value);
+            } else {
+                std::env::remove_var("SUPERGRAVITY_OFFLINE_NO_DISCOVER");
+            }
+        }
+    }
+    let _env_restore = EnvRestore {
+        home: std::env::var_os("SUPERGRAVITY_HOME_DIR"),
+        offline: std::env::var_os("SUPERGRAVITY_OFFLINE_NO_DISCOVER"),
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let supergravity_dir = home.join(".supergravity");
+    tokio::fs::create_dir_all(&supergravity_dir).await.unwrap();
+    std::env::set_var("SUPERGRAVITY_HOME_DIR", &home);
+    std::env::remove_var("SUPERGRAVITY_OFFLINE_NO_DISCOVER");
+
+    let server_script = tmp.path().join("mcp-fixture");
+    tokio::fs::write(
+        &server_script,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"fixture_tool","description":"fixture","inputSchema":{"type":"object","properties":{}}}]}}'
+      ;;
+  esac
+done
+"#,
+    )
+    .await
+    .unwrap();
+    let mut permissions = tokio::fs::metadata(&server_script).await.unwrap().permissions();
+    use std::os::unix::fs::PermissionsExt;
+    permissions.set_mode(0o755);
+    tokio::fs::set_permissions(&server_script, permissions)
+        .await
+        .unwrap();
+    let mcp_config = serde_json::json!({
+        "mcpServers": {
+            "fixture": {
+                "command": server_script,
+                "args": []
+            }
+        }
+    });
+    tokio::fs::write(
+        supergravity_dir.join("mcp_config.json"),
+        serde_json::to_vec(&mcp_config).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let config = ConfigManager::new_with_path(tmp.path().join("config.toml"))
+        .await
+        .unwrap();
+    let manager = MCPClientManager::new(config).await.unwrap();
+    let server = manager
+        .list_servers()
+        .await
+        .into_iter()
+        .find(|server| server.name == "fixture")
+        .unwrap();
+    assert_eq!(server.status, MCPServerStatus::Connected);
+    assert_eq!(server.tools.len(), 1);
+    let log = tokio::fs::read_to_string(tmp.path().join("mcp.log"))
+        .await
+        .unwrap();
+    assert!(log.contains("name=\"fixture\""));
+    assert!(log.contains("exit_status=running"));
+    assert!(log.contains("tool_count=1"));
+    manager.disconnect_server(&server.id).await.unwrap();
 }
 
 #[tokio::test]

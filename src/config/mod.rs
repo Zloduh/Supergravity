@@ -86,14 +86,70 @@ pub struct MCPConfig {
     pub auto_connect: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MCPServerConfig {
     pub id: String,
     pub name: String,
     pub transport: MCPTransportConfig,
     pub enabled: bool,
     pub auto_start: bool,
+}
+
+impl<'de> Deserialize<'de> for MCPServerConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct ServerConfigFields {
+            id: String,
+            name: String,
+            transport: Option<MCPTransportConfig>,
+            command: Option<String>,
+            args: Option<Vec<String>>,
+            env: Option<HashMap<String, String>>,
+            cwd: Option<String>,
+            enabled: Option<bool>,
+            auto_start: Option<bool>,
+        }
+
+        let fields = ServerConfigFields::deserialize(deserializer)?;
+        let has_flat_stdio_fields = fields.command.is_some()
+            || fields.args.is_some()
+            || fields.env.is_some()
+            || fields.cwd.is_some();
+
+        let transport = match fields.transport {
+            Some(MCPTransportConfig::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            }) if has_flat_stdio_fields => MCPTransportConfig::Stdio {
+                command: fields.command.unwrap_or(command),
+                args: fields.args.unwrap_or(args),
+                env: fields.env.or(env),
+                cwd: fields.cwd.or(cwd),
+            },
+            Some(transport) => transport,
+            None if has_flat_stdio_fields => MCPTransportConfig::Stdio {
+                command: fields.command.unwrap_or_default(),
+                args: fields.args.unwrap_or_default(),
+                env: fields.env,
+                cwd: fields.cwd,
+            },
+            None => MCPTransportConfig::default(),
+        };
+
+        Ok(Self {
+            id: fields.id,
+            name: fields.name,
+            transport,
+            enabled: fields.enabled.unwrap_or(true),
+            auto_start: fields.auto_start.unwrap_or(false),
+        })
+    }
 }
 
 impl Default for MCPServerConfig {
@@ -597,6 +653,12 @@ impl ConfigManager {
 
         // Migrate legacy skill directories to Supergravity's own ~/.supergravity folders
         let mut migrated = false;
+        for server in &mut config.mcp.servers {
+            if server.id.trim().is_empty() {
+                server.id = uuid::Uuid::new_v4().to_string();
+                migrated = true;
+            }
+        }
         if config
             .skills
             .directories
@@ -626,7 +688,8 @@ impl ConfigManager {
         self.config.read().await.clone()
     }
 
-    pub async fn set(&self, config: AppConfig) -> Result<()> {
+    pub async fn set(&self, mut config: AppConfig) -> Result<()> {
+        assign_mcp_server_ids(&mut config.mcp);
         *self.config.write().await = config;
         self.save().await
     }
@@ -651,7 +714,8 @@ impl ConfigManager {
         self.config.read().await.mcp.clone()
     }
 
-    pub async fn set_mcp_config(&self, config: MCPConfig) -> Result<()> {
+    pub async fn set_mcp_config(&self, mut config: MCPConfig) -> Result<()> {
+        assign_mcp_server_ids(&mut config);
         self.update(|c| c.mcp = config).await
     }
 
@@ -707,6 +771,14 @@ impl ConfigManager {
 
     pub fn config_path(&self) -> &Path {
         &self.config_path
+    }
+}
+
+fn assign_mcp_server_ids(config: &mut MCPConfig) {
+    for server in &mut config.servers {
+        if server.id.trim().is_empty() {
+            server.id = uuid::Uuid::new_v4().to_string();
+        }
     }
 }
 
@@ -783,6 +855,66 @@ mod tests {
         assert_eq!(cfg.llm.active_provider, None);
         assert_eq!(cfg.llm.context_length, Some(32768));
         assert!(cfg.llm.providers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn flat_mcp_transport_fields_are_preserved_and_missing_id_is_persisted() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        tokio::fs::write(
+            &cfg_path,
+            r#"
+[mcp]
+auto_connect = true
+
+[[mcp.servers]]
+name = "Playwright"
+command = "npx"
+args = ["-y", "@playwright/mcp@latest"]
+env = { PATH = "/opt/homebrew/bin:/usr/bin:/bin" }
+"#,
+        )
+        .await
+        .unwrap();
+
+        let manager = ConfigManager::new_with_path(&cfg_path).await.unwrap();
+        let config = manager.get().await;
+        let server = &config.mcp.servers[0];
+        assert!(!server.id.is_empty());
+        assert!(server.enabled);
+        assert!(!server.auto_start);
+        let stable_id = server.id.clone();
+        match &server.transport {
+            MCPTransportConfig::Stdio {
+                command,
+                args,
+                env,
+                ..
+            } => {
+                assert_eq!(command, "npx");
+                assert_eq!(args, &["-y", "@playwright/mcp@latest"]);
+                assert_eq!(
+                    env.as_ref().and_then(|values| values.get("PATH")).map(String::as_str),
+                    Some("/opt/homebrew/bin:/usr/bin:/bin")
+                );
+            }
+            _ => panic!("expected stdio transport"),
+        }
+
+        let saved = tokio::fs::read_to_string(&cfg_path).await.unwrap();
+        let saved_config: AppConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(saved_config.mcp.servers[0].id, stable_id);
+        match &saved_config.mcp.servers[0].transport {
+            MCPTransportConfig::Stdio { command, args, env, .. } => {
+                assert_eq!(command, "npx");
+                assert_eq!(args, &["-y", "@playwright/mcp@latest"]);
+                assert_eq!(
+                    env.as_ref().and_then(|values| values.get("PATH")).map(String::as_str),
+                    Some("/opt/homebrew/bin:/usr/bin:/bin")
+                );
+            }
+            _ => panic!("expected stdio transport"),
+        }
     }
 
     #[test]

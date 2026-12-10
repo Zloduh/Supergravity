@@ -1722,9 +1722,41 @@ impl AgentEngineInner {
 
         let agent_config = self.config.get_agent_config().await;
         let llm_config = self.config.get_llm_config().await;
-        let sys_prompt = self
+        let mut sys_prompt = self
             .build_system_prompt(&conversation, system_prompt_extra.as_deref())
             .await;
+        if enable_mcp {
+            let servers = self.mcp_client.list_servers().await;
+            let available_servers: Vec<_> = servers.iter().filter(|server| server.enabled).collect();
+            if !available_servers.is_empty() {
+                sys_prompt.push_str(
+                    "\n\n## MCP Server Availability\n\
+                    Use MCP tools only when they are present in the current tool list. \
+                    If a configured server is unavailable, explain its reported status rather \
+                    than claiming its tools are available.\n",
+                );
+                for server in available_servers {
+                    let (status, error) = match &server.status {
+                        crate::mcp::MCPServerStatus::Connected => ("connected", None),
+                        crate::mcp::MCPServerStatus::Connecting => ("connecting", None),
+                        crate::mcp::MCPServerStatus::Disconnected => ("disconnected", None),
+                        crate::mcp::MCPServerStatus::Error(message) => {
+                            ("error", Some(message.as_str()))
+                        }
+                    };
+                    sys_prompt.push_str(&format!(
+                        "- {} ({}): status={}, tools={}{}\n",
+                        server.name,
+                        server.id,
+                        status,
+                        server.tools.len(),
+                        error
+                            .map(|message| format!(", error={message}"))
+                            .unwrap_or_default()
+                    ));
+                }
+            }
+        }
         let tool_defs = self.build_tool_definitions(enable_write, enable_mcp).await;
         let effective_provider_id = provider_id.or_else(|| conversation.provider_id.clone());
         let mut edits_since_plan_update: usize = 0;

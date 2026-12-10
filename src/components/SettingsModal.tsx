@@ -45,6 +45,7 @@ export function SettingsModal() {
     unloadSkill,
     reloadSkills,
     getSkillSchema,
+    fetchMCPServers,
     reloadMCPServers,
     addServer,
     removeServer,
@@ -150,6 +151,12 @@ export function SettingsModal() {
       setInterfaceLayout(cfg.workspace.interface_layout || 'standard');
     });
   }, [settingsOpen, fetchConfig]);
+
+  useEffect(() => {
+    if (settingsOpen && tab === 'mcp') {
+      void fetchMCPServers();
+    }
+  }, [settingsOpen, tab, fetchMCPServers]);
 
   if (!settingsOpen) return null;
 
@@ -689,6 +696,7 @@ export function SettingsModal() {
               <div className="flex items-center justify-between">
                 <p className="text-xs text-gray-400">
                   Discovered from ~/.supergravity/plugins/*/.mcp.json and ~/.supergravity/mcp_config.json.
+                  {' '}Global auto-connect starts all enabled servers; per-server auto-start applies when it is off.
                 </p>
                 <button
                   type="button"

@@ -28,6 +28,14 @@ server identifiers to their respective configurations.
 Supergravity supports two transport mechanisms for MCP: **Stdio** (for local
 command-line tools) and **Streamable HTTP** (for remote services).
 
+The app's `config.toml` is the canonical store for servers managed in Settings.
+Its `[[mcp.servers]]` entries store transport details under
+`[mcp.servers.transport]`. `mcp_config.json` is a read-only discovery/import
+format used by external MCP-compatible tools and plugin configs; it is not
+rewritten by Supergravity. Legacy TOML entries with `command`, `args`, `env`,
+or `cwd` directly on `[[mcp.servers]]` are accepted and normalized into the
+nested transport form on the next save.
+
 ```json
 {
   "mcpServers": {
@@ -45,6 +53,24 @@ command-line tools) and **Streamable HTTP** (for remote services).
 }
 ```
 
+The equivalent app config entry is stored as:
+
+```toml
+[[mcp.servers]]
+id = "generated-stable-id"
+name = "sqlite-helper"
+enabled = true
+auto_start = false
+
+[mcp.servers.transport]
+type = "stdio"
+command = "sqlite-mcp-server"
+args = ["/path/to/database.db"]
+
+[mcp.servers.transport.env]
+DB_READONLY = "true"
+```
+
 ### 1. Stdio Transport (Local)
 
 Used to run a local executable or script as an MCP server. The Language Server
@@ -55,6 +81,22 @@ spawns the process and communicates with it over standard input/output.
 *   **`args`** (array of strings, optional): Arguments to pass to the command.
 *   **`env`** (object, optional): Environment variables to inject into the
     server process.
+*   **`cwd`** (string, optional): Working directory for the server process.
+*   The app adds standard executable directories (including Homebrew paths on
+    macOS) to the child `PATH`; an explicitly configured `PATH` is retained.
+
+### Startup behavior
+
+`[mcp].auto_connect = true` starts every enabled server during app startup,
+regardless of its per-server `auto_start` value. When global auto-connect is
+false, only enabled servers with `auto_start = true` start automatically.
+Disabled servers are never started automatically. Startup failures appear as
+an error status in **Settings > MCP Servers**, are included in the agent's MCP
+availability context, and are recorded in `mcp.log` next to `config.toml`.
+
+The app config location is platform-specific and can be overridden with
+`SUPERGRAVITY_CONFIG_PATH`. On macOS it defaults to
+`~/Library/Application Support/com.supergravity.Supergravity/config.toml`.
 
 ### 2. Streamable HTTP Transport (Remote)
 

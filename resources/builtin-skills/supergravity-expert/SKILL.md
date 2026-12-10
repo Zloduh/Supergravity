@@ -54,7 +54,9 @@ This skill provides deep knowledge of Supergravity's architecture, codebase, and
 
 #### Configuration (src/config/mod.rs)
 - `AppConfig`, `LLMConfig`, `LLMProviderConfig`
-- Stored in `~/.supergravity/config.toml`
+- Stored at the platform-specific `ProjectDirs` config path; on macOS:
+  `~/Library/Application Support/com.supergravity.Supergravity/config.toml`
+- Override with `SUPERGRAVITY_CONFIG_PATH`
 - Hot-reload via `ConfigManager`
 
 ### Image/Vision Pipeline (Fixed in v0.1.4)
@@ -76,7 +78,9 @@ This skill provides deep knowledge of Supergravity's architecture, codebase, and
 | Conversations not persisting | Bug in persist/load | Fixed in v0.1.4 |
 
 ### Configuration Files
-- `~/.supergravity/config.toml` — main config
+- `~/Library/Application Support/com.supergravity.Supergravity/config.toml` — main config on macOS
+- `~/.config/supergravity/config.toml` — main config on Linux
+- `~/.supergravity/mcp_config.json` — discovered MCP server configs
 - `~/.supergravity/brain/<id>/` — conversation data
 - `~/.supergravity/builtin/skills/` — builtin skills
 - `~/.supergravity/plugins/` — plugins
