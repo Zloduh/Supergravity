@@ -1,4 +1,13 @@
-## Supergravity 0.1.12 — Context and Conversation History
+# Changelog
+
+Release entries are user-facing and kept in reverse chronological order. The
+release workflow publishes the matching version entry and appends download
+formats; a tag without a matching entry fails before a GitHub Release is
+published.
+
+## [0.1.12] - 2026-12-10
+
+### Context and conversation history
 
 ### More accurate context handling
 - Use the selected model's reported context window, including metadata from local compatible providers.
@@ -14,8 +23,3 @@
 ### Clearer configuration guidance
 - Correct the Conversations skill: this desktop build does not expose a ConversationService HTTP listener.
 - Document that provider-side `total_slots` can queue concurrent conversations and is controlled by the provider.
-
-### Downloads
-- **macOS (Apple Silicon):** DMG
-- **Linux:** DEB, RPM, AppImage, and Arch/CachyOS package
-- **Windows:** MSI and NSIS installer

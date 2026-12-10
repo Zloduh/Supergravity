@@ -211,6 +211,13 @@ Headless Chromium end-to-end tests:
 node e2e/run_e2e.mjs --tier=all
 ```
 
+## 📚 Contributing and Releases
+
+Repository-wide agent guidance is in [AGENTS.md](./AGENTS.md). See
+[docs/BUG_REPORTING.md](./docs/BUG_REPORTING.md) for reproducible bug reports
+and [docs/RELEASING.md](./docs/RELEASING.md) for versioning, builds, and release
+notes. The user-facing release history is in [CHANGELOG.md](./CHANGELOG.md).
+
 ---
 
 <div align="center">

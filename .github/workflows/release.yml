@@ -154,6 +154,9 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
+      - name: Checkout release source
+        uses: actions/checkout@v4
+
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
@@ -165,6 +168,32 @@ jobs:
           find release-assets -type f -exec mv -t flat-assets {} +
           ls -lh flat-assets
 
+      - name: Prepare human-written release notes
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          heading="## [${version}]"
+          awk -v heading="$heading" '
+            index($0, heading) == 1 { printing = 1; next }
+            printing && /^## \[/ { exit }
+            printing { print }
+          ' CHANGELOG.md > release-notes.md
+
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error::CHANGELOG.md is missing a release entry for ${RELEASE_TAG}"
+            exit 1
+          fi
+
+          cat >> release-notes.md <<'EOF'
+
+          ### Downloads
+          - **Arch / CachyOS**: `.pkg.tar.zst` (`sudo pacman -U Supergravity_*.pkg.tar.zst`)
+          - **Linux (Debian/Ubuntu/Fedora/Universal)**: `.deb`, `.rpm`, `.AppImage`
+          - **Windows**: `.msi`, `.exe` (NSIS installer)
+          - **macOS (Apple Silicon)**: `.dmg`, `.app.tar.gz`
+          EOF
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         env:
@@ -175,12 +204,5 @@ jobs:
           draft: false
           prerelease: false
           files: flat-assets/*
-          generate_release_notes: true
-          body: |
-            ## Supergravity ${{ github.ref_name }}
-
-            ### Downloads
-            - **Arch / CachyOS**: `.pkg.tar.zst` (`sudo pacman -U Supergravity_*.pkg.tar.zst`)
-            - **Linux (Debian/Ubuntu/Fedora/Universal)**: `.deb`, `.rpm`, `.AppImage`
-            - **Windows**: `.msi`, `.exe` (NSIS installer)
-            - **macOS (Apple Silicon)**: `.dmg`, `.app.tar.gz`
+          generate_release_notes: false
+          body_path: release-notes.md
