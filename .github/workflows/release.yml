@@ -30,9 +30,11 @@ jobs:
               target/release/bundle/nsis/*.exe
           - os: [self-hosted, macOS, ARM64]
             artifact_name: macos-aarch64
+            # `bundle.targets = "all"` on macOS produces the .app directory and
+            # the DMG only; Tauri does not emit a .app.tar.gz, so the previous
+            # app/*.app.tar.gz glob matched nothing and was dead weight.
             asset_pattern: |
               target/release/bundle/dmg/*.dmg
-              target/release/bundle/app/*.app.tar.gz
 
     steps:
       - name: Checkout
