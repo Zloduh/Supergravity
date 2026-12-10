@@ -30,6 +30,15 @@ import { formatTauriError, isTauri, openExternal } from '../utils/tauri';
 import { cn } from '../utils/cn';
 import 'xterm/css/xterm.css';
 
+/** Narrowest the auxiliary pane may be dragged to. */
+const MIN_PANE_WIDTH = 280;
+/** Widest the pane may grow, as a fraction of the window width. */
+const MAX_PANE_RATIO = 0.5;
+/** Default width when no persisted width exists. */
+const DEFAULT_PANE_WIDTH = 420;
+/** Fallback ceiling when no window is available (SSR / first paint). */
+const MAX_PANE_WIDTH_FALLBACK = 980;
+
 interface XTermInstance {
   term: {
     write: (data: string) => void;
@@ -419,15 +428,32 @@ export function ArtifactPane() {
   const [paneError, setPaneError] = useState<string | null>(null);
   const [headlessFallback, setHeadlessFallback] = useState<boolean>(false);
   const [paneWidth, setPaneWidth] = useState<number>(() => {
-    if (typeof window === 'undefined') return 420;
+    if (typeof window === 'undefined') return DEFAULT_PANE_WIDTH;
     const saved = Number(window.localStorage.getItem('supergravity.artifactPaneWidth'));
-    return Number.isFinite(saved) && saved >= 280 ? saved : 420;
+    return Number.isFinite(saved) && saved >= MIN_PANE_WIDTH ? saved : DEFAULT_PANE_WIDTH;
   });
 
   const clampPaneWidth = (w: number) => {
     const maxW =
-      typeof window !== 'undefined' ? Math.max(320, Math.min(980, window.innerWidth - 360)) : 980;
-    return Math.max(280, Math.min(maxW, w));
+      typeof window !== 'undefined'
+        ? Math.max(MIN_PANE_WIDTH, Math.floor(window.innerWidth * MAX_PANE_RATIO))
+        : MAX_PANE_WIDTH_FALLBACK;
+    return Math.max(MIN_PANE_WIDTH, Math.min(maxW, w));
+  };
+
+  const persistPaneWidth = (w: number) => {
+    setPaneWidth(w);
+    try {
+      window.localStorage.setItem('supergravity.artifactPaneWidth', String(w));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  /** Double-click the resize handle: snap the pane to half the window width. */
+  const snapToHalfWidth = () => {
+    if (typeof window === 'undefined') return;
+    persistPaneWidth(clampPaneWidth(Math.floor(window.innerWidth * MAX_PANE_RATIO)));
   };
 
   const startResize = (e: React.MouseEvent) => {
@@ -435,13 +461,7 @@ export function ArtifactPane() {
     const startX = e.clientX;
     const startW = clampPaneWidth(paneWidth);
     const onMove = (ev: MouseEvent) => {
-      const next = clampPaneWidth(startW + (startX - ev.clientX));
-      setPaneWidth(next);
-      try {
-        window.localStorage.setItem('supergravity.artifactPaneWidth', String(next));
-      } catch {
-        // ignore storage errors
-      }
+      persistPaneWidth(clampPaneWidth(startW + (startX - ev.clientX)));
     };
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
@@ -455,6 +475,18 @@ export function ArtifactPane() {
     setBrowsingDir(null);
     setActiveArtifact(null);
   }, [effectiveWorkspace, activeConversationId, setActiveArtifact]);
+
+  // Keep the pane within the half-window ceiling when the window is resized,
+  // so a pane widened on a large monitor does not overflow a smaller one.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onWindowResize = () => {
+      setPaneWidth((current) => clampPaneWidth(current));
+    };
+    window.addEventListener('resize', onWindowResize);
+    return () => window.removeEventListener('resize', onWindowResize);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (!artifactPaneOpen) return;
@@ -590,22 +622,15 @@ export function ArtifactPane() {
     <aside
       aria-label="Artifact and Files Pane"
       style={{ width: `${effectiveWidth}px` }}
-      className="relative flex-shrink-0 border-l border-gray-800/80 bg-[#0d121c] flex flex-col h-full min-w-[280px] max-w-[75vw]"
+      className="relative flex-shrink-0 border-l border-gray-800/80 bg-[#0d121c] flex flex-col h-full min-w-[280px] max-w-[50vw]"
     >
       <div
         role="separator"
         aria-orientation="vertical"
         aria-label="Resize Auxiliary Pane"
-        title="Drag to resize (double-click to reset)"
+        title="Drag to resize (double-click to snap to half the window)"
         onMouseDown={startResize}
-        onDoubleClick={() => {
-          setPaneWidth(420);
-          try {
-            window.localStorage.setItem('supergravity.artifactPaneWidth', '420');
-          } catch {
-            // ignore
-          }
-        }}
+        onDoubleClick={snapToHalfWidth}
         className="absolute left-0 top-0 bottom-0 w-1.5 -ml-0.5 cursor-col-resize hover:bg-blue-500/50 active:bg-blue-500/70 transition-colors z-30"
       />
       {/* Header */}
@@ -660,13 +685,11 @@ export function ArtifactPane() {
           <button
             type="button"
             onClick={() => {
-              const next = effectiveWidth >= 600 ? 420 : clampPaneWidth(720);
-              setPaneWidth(next);
-              try {
-                window.localStorage.setItem('supergravity.artifactPaneWidth', String(next));
-              } catch {
-                // ignore
-              }
+              const next =
+                effectiveWidth >= 600
+                  ? clampPaneWidth(DEFAULT_PANE_WIDTH)
+                  : clampPaneWidth(Math.floor((typeof window !== 'undefined' ? window.innerWidth : 1440) * 0.75));
+              persistPaneWidth(next);
             }}
             className="p-1.5 text-gray-400 hover:text-white hover:bg-gray-800 rounded transition-colors"
             aria-label={effectiveWidth >= 600 ? 'Restore pane width' : 'Widen pane'}
