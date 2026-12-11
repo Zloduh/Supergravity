@@ -48,6 +48,20 @@ their version from `CARGO_PKG_VERSION`; Tauri's Settings display uses
 CLI `--version` and Settings display against the intended release version.
 Product version strings must not be hard-coded.
 
+## Updater signing key
+
+The updater private key is held only on the self-hosted macOS release runner at
+`~/.supergravity/updater.key`, with owner-only file permissions. Do not commit
+it or upload it as a GitHub secret. The public key belongs in `tauri.conf.json`.
+Back up the private key in the user's secure offline storage; losing it prevents
+future signed updates for already-installed versions.
+
+The macOS build creates and signs the `.app.tar.gz` updater artifact. The
+self-hosted release job signs the Linux and Windows installer artifacts and
+generates `latest.json`. Both release jobs must run under the account that owns
+the local key file. Arch/CachyOS remains package-manager-managed and does not
+use the in-app updater.
+
 ## Release checklist
 
 1. Finish implementation and focused tests. Record user-visible behavior and

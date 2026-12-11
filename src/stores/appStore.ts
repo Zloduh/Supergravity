@@ -1,4 +1,7 @@
 import { create } from 'zustand';
+import { getVersion } from '@tauri-apps/api/app';
+import { relaunch } from '@tauri-apps/plugin-process';
+import { check as checkUpdater } from '@tauri-apps/plugin-updater';
 import {
   DEFAULT_APP_CONFIG,
   type AppConfig,
@@ -21,6 +24,8 @@ import * as configIpc from '../ipc/config';
 import * as agentIpc from '../ipc/agent';
 import * as fsIpc from '../ipc/fs';
 import { formatTauriError, isTauri } from '../utils/tauri';
+
+const selfUpdaterDisabled = import.meta.env?.VITE_DISABLE_SELF_UPDATER === 'true';
 
 export type { LLMModel, LLMProvider, SkillInfo, MCPTool, MCPServer, ArtifactItem };
 
@@ -109,6 +114,8 @@ interface AppState {
   mcpServers: MCPServer[];
   lastError: string | null;
   actionStatus: ActionStatus | null;
+  isInstallingUpdate: boolean;
+  updaterDisabled: boolean;
   notifications: AppNotification[];
   projectModalOpen: boolean;
   editingProjectId: string | null;
@@ -142,6 +149,7 @@ interface AppState {
   fetchConfig: () => Promise<AppConfig>;
   updateInfo: configIpc.UpdateCheckResult | null;
   checkForUpdates: (notifyIfLatest?: boolean) => Promise<configIpc.UpdateCheckResult | null>;
+  installUpdate: () => Promise<void>;
   saveConfig: (partialOrFull: PartialAppConfig | AppConfig) => Promise<boolean>;
   resetConfig: () => Promise<boolean>;
   fetchWorkspaceFiles: (path?: string, recursive?: boolean) => Promise<DirEntry[]>;
@@ -251,6 +259,8 @@ export const useAppStore = create<AppState>((set, get) => {
     mcpServers: [],
     lastError: null,
     actionStatus: null,
+    isInstallingUpdate: false,
+    updaterDisabled: selfUpdaterDisabled,
     notifications: [],
     projectModalOpen: false,
     editingProjectId: null,
@@ -319,24 +329,166 @@ export const useAppStore = create<AppState>((set, get) => {
     updateInfo: null,
 
     checkForUpdates: async (notifyIfLatest = false) => {
-      if (!isTauri()) return null;
+      if (!isTauri() || get().updaterDisabled) return null;
+      if (notifyIfLatest) {
+        set({
+          lastError: null,
+          actionStatus: { type: 'loading', message: 'Checking for signed updates...' },
+        });
+      }
+
       try {
-        const res = await configIpc.checkForUpdates();
+        const update = await checkUpdater();
+        let res: configIpc.UpdateCheckResult;
+        try {
+          const currentVersion = update?.currentVersion ?? (await getVersion());
+          const latestVersion = update?.version ?? currentVersion;
+          res = {
+            current_version: currentVersion,
+            latest_version: latestVersion,
+            update_available: Boolean(update),
+            release_url: update
+              ? `https://github.com/Zloduh/Supergravity/releases/tag/v${update.version}`
+              : 'https://github.com/Zloduh/Supergravity/releases/latest',
+            notes: update?.body ?? null,
+          };
+        } finally {
+          if (update) await update.close();
+        }
+
         set({ updateInfo: res });
         if (res.update_available && res.latest_version) {
           get().addNotification(
             'info',
-            `Supergravity v${res.latest_version} is available (current: v${res.current_version})`
+            `Supergravity v${res.latest_version} is ready to install from Settings`
           );
+          if (notifyIfLatest) {
+            set({
+              actionStatus: {
+                type: 'success',
+                message: `Signed update v${res.latest_version} is available`,
+              },
+            });
+          }
         } else if (notifyIfLatest) {
+          set({
+            actionStatus: {
+              type: 'success',
+              message: `You are on the latest version (v${res.current_version})`,
+            },
+          });
           get().addNotification(
             'success',
             `You are on the latest version (v${res.current_version})`
           );
         }
         return res;
-      } catch {
+      } catch (error) {
+        if (notifyIfLatest) {
+          notifyAndSetError(error, 'Update check failed');
+        }
         return null;
+      }
+    },
+
+    installUpdate: async () => {
+      if (!isTauri() || get().updaterDisabled || get().isInstallingUpdate) return;
+
+      set({
+        isInstallingUpdate: true,
+        lastError: null,
+        actionStatus: { type: 'loading', message: 'Checking for a signed update...' },
+      });
+
+      let update: Awaited<ReturnType<typeof checkUpdater>> = null;
+      try {
+        const availableUpdate = await checkUpdater();
+        update = availableUpdate;
+        if (!availableUpdate) {
+          const currentVersion = await getVersion();
+          set({
+            updateInfo: {
+              current_version: currentVersion,
+              latest_version: currentVersion,
+              update_available: false,
+              release_url: 'https://github.com/Zloduh/Supergravity/releases/latest',
+              notes: null,
+            },
+            actionStatus: {
+              type: 'success',
+              message: `You are on the latest version (v${currentVersion})`,
+            },
+          });
+          return;
+        }
+
+        set({
+          updateInfo: {
+            current_version: availableUpdate.currentVersion,
+            latest_version: availableUpdate.version,
+            update_available: true,
+            release_url: `https://github.com/Zloduh/Supergravity/releases/tag/v${availableUpdate.version}`,
+            notes: availableUpdate.body ?? null,
+          },
+          actionStatus: {
+            type: 'loading',
+            message: `Downloading Supergravity v${availableUpdate.version}...`,
+          },
+        });
+
+        let downloadedBytes = 0;
+        let contentLength: number | undefined;
+        await availableUpdate.downloadAndInstall((event) => {
+          if (event.event === 'Started') {
+            contentLength = event.data.contentLength;
+            set({
+              actionStatus: {
+                type: 'loading',
+                message: contentLength
+                  ? `Downloading Supergravity v${availableUpdate.version} (0%)...`
+                  : `Downloading Supergravity v${availableUpdate.version}...`,
+              },
+            });
+          } else if (event.event === 'Progress') {
+            downloadedBytes += event.data.chunkLength;
+            const progress =
+              contentLength && contentLength > 0
+                ? ` (${Math.min(100, Math.floor((downloadedBytes / contentLength) * 100))}%)`
+                : '';
+            set({
+              actionStatus: {
+                type: 'loading',
+                message: `Downloading Supergravity v${availableUpdate.version}${progress}...`,
+              },
+            });
+          } else {
+            set({
+              actionStatus: {
+                type: 'loading',
+                message: `Installing Supergravity v${availableUpdate.version}...`,
+              },
+            });
+          }
+        });
+        set({
+          actionStatus: {
+            type: 'loading',
+            message: 'Restarting Supergravity to finish the update...',
+          },
+        });
+        await relaunch();
+      } catch (error) {
+        let message = formatTauriError(error);
+        if (update) {
+          try {
+            await update.close();
+          } catch (closeError) {
+            message = `${message}; updater cleanup also failed: ${formatTauriError(closeError)}`;
+          }
+        }
+        notifyAndSetError(message, 'Update installation failed');
+      } finally {
+        set({ isInstallingUpdate: false });
       }
     },
 

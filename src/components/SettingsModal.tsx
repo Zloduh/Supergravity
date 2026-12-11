@@ -15,7 +15,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { useAppStore } from '../stores/appStore';
-import { isTauri, openExternal } from '../utils/tauri';
+import { isTauri } from '../utils/tauri';
 import type { ThemeMode, ApprovalMode } from '../types/config';
 
 type ModalTab = 'providers' | 'mcp' | 'skills' | 'preferences';
@@ -59,7 +59,10 @@ export function SettingsModal() {
     setActiveArtifact,
     setArtifactPaneOpen,
     updateInfo,
+    updaterDisabled,
     checkForUpdates,
+    installUpdate,
+    isInstallingUpdate,
   } = useAppStore();
 
   const [tab, setTab] = useState<ModalTab>(settingsTab);
@@ -1351,23 +1354,35 @@ export function SettingsModal() {
                   ) : null}
                 </div>
                 <div className="flex items-center gap-2">
-                  {updateInfo?.update_available && (
-                    <button
-                      type="button"
-                      onClick={() => openExternal(updateInfo.release_url)}
-                      className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium rounded-lg transition-colors"
-                    >
-                      Download v{updateInfo.latest_version}
-                    </button>
+                  {updaterDisabled ? (
+                    <span className="text-xs text-gray-500">
+                      Update this Arch/CachyOS package with pacman.
+                    </span>
+                  ) : (
+                    <>
+                      {updateInfo?.update_available && (
+                        <button
+                          type="button"
+                          onClick={() => installUpdate()}
+                          disabled={isInstallingUpdate}
+                          className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium rounded-lg transition-colors"
+                        >
+                          {isInstallingUpdate
+                            ? 'Installing update...'
+                            : `Install & Restart v${updateInfo.latest_version}`}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => checkForUpdates(true)}
+                        disabled={isInstallingUpdate}
+                        className="flex items-center gap-1.5 px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs rounded-lg transition-colors"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Check for Updates
+                      </button>
+                    </>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => checkForUpdates(true)}
-                    className="flex items-center gap-1.5 px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs rounded-lg transition-colors"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    Check for Updates
-                  </button>
                 </div>
               </div>
             </div>

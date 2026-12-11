@@ -5,6 +5,45 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.16] - 2026-12-11
+
+### Summary
+
+Supported Supergravity installations can now check for signed updates and
+install them in place from Settings.
+
+### Added
+
+- Settings can check the stable update endpoint, download and verify a signed
+  update, show download progress, install it, and restart the app.
+- Updates apply to the currently running installation path, including a
+  non-default macOS location.
+
+### Security
+
+- Updated DOMPurify to 3.5.1 and removed the unused Zod dependency. No
+  high-severity production dependency advisories remain. A low-severity KaTeX
+  advisory is tracked for a separately validated dependency upgrade.
+
+### Upgrade and compatibility notes
+
+- Version 0.1.15 does not include the updater. Install 0.1.16 manually once;
+  subsequent updates can be installed from Settings.
+- Linux AppImage, Debian, RPM, Windows MSI/NSIS, and macOS Apple Silicon
+  installations use signed update artifacts. The Arch/CachyOS package remains
+  managed by pacman.
+- No manual configuration migration is required.
+
+### Known issues
+
+- `write_terminal` does not yet translate textual control-key escape notation
+  for Ctrl-C or the Up arrow into control bytes; such input may reach the
+  terminal literally.
+- A `read_terminal` literal wait can match echoed input before the command's
+  output appears.
+- A previously reported AI vision regression remains unresolved and was not
+  investigated in this release.
+
 ## [0.1.15] - 2026-12-11
 
 ### Summary

@@ -1,6 +1,6 @@
 [package]
 name = "supergravity"
-version = "0.1.15"
+version = "0.1.16"
 description = "Supergravity - Local-First Agentic AI IDE and Coding Assistant"
 authors = ["Supergravity Team"]
 edition = "2021"
@@ -115,6 +115,7 @@ notify = { version = "6.1", features = ["mio"] }
 
 # Async stream utilities for LLM streaming
 futures-util = "0.3"
+tauri-plugin-process = "2.0"
 
 [dev-dependencies]
 tempfile = "3.10"

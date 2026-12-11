@@ -22,6 +22,9 @@ describe('appStore', () => {
       workspaceFiles: [],
       lastError: null,
       actionStatus: null,
+      updateInfo: null,
+      isInstallingUpdate: false,
+      updaterDisabled: false,
       notifications: [],
     });
   });
@@ -64,6 +67,67 @@ describe('appStore', () => {
     const resetOk = await useAppStore.getState().resetConfig();
     assert.equal(resetOk, true);
     assert.ok(env.invocations.some((i) => i.cmd === 'reset_config'));
+  });
+
+  it('checks signed updater metadata and installs before requesting a restart', async () => {
+    const updateMetadata = {
+      rid: 42,
+      currentVersion: '0.1.16',
+      version: '0.1.17',
+      body: 'Updater release',
+      rawJson: {},
+    };
+    env.setHandler('plugin:updater|check', () => updateMetadata);
+    env.setHandler('plugin:updater|download_and_install', () => null);
+    env.setHandler('plugin:resources|close', () => null);
+    env.setHandler('plugin:process|restart', () => null);
+
+    const checked = await useAppStore.getState().checkForUpdates();
+    assert.equal(checked?.current_version, '0.1.16');
+    assert.equal(checked?.latest_version, '0.1.17');
+    assert.equal(checked?.update_available, true);
+
+    await useAppStore.getState().installUpdate();
+    assert.equal(useAppStore.getState().isInstallingUpdate, false);
+    assert.equal(
+      env.invocations.some((invocation) => invocation.cmd === 'plugin:updater|download_and_install'),
+      true
+    );
+    assert.equal(
+      env.invocations.some((invocation) => invocation.cmd === 'plugin:process|restart'),
+      true
+    );
+  });
+
+  it('surfaces updater installation errors to settings', async () => {
+    env.setHandler('plugin:updater|check', () => ({
+      rid: 43,
+      currentVersion: '0.1.16',
+      version: '0.1.17',
+      body: 'Updater release',
+      rawJson: {},
+    }));
+    env.setHandler('plugin:updater|download_and_install', () => {
+      throw new Error('Update signature verification failed');
+    });
+    env.setHandler('plugin:resources|close', () => null);
+
+    await useAppStore.getState().installUpdate();
+
+    assert.equal(useAppStore.getState().isInstallingUpdate, false);
+    assert.match(useAppStore.getState().lastError || '', /signature verification failed/);
+    assert.equal(useAppStore.getState().actionStatus?.type, 'error');
+  });
+
+  it('leaves package-managed builds on their system package manager', async () => {
+    useAppStore.setState({ updaterDisabled: true });
+
+    assert.equal(await useAppStore.getState().checkForUpdates(true), null);
+    await useAppStore.getState().installUpdate();
+    assert.equal(
+      env.invocations.some((invocation) => invocation.cmd.startsWith('plugin:updater|')),
+      false
+    );
   });
 
   it('executes Provider, MCP, and Skills CRUD and surfaces IPC errors to lastError', async () => {
