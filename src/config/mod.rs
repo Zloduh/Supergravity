@@ -254,6 +254,7 @@ pub enum TerminalTheme {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UIConfig {
+    pub display_name: String,
     pub theme: UITheme,
     pub sidebar_width: u32,
     pub terminal_height: u32,
@@ -449,6 +450,7 @@ impl Default for TerminalConfig {
 impl Default for UIConfig {
     fn default() -> Self {
         Self {
+            display_name: "User".to_string(),
             theme: UITheme::System,
             sidebar_width: 280,
             terminal_height: 200,
@@ -827,6 +829,7 @@ mod tests {
         assert_eq!(cfg.llm.timeout_seconds, Some(120));
 
         assert!(cfg.llm.providers.is_empty());
+        assert_eq!(cfg.ui.display_name, "User");
     }
 
     #[tokio::test]

@@ -42,6 +42,21 @@ export function createMockTauriEnv(): MockTauriEnv {
   let prefersDark = true;
 
   const classes = new Set<string>();
+  const storage = new Map<string, string>();
+  const localStorage = {
+    getItem(key: string) {
+      return storage.get(key) ?? null;
+    },
+    setItem(key: string, value: string) {
+      storage.set(key, String(value));
+    },
+    removeItem(key: string) {
+      storage.delete(key);
+    },
+    clear() {
+      storage.clear();
+    },
+  };
   const documentRoot: MockDocumentRoot = {
     classes,
     classList: {
@@ -128,6 +143,7 @@ export function createMockTauriEnv(): MockTauriEnv {
   };
 
   const mockWindow: Record<string, unknown> = {
+    localStorage,
     addEventListener() {},
     removeEventListener() {},
     matchMedia(query: string) {
@@ -158,6 +174,7 @@ export function createMockTauriEnv(): MockTauriEnv {
 
   installTauri();
   (globalThis as unknown as Record<string, unknown>).window = mockWindow;
+  (globalThis as unknown as Record<string, unknown>).localStorage = localStorage;
   (globalThis as unknown as Record<string, unknown>).document = {
     compatMode: 'CSS1Compat',
     documentElement: documentRoot,
@@ -209,6 +226,7 @@ export function createMockTauriEnv(): MockTauriEnv {
       handlers.clear();
       callbacks.clear();
       eventListeners.clear();
+      localStorage.clear();
       installTauri();
     },
   };

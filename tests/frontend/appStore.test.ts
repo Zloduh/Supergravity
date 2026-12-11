@@ -11,6 +11,7 @@ describe('appStore', () => {
     env.reset();
     useAppStore.setState({
       theme: 'dark',
+      composerDraft: '',
       config: structuredClone(DEFAULT_APP_CONFIG),
       providers: [],
       activeProviderId: null,
@@ -30,6 +31,7 @@ describe('appStore', () => {
     assert.equal(activeProviderId, null);
     assert.equal(providers.length, 0);
     assert.equal(config.llm.default_model, null);
+    assert.equal(config.ui.display_name, 'User');
   });
 
   it('applies dark, light, and system themes to documentElement and persists config', async () => {

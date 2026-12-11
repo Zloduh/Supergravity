@@ -139,8 +139,29 @@ pub mod terminal {
     pub async fn spawn_terminal(
         state: State<'_, AppState>,
         request: crate::terminal::SpawnTerminalRequest,
+        conversation_id: Option<String>,
     ) -> Result<crate::terminal::Terminal, String> {
-        state.terminal_manager.spawn_terminal(request).await.map_err(|e| e.to_string())
+        let terminal = state
+            .terminal_manager
+            .spawn_terminal(request)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(conversation_id) = conversation_id.filter(|id| !id.trim().is_empty()) {
+            if let Err(error) = state
+                .terminal_manager
+                .focus_terminal_for_conversation(&terminal.id, &conversation_id)
+                .await
+            {
+                let _ = state.terminal_manager.kill_terminal(&terminal.id).await;
+                return Err(error.to_string());
+            }
+            return state
+                .terminal_manager
+                .get_terminal(&terminal.id)
+                .await
+                .ok_or_else(|| "Spawned terminal was closed before registration completed".to_string());
+        }
+        Ok(terminal)
     }
 
     #[tauri::command(rename_all = "snake_case")]
@@ -155,7 +176,7 @@ pub mod terminal {
     pub async fn resize_terminal(
         state: State<'_, AppState>,
         request: crate::terminal::ResizeTerminalRequest,
-    ) -> Result<(), String> {
+    ) -> Result<crate::terminal::TerminalResizeResult, String> {
         state.terminal_manager.resize_terminal(request).await.map_err(|e| e.to_string())
     }
 
@@ -172,6 +193,44 @@ pub mod terminal {
         state: State<'_, AppState>,
     ) -> Result<Vec<crate::terminal::Terminal>, String> {
         Ok(state.terminal_manager.list_terminals().await)
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn focus_terminal_for_conversation(
+        state: State<'_, AppState>,
+        terminal_id: String,
+        conversation_id: String,
+    ) -> Result<crate::terminal::Terminal, String> {
+        state
+            .terminal_manager
+            .focus_terminal_for_conversation(&terminal_id, &conversation_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        state
+            .terminal_manager
+            .get_terminal(&terminal_id)
+            .await
+            .ok_or_else(|| "Focused terminal disappeared before it could be returned".to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn clear_ui_focused_terminal(
+        state: State<'_, AppState>,
+    ) -> Result<(), String> {
+        state.terminal_manager.clear_ui_focused_terminal().await;
+        Ok(())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn respond_terminal_state(
+        state: State<'_, AppState>,
+        request_id: String,
+        response: crate::terminal::TerminalStateResponse,
+    ) -> Result<bool, String> {
+        Ok(state
+            .terminal_manager
+            .resolve_terminal_state_request(&request_id, response)
+            .await)
     }
 }
 

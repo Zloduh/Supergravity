@@ -6,6 +6,8 @@ re-litigating the debate.
 
 Add an entry when a decision is made in conversation and the work is deferred.
 Remove or rewrite an entry when the decision changes or the work ships.
+Verified fixes waiting for a release are tracked in
+[COMPLETED_BACKLOG.md](COMPLETED_BACKLOG.md).
 
 Format per entry:
 
@@ -14,6 +16,44 @@ Format per entry:
 - **Decision:** what was chosen and what was rejected, with the reason.
 - **Done when:** observable conditions that demonstrate completion.
 - **Target:** the release it is planned for, or `unscheduled`.
+
+---
+
+## `write_terminal` sends documented escape sequences as literal text
+
+- **What:** the `write_terminal` agent tool cannot actually send control
+  sequences. The tool description promises "escape sequences such as `\u001b[A`
+  for Up and `\u0003` for Ctrl-C", but no decoding exists anywhere in the write
+  path (`write_terminal_for_conversation` → `write_terminal` →
+  `session.tx.send(data)`), so the PTY receives the six literal characters
+  `\u0003` instead of one Ctrl-C byte. Add an escape decoder before the PTY
+  write and make the test suite cover control sequences.
+- **Why:** found by live testing on 2026-12-11: driving an interactive bash
+  PTY, every `\u0003` arrived as literal text, mangling command lines and
+  leaving the shell stuck on one input line. Plain text works; every control
+  sequence fails. TUIs are the stated purpose of the tool, and it cannot drive
+  one. The existing test
+  `raw_terminal_writer_sends_bare_keystrokes_without_newline` passes because it
+  writes `"j"`, which needs no decoding — no test has ever sent an escape
+  sequence.
+- **Decision:** deferred pending approval of the fix design. Proposed: decode
+  `\u00XX`-style escapes (plus conveniences like `\e`, `\r`, `\n`, `\t`) in
+  `write_terminal_for_conversation` before the PTY write, and apply the 16000
+  -byte limit to the decoded length. Open question: decode in the tool layer
+  (`src/agent/mod.rs`) versus the terminal manager
+  (`src/terminal/mod.rs`). A secondary observation from the same test:
+  `read_terminal` literal matching can match echoed command text before the
+  command's output appears, which will bite TUI reads; not yet decided whether
+  that needs its own fix.
+- **Done when:**
+  - Sending `\u0003` to a PTY delivers a real `0x03` byte; the shell or TUI
+    responds to it as Ctrl-C.
+  - Sending `\u001b[A` delivers a real arrow-up sequence a TUI navigates on.
+  - The 16000-byte limit is enforced on decoded bytes.
+  - A test writes an escape sequence to `/bin/cat` and asserts the output
+    contains the decoded control byte and no literal `\u` text.
+  - The tool description matches observed behavior.
+- **Target:** unscheduled.
 
 ---
 
@@ -52,38 +92,4 @@ Format per entry:
     moving the bundle.
 - **Open question:** where the private key lives — a git-ignored local file the
   workflow reads, or a GitHub secret pasted once.
-- **Target:** 0.1.15.
-
----
-
-## Pinned GitHub Actions target Node.js 20
-
-- **What:** bump `actions/checkout`, `actions/cache`, `actions/setup-node`, and
-  `actions/upload-artifact` past the Node.js 20 deprecation.
-- **Why:** the release run annotates every job with "Node.js 20 is deprecated…
-  forced to run on Node.js 24." Cosmetic today, but the actions will eventually
-  stop running on Node 20 and the warning will become a failure.
-- **Decision:** deferred out of 0.1.14 to keep that release scoped to the
-  terminal and pane fixes.
-- **Done when:** a release run produces no Node.js 20 annotations.
-- **Target:** unscheduled.
-
----
-
-## Changelog and published release notes have drifted for 0.1.14
-
-- **What:** the `Known issues` section of the 0.1.14 changelog entry describes a
-  local build-environment requirement (the hosting app needs Automation access
-  to Finder for `bundle_dmg.sh`), which was edited out of the published GitHub
-  release but remains in `CHANGELOG.md`.
-- **Why:** `CHANGELOG.md` is the canonical source the release workflow extracts
-  from, so the repository and the published notes now disagree. The section also
-  fails the template's test: known issues are what a user of the shipped app can
-  encounter, not what our own build rig reported.
-- **Decision:** left as-is for now; the published notes are what users read.
-  Reconciling means stripping the section from the 0.1.14 entry in a follow-up
-  commit with no version bump and no re-tag.
-- **Done when:** the 0.1.14 changelog entry and the published release body
-  agree, and the Finder automation prerequisite is documented in
-  `docs/RELEASING.md` where a person building on a Mac will find it.
-- **Target:** unscheduled.
+- **Target:** 0.1.16.

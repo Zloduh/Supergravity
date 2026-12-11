@@ -39,6 +39,12 @@ import {
 } from 'lucide-react';
 import { cn } from '../utils/cn';
 import { isLinux, isTauri } from '../utils/tauri';
+import {
+  formatMessageDayLabel,
+  formatMessageTimestamp,
+  getActivitySpeaker,
+  getMessageDayKey,
+} from '../utils/messagePresentation';
 
 function extractThinkBlocks(
   content: string,
@@ -107,6 +113,33 @@ function buildWebToolPreview(
     return { title, content, language: 'markdown' };
   }
   return { title: `Tool: ${toolName}`, content };
+}
+
+function MessageMeta({
+  speaker,
+  createdAt,
+  align = 'left',
+}: {
+  speaker: string;
+  createdAt?: string;
+  align?: 'left' | 'right';
+}) {
+  const timestamp = formatMessageTimestamp(createdAt);
+  return (
+    <div
+      className={cn(
+        'flex items-center gap-1.5 mb-1 text-[11px]',
+        align === 'right' && 'justify-end'
+      )}
+    >
+      <span className="font-semibold text-gray-400">{speaker}</span>
+      {timestamp && (
+        <time dateTime={createdAt} className="text-gray-500 tabular-nums">
+          {timestamp}
+        </time>
+      )}
+    </div>
+  );
 }
 
 function ThinkingBlock({
@@ -244,6 +277,7 @@ function AssistantActivityGroup({
   steps,
   toolResultsMap,
   isLive = false,
+  createdAt,
   elapsedSec = 0,
   liveThinking = '',
   onPreviewArtifact,
@@ -251,6 +285,7 @@ function AssistantActivityGroup({
   steps: ConversationMessage[];
   toolResultsMap: Map<string, ConversationMessage>;
   isLive?: boolean;
+  createdAt?: string;
   elapsedSec?: number;
   liveThinking?: string;
   onPreviewArtifact: (title: string, content: string, language?: string) => void;
@@ -258,6 +293,9 @@ function AssistantActivityGroup({
   const [open, setOpen] = useState(false);
 
   const totalTools = steps.reduce((acc, m) => acc + (m.tool_calls?.length || 0), 0);
+  const speaker = getActivitySpeaker(steps);
+  const timestamp =
+    createdAt || steps[steps.length - 1]?.created_at;
 
   // Pick a concise 1-line status label (latest running tool, or latest tool, or thinking)
   let statusText = isLive ? 'Thinking' : `Ran ${totalTools} ${totalTools === 1 ? 'step' : 'steps'}`;
@@ -283,6 +321,7 @@ function AssistantActivityGroup({
 
   return (
     <div className="max-w-4xl mx-auto my-1.5">
+      <MessageMeta speaker={speaker} createdAt={timestamp} />
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -596,12 +635,15 @@ export function MainContent() {
     setActiveArtifact,
     toggleTerminal,
     setSettingsOpen,
+    composerDraft: input,
+    setComposerDraft: setInput,
   } = useAppStore();
 
   const projects = config.workspace.projects || [];
   const activeProjectId =
     activeConversation?.project_id || config.workspace.active_project_id || null;
   const activeProject = projects.find((p) => p.id === activeProjectId) || null;
+  const chatDisplayName = config.ui.display_name?.trim() || 'User';
   const isKnowledgeWorkLayout = config.workspace.interface_layout === 'knowledge_work';
   const currentWorktreeMode =
     activeConversation?.worktree_mode ||
@@ -609,7 +651,6 @@ export function MainContent() {
     activeProject?.settings?.default_worktree_mode ||
     'local';
 
-  const [input, setInput] = useState('');
   const [showSlashPicker, setShowSlashPicker] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
   const [showFilePicker, setShowFilePicker] = useState(false);
@@ -1007,12 +1048,15 @@ export function MainContent() {
   );
 
   const [streamElapsedSec, setStreamElapsedSec] = useState(0);
+  const [streamStartedAt, setStreamStartedAt] = useState<string | null>(null);
   useEffect(() => {
     if (!isStreaming) {
       setStreamElapsedSec(0);
+      setStreamStartedAt(null);
       return;
     }
     const start = Date.now();
+    setStreamStartedAt(new Date(start).toISOString());
     setStreamElapsedSec(0);
     const id = setInterval(() => {
       setStreamElapsedSec(Math.floor((Date.now() - start) / 1000));
@@ -1021,6 +1065,7 @@ export function MainContent() {
   }, [isStreaming]);
 
   type RenderItem =
+    | { kind: 'day-separator'; id: string; createdAt: string }
     | { kind: 'user'; message: ConversationMessage }
     | {
         kind: 'activity';
@@ -1039,6 +1084,7 @@ export function MainContent() {
   const renderItems = useMemo<RenderItem[]>(() => {
     const items: RenderItem[] = [];
     let activitySteps: ConversationMessage[] = [];
+    let previousDayKey: string | null = null;
 
     const flushActivity = (isLive: boolean) => {
       if (activitySteps.length === 0) return;
@@ -1053,6 +1099,17 @@ export function MainContent() {
 
     for (let i = 0; i < visibleMessages.length; i++) {
       const msg = visibleMessages[i];
+      const dayKey = getMessageDayKey(msg.created_at);
+      if (dayKey && dayKey !== previousDayKey) {
+        flushActivity(false);
+        items.push({
+          kind: 'day-separator',
+          id: `day-${dayKey}-${msg.id}`,
+          createdAt: msg.created_at,
+        });
+        previousDayKey = dayKey;
+      }
+
       if (msg.role === 'user') {
         flushActivity(false);
         items.push({ kind: 'user', message: msg });
@@ -1311,6 +1368,24 @@ export function MainContent() {
         )}
 
         {renderItems.map((item) => {
+          if (item.kind === 'day-separator') {
+            const label = formatMessageDayLabel(item.createdAt);
+            return (
+              <div
+                key={item.id}
+                role="separator"
+                aria-label={label}
+                className="max-w-4xl mx-auto flex items-center gap-3 py-1 text-[11px] text-gray-500 select-none"
+              >
+                <span className="h-px flex-1 bg-gray-800" />
+                <time dateTime={item.createdAt} className="whitespace-nowrap">
+                  {label}
+                </time>
+                <span className="h-px flex-1 bg-gray-800" />
+              </div>
+            );
+          }
+
           if (item.kind === 'activity') {
             return (
               <AssistantActivityGroup
@@ -1318,6 +1393,7 @@ export function MainContent() {
                 steps={item.steps}
                 toolResultsMap={toolResultsMap}
                 isLive={item.isLive}
+                createdAt={item.isLive ? streamStartedAt ?? undefined : undefined}
                 elapsedSec={item.isLive ? streamElapsedSec : 0}
                 liveThinking={item.isLive ? streamingReasoning : ''}
                 onPreviewArtifact={(title, content, language) =>
@@ -1334,6 +1410,11 @@ export function MainContent() {
                 key={message.id}
                 className="flex flex-col items-end max-w-4xl mx-auto group animate-fade-in"
               >
+                <MessageMeta
+                  speaker={chatDisplayName}
+                  createdAt={message.created_at}
+                  align="right"
+                />
                 <div className="rounded-2xl px-4 py-2.5 text-[14px] min-w-0 select-text bg-[#272a36]/90 border border-white/10 text-gray-100 max-w-[80%] shadow-sm">
                   <div className="flex flex-col gap-2">
                     {message.images?.map((img, i) => (
@@ -1375,6 +1456,7 @@ export function MainContent() {
               key={message.id}
               className="max-w-4xl mx-auto group animate-fade-in"
             >
+              <MessageMeta speaker="Assistant" createdAt={message.created_at} />
               {thinking && <ThinkingBlock content={thinking} />}
               {body && (
                 <div className="text-[14px] leading-relaxed text-gray-200 select-text">
@@ -1444,6 +1526,7 @@ export function MainContent() {
               if (hasLiveActivity) return null;
               return (
                 <div className="max-w-4xl mx-auto animate-fade-in">
+                  <MessageMeta speaker="Assistant" createdAt={streamStartedAt ?? undefined} />
                   <div className="inline-flex items-center gap-2 py-1 text-[13px] text-gray-400">
                     <span className="animate-pulse">Thinking</span>
                     {streamElapsedSec > 0 && (
@@ -1463,6 +1546,7 @@ export function MainContent() {
                     steps={[]}
                     toolResultsMap={toolResultsMap}
                     isLive={!body}
+                    createdAt={streamStartedAt ?? undefined}
                     elapsedSec={!body ? streamElapsedSec : 0}
                     liveThinking={thinking}
                     onPreviewArtifact={(title, content, language) =>
@@ -1471,9 +1555,14 @@ export function MainContent() {
                   />
                 )}
                 {body && (
-                  <div className="text-[14px] leading-relaxed text-gray-200 select-text">
-                    <MarkdownRenderer content={body} />
-                  </div>
+                  <>
+                    {(!thinking || hasLiveActivity) && (
+                      <MessageMeta speaker="Assistant" createdAt={streamStartedAt ?? undefined} />
+                    )}
+                    <div className="text-[14px] leading-relaxed text-gray-200 select-text">
+                      <MarkdownRenderer content={body} />
+                    </div>
+                  </>
                 )}
               </div>
             );
@@ -1784,6 +1873,7 @@ export function MainContent() {
             )}
             <textarea
               ref={textareaRef}
+              id="chat-composer"
               value={input}
               onChange={(e) => handleInputChange(e.target.value)}
               onPaste={(e) => {

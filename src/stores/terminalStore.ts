@@ -4,6 +4,7 @@ import {
   getTerminalExitCode,
   isTerminalAlive,
   type Terminal,
+  type TerminalResizeResult,
   type TerminalStatus,
 } from '../types/terminal';
 import * as terminalIpc from '../ipc/terminal';
@@ -14,10 +15,17 @@ export { formatTerminalStatus, getTerminalExitCode, isTerminalAlive };
 
 const MAX_OUTPUT_CHARS = 500_000;
 
+export type TerminalSurface = 'drawer' | 'artifact';
+
 interface TerminalState {
   terminals: Terminal[];
   activeTerminalId: string | null;
+  activeSurface: TerminalSurface | null;
+  terminalOwners: Map<string, string>;
+  terminalSelections: Map<string, string>;
   output: Map<string, string>;
+  outputTruncated: Set<string>;
+  closedTerminalIds: Set<string>;
   loading: boolean;
   error: string | null;
   initListeners: () => Promise<() => void>;
@@ -26,13 +34,23 @@ interface TerminalState {
     shell?: string,
     cwd?: string,
     cols?: number,
-    rows?: number
+    rows?: number,
+    conversationId?: string | null
   ) => Promise<Terminal | null>;
   writeToTerminal: (terminalId: string, data: string) => Promise<void>;
-  resizeTerminal: (terminalId: string, cols: number, rows: number) => Promise<void>;
+  resizeTerminal: (
+    terminalId: string,
+    cols: number,
+    rows: number
+  ) => Promise<TerminalResizeResult | null>;
   killTerminal: (terminalId: string) => Promise<void>;
-  setActiveTerminal: (terminalId: string | null) => void;
-  registerTerminal: (terminal: Terminal) => void;
+  setActiveTerminal: (
+    terminalId: string | null,
+    conversationId?: string | null
+  ) => Promise<void>;
+  setActiveSurface: (surface: TerminalSurface | null) => void;
+  registerTerminal: (terminal: Terminal, conversationId?: string, activate?: boolean) => void;
+  setTerminalSelection: (terminalId: string, selection: string) => void;
   appendOutput: (terminalId: string, data: string) => void;
   clearOutput: (terminalId: string) => void;
   clearError: () => void;
@@ -47,6 +65,17 @@ let listenerRefCount = 0;
 let activeUnlistens: UnlistenFn[] = [];
 let listenerInitPromise: Promise<void> | null = null;
 let demoTerminalSeq = 0;
+
+export function filterTerminalsForConversation(
+  terminals: Terminal[],
+  terminalOwners: Map<string, string>,
+  conversationId: string | null
+): Terminal[] {
+  return terminals.filter((terminal) => {
+    const owner = terminalOwners.get(terminal.id);
+    return owner === undefined || owner === conversationId;
+  });
+}
 
 function notifyOutputSubscribers(terminalId: string, data: string) {
   const subs = outputSubscribers.get(terminalId);
@@ -75,7 +104,12 @@ function notifyClearSubscribers(terminalId: string) {
 export const useTerminalStore = create<TerminalState>((set, get) => ({
   terminals: [],
   activeTerminalId: null,
+  activeSurface: null,
+  terminalOwners: new Map(),
+  terminalSelections: new Map(),
   output: new Map(),
+  outputTruncated: new Set(),
+  closedTerminalIds: new Set(),
   loading: false,
   error: null,
 
@@ -165,25 +199,42 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     set({ loading: true, error: null });
     try {
       const terminals = await terminalIpc.listTerminals();
-      set((state) => ({
-        terminals,
-        activeTerminalId:
-          state.activeTerminalId && terminals.some((t) => t.id === state.activeTerminalId)
-            ? state.activeTerminalId
-            : terminals[0]?.id ?? null,
-        loading: false,
-      }));
+      set((state) => {
+        const terminalIds = new Set(terminals.map((terminal) => terminal.id));
+        const terminalOwners = new Map<string, string>();
+        for (const terminal of terminals) {
+          if (terminal.conversation_id) {
+            terminalOwners.set(terminal.id, terminal.conversation_id);
+          }
+        }
+        const terminalSelections = new Map(
+          [...state.terminalSelections].filter(([terminalId]) =>
+            terminalIds.has(terminalId)
+          )
+        );
+        return {
+          terminals,
+          terminalOwners,
+          terminalSelections,
+          activeTerminalId:
+            state.activeTerminalId && terminalIds.has(state.activeTerminalId)
+              ? state.activeTerminalId
+              : terminals[0]?.id ?? null,
+          loading: false,
+        };
+      });
     } catch (error) {
       set({ error: formatTauriError(error), loading: false });
     }
   },
 
-  spawnTerminal: async (shell, cwd, cols, rows) => {
+  spawnTerminal: async (shell, cwd, cols, rows, conversationId) => {
     if (!isTauri()) {
       const now = new Date().toISOString();
       const id = `demo-term-${Date.now()}-${++demoTerminalSeq}`;
       const terminal: Terminal = {
         id,
+        conversation_id: conversationId ?? null,
         pid: null,
         shell: shell || '/bin/bash',
         args: [],
@@ -197,6 +248,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       set((state) => ({
         terminals: [...state.terminals, terminal],
         activeTerminalId: id,
+        terminalOwners: conversationId
+          ? new Map(state.terminalOwners).set(id, conversationId)
+          : state.terminalOwners,
         loading: false,
         error: null,
       }));
@@ -214,14 +268,19 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
         cwd: cwd || null,
         cols: cols ?? null,
         rows: rows ?? null,
-      });
+      }, conversationId);
       set((state) => {
         const exists = state.terminals.some((t) => t.id === terminal.id);
+        const terminalOwners = new Map(state.terminalOwners);
+        if (conversationId) {
+          terminalOwners.set(terminal.id, conversationId);
+        }
         return {
           terminals: exists
             ? state.terminals.map((t) => (t.id === terminal.id ? terminal : t))
             : [...state.terminals, terminal],
           activeTerminalId: terminal.id,
+          terminalOwners,
           loading: false,
         };
       });
@@ -253,24 +312,45 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
 
   resizeTerminal: async (terminalId, cols, rows) => {
     if (!Number.isFinite(cols) || !Number.isFinite(rows) || cols < 1 || rows < 1) {
-      return;
+      return null;
     }
     const normCols = Math.floor(cols);
     const normRows = Math.floor(rows);
-    set((state) => ({
-      terminals: state.terminals.map((t) =>
-        t.id === terminalId ? { ...t, cols: normCols, rows: normRows } : t
-      ),
-    }));
-    if (!isTauri()) return;
+    if (!isTauri()) {
+      set((state) => ({
+        terminals: state.terminals.map((t) =>
+          t.id === terminalId ? { ...t, cols: normCols, rows: normRows } : t
+        ),
+      }));
+      return {
+        terminal_id: terminalId,
+        requested_cols: normCols,
+        requested_rows: normRows,
+        actual_cols: null,
+        actual_rows: null,
+      };
+    }
     try {
-      await terminalIpc.resizeTerminal({
+      const result = await terminalIpc.resizeTerminal({
         terminal_id: terminalId,
         cols: normCols,
         rows: normRows,
       });
+      set((state) => ({
+        terminals: state.terminals.map((t) =>
+          t.id === terminalId
+            ? {
+                ...t,
+                cols: result.actual_cols ?? normCols,
+                rows: result.actual_rows ?? normRows,
+              }
+            : t
+        ),
+      }));
+      return result;
     } catch (error) {
       set({ error: formatTauriError(error) });
+      return null;
     }
   },
 
@@ -287,6 +367,18 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       const remaining = state.terminals.filter((t) => t.id !== terminalId);
       const nextOutput = new Map(state.output);
       nextOutput.delete(terminalId);
+      const nextTruncated = new Set(state.outputTruncated);
+      nextTruncated.delete(terminalId);
+      const nextOwners = new Map(state.terminalOwners);
+      nextOwners.delete(terminalId);
+      const nextSelections = new Map(state.terminalSelections);
+      nextSelections.delete(terminalId);
+      const nextClosed = new Set(state.closedTerminalIds);
+      nextClosed.add(terminalId);
+      if (nextClosed.size > 256) {
+        const oldestClosedId = nextClosed.values().next().value;
+        if (oldestClosedId) nextClosed.delete(oldestClosedId);
+      }
       return {
         terminals: remaining,
         activeTerminalId:
@@ -294,13 +386,47 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
             ? remaining[0]?.id ?? null
             : state.activeTerminalId,
         output: nextOutput,
+        outputTruncated: nextTruncated,
+        terminalOwners: nextOwners,
+        terminalSelections: nextSelections,
+        closedTerminalIds: nextClosed,
       };
     });
   },
 
-  setActiveTerminal: (terminalId) => set({ activeTerminalId: terminalId }),
+  setActiveTerminal: async (terminalId, conversationId) => {
+    set({ activeTerminalId: terminalId });
+    if (!isTauri()) return;
+    if (!terminalId || !conversationId) {
+      try {
+        await terminalIpc.clearUiFocusedTerminal();
+      } catch (error) {
+        set({ error: formatTauriError(error) });
+      }
+      return;
+    }
+    try {
+      const terminal = await terminalIpc.focusTerminalForConversation(
+        terminalId,
+        conversationId
+      );
+      set((state) => {
+        const terminalOwners = new Map(state.terminalOwners);
+        terminalOwners.set(terminal.id, conversationId);
+        return {
+          terminals: state.terminals.map((candidate) =>
+            candidate.id === terminal.id ? terminal : candidate
+          ),
+          terminalOwners,
+        };
+      });
+    } catch (error) {
+      set({ error: formatTauriError(error) });
+    }
+  },
+  setActiveSurface: (surface) => set({ activeSurface: surface }),
 
-  registerTerminal: (terminal) => {
+  registerTerminal: (terminal, conversationId, activate = true) => {
     set((state) => {
       const exists = state.terminals.some((t) => t.id === terminal.id);
       const nextTerminals = exists
@@ -310,25 +436,50 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       if (!nextOutput.has(terminal.id)) {
         nextOutput.set(terminal.id, '');
       }
+      const nextOwners = new Map(state.terminalOwners);
+      if (conversationId) {
+        nextOwners.set(terminal.id, conversationId);
+      }
+      const nextClosed = new Set(state.closedTerminalIds);
+      nextClosed.delete(terminal.id);
       return {
         terminals: nextTerminals,
-        activeTerminalId: terminal.id,
+        activeTerminalId: activate ? terminal.id : state.activeTerminalId,
         output: nextOutput,
+        terminalOwners: nextOwners,
+        closedTerminalIds: nextClosed,
       };
+    });
+  },
+
+  setTerminalSelection: (terminalId, selection) => {
+    set((state) => {
+      const terminalSelections = new Map(state.terminalSelections);
+      if (selection.length === 0 || state.closedTerminalIds.has(terminalId)) {
+        terminalSelections.delete(terminalId);
+      } else {
+        terminalSelections.set(terminalId, selection);
+      }
+      return { terminalSelections };
     });
   },
 
   appendOutput: (terminalId, data) => {
     if (!data) return;
+    if (get().closedTerminalIds.has(terminalId)) return;
     set((state) => {
       const newOutput = new Map(state.output);
       const combined = (newOutput.get(terminalId) || '') + data;
+      const truncated = combined.length > MAX_OUTPUT_CHARS;
       const bounded =
-        combined.length > MAX_OUTPUT_CHARS
+        truncated
           ? combined.slice(combined.length - MAX_OUTPUT_CHARS)
           : combined;
       newOutput.set(terminalId, bounded);
-      return { output: newOutput };
+      if (!truncated) return { output: newOutput };
+      const nextTruncated = new Set(state.outputTruncated);
+      nextTruncated.add(terminalId);
+      return { output: newOutput, outputTruncated: nextTruncated };
     });
     notifyOutputSubscribers(terminalId, data);
   },
@@ -337,7 +488,11 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     set((state) => {
       const newOutput = new Map(state.output);
       newOutput.set(terminalId, '');
-      return { output: newOutput };
+      const newTruncated = new Set(state.outputTruncated);
+      newTruncated.delete(terminalId);
+      const terminalSelections = new Map(state.terminalSelections);
+      terminalSelections.delete(terminalId);
+      return { output: newOutput, outputTruncated: newTruncated, terminalSelections };
     });
     notifyClearSubscribers(terminalId);
   },

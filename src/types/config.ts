@@ -88,6 +88,7 @@ export interface TerminalConfig {
 }
 
 export interface UIConfig {
+  display_name: string;
   theme: UITheme;
   sidebar_width: number;
   terminal_height: number;
@@ -218,6 +219,7 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
     theme: 'dark',
   },
   ui: {
+    display_name: 'User',
     theme: 'dark',
     sidebar_width: 288,
     terminal_height: 260,

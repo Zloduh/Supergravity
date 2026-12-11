@@ -1319,6 +1319,15 @@ impl AgentEngineInner {
             3. Skills & Rules: Follow all active rules below. If a task matches an available skill, read its SKILL.md with read_file before acting.\n\
             4. Honesty & Verification: Only report file paths, symbol names, and test/command results you directly observed in tool output after your final edit.\n",
         );
+        prompt.push_str(
+            "\nInteractive terminals:\n\
+            When terminal output is needed, use read_terminal to consume the PTY output incrementally. \
+            When the current TUI screen is needed, use get_terminal_screen to inspect the live xterm active buffer. \
+            When asked about text the user highlighted, use terminal_selection to retrieve the current selection for the intended terminal. \
+            If asked to revise that excerpt, terminal_selection_writeback stages the result in the unsent composer only; it never types into a PTY or sends the message. \
+            Use write_terminal for exact raw keystrokes to a TUI; it does not append a newline. Keep open_terminal for shell commands. \
+            These tools read terminal state internally; do not substitute screenshots or source-file/log searches for live terminal output.\n",
+        );
         prompt.push_str(&format!("\nActive Workspace: {}\n", ws));
         prompt.push_str(&format!("Artifact & Brain Directory: {}\n", brain.to_string_lossy()));
 
@@ -1472,6 +1481,47 @@ impl AgentEngineInner {
                 }),
             ),
             Self::tool_def(
+                "read_terminal",
+                "Read incremental output from a terminal owned by this conversation. Without TerminalId, resolves the UI-focused terminal and reports the resolution; if several candidates exist without focus, returns them instead of guessing. Since accepts \"last\" or a byte offset; WaitMs is bounded to 10000 and Match is literal.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the last terminal opened by this conversation." },
+                        "Since": {
+                            "oneOf": [
+                                { "type": "string", "enum": ["last"] },
+                                { "type": "integer", "minimum": 0 }
+                            ],
+                            "description": "Independent incremental cursor or absolute UTF-8 byte offset."
+                        },
+                        "WaitMs": { "type": "integer", "minimum": 0, "maximum": 10000 },
+                        "Match": { "type": "string", "description": "Optional literal text to wait for, up to 256 characters." },
+                        "MaxChars": { "type": "integer", "minimum": 1, "maximum": 50000, "default": 8000 }
+                    }
+                }),
+            ),
+            Self::tool_def(
+                "terminal_selection",
+                "Retrieve the current user-selected text from a terminal owned by this conversation. Without TerminalId, resolves the UI-focused terminal and reports the resolution; if several candidates exist without focus, returns them instead of guessing. Returns an empty selection when nothing is selected; it never returns cached selection text.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the last terminal opened by this conversation." }
+                    }
+                }),
+            ),
+            Self::tool_def(
+                "get_terminal_screen",
+                "Get a bounded snapshot of the live xterm.js screen for a terminal owned by this conversation. Without TerminalId, resolves the UI-focused terminal and reports the resolution; if several candidates exist without focus, returns them instead of guessing. Reads the active xterm buffer; it does not replay PTY history or create another renderer.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the last terminal opened by this conversation." },
+                        "MaxChars": { "type": "integer", "minimum": 1, "maximum": 40000, "default": 16000 }
+                    }
+                }),
+            ),
+            Self::tool_def(
                 "ask_question",
                 "Ask the user an interactive multiple-choice question in the chat UI and wait for their selection.",
                 serde_json::json!({
@@ -1557,6 +1607,31 @@ impl AgentEngineInner {
                             "Input": { "type": "string" }
                         },
                         "required": ["Action"]
+                    }),
+                ),
+                Self::tool_def(
+                    "write_terminal",
+                    "Send raw input to a terminal owned by this conversation exactly as provided. No newline is appended. Use escape sequences such as \\u001b[A for Up and \\u0003 for Ctrl-C. This is a write operation; provide Data up to 16000 bytes.",
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the UI-focused terminal for this conversation." },
+                            "Data": { "type": "string", "maxLength": 16000, "description": "Exact text or control-key sequence to send; no newline is added." }
+                        },
+                        "required": ["Data"]
+                    }),
+                ),
+                Self::tool_def(
+                    "terminal_selection_writeback",
+                    "Stage a replacement for the current terminal selection in the unsent chat composer only. Mode replace_draft stages into an empty draft or replaces one unique matching excerpt already there; it refuses to overwrite unrelated draft text. Mode append adds a separate proposal. This never writes to the PTY and never sends the message.",
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the focused terminal for this conversation." },
+                            "Replacement": { "type": "string", "description": "Proposed replacement text, up to 16000 characters." },
+                            "Mode": { "type": "string", "enum": ["replace_draft", "append"], "description": "How to stage the proposal in the composer draft." }
+                        },
+                        "required": ["Replacement", "Mode"]
                     }),
                 ),
                 Self::tool_def(
@@ -2930,6 +3005,28 @@ impl AgentEngineInner {
                 self.sync_conversation_telemetry(conversation_id).await;
                 out
             }
+            "write_terminal" => {
+                let terminal_id = match args.get("TerminalId") {
+                    None => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return "Error: TerminalId must be a string.".to_string(),
+                };
+                let data = match args.get("Data") {
+                    Some(serde_json::Value::String(value)) => value,
+                    _ => return "Error: Data must be a string.".to_string(),
+                };
+                if data.len() > 16_000 {
+                    return "Error: Data cannot exceed 16000 UTF-8 bytes.".to_string();
+                }
+                let result = self
+                    .terminal_manager
+                    .write_terminal_for_conversation(conversation_id, terminal_id, data)
+                    .await;
+                match serde_json::to_string(&result) {
+                    Ok(result) => result,
+                    Err(error) => format!("Error serializing terminal input result: {error}"),
+                }
+            }
             "open_terminal" => {
                 let cmd = args.get("Command").and_then(|v| v.as_str());
                 let cwd = args
@@ -2939,16 +3036,35 @@ impl AgentEngineInner {
                     .map(|s| s.to_string());
                 let existing_id = args.get("TerminalId").and_then(|v| v.as_str());
 
-                let terminal = if let Some(tid) = existing_id {
+                let existing_terminal = if let Some(tid) = existing_id {
                     self.terminal_manager.get_terminal(tid).await
                 } else {
                     None
                 };
 
-                let terminal = match terminal {
-                    Some(t) => t,
+                let terminal = match existing_terminal {
+                    Some(t) => {
+                        match self.terminal_manager.terminal_owner(&t.id).await {
+                            Some(owner) if owner == conversation_id => {
+                                if let Err(error) = self
+                                    .terminal_manager
+                                    .assign_terminal_to_conversation(&t.id, conversation_id)
+                                    .await
+                                {
+                                    return format!("Failed to open terminal: {error}");
+                                }
+                            }
+                            Some(_) => {
+                                return "Cannot use this terminal: it belongs to another conversation.".to_string();
+                            }
+                            None => {
+                                return "Cannot use this terminal: it is not attached to this conversation. Open a new terminal instead.".to_string();
+                            }
+                        }
+                        t
+                    }
                     None => {
-                        match self
+                        let terminal = match self
                             .terminal_manager
                             .spawn_terminal(crate::terminal::SpawnTerminalRequest {
                                 shell: None,
@@ -2961,7 +3077,16 @@ impl AgentEngineInner {
                         {
                             Ok(t) => t,
                             Err(e) => return format!("Failed to open terminal: {}", e),
+                        };
+                        if let Err(error) = self
+                            .terminal_manager
+                            .assign_terminal_to_conversation(&terminal.id, conversation_id)
+                            .await
+                        {
+                            let _ = self.terminal_manager.kill_terminal(&terminal.id).await;
+                            return format!("Failed to attach terminal to conversation: {error}");
                         }
+                        terminal
                     }
                 };
 
@@ -3111,6 +3236,134 @@ impl AgentEngineInner {
                     }
                 } else {
                     self.execute_fetch_url(url, max_chars).await
+                }
+            }
+            "read_terminal" => {
+                let terminal_id = match args.get("TerminalId") {
+                    None => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return "Error: TerminalId must be a string.".to_string(),
+                };
+                let since = match args.get("Since") {
+                    None => crate::terminal::TerminalReadSince::Last,
+                    Some(value) => match value {
+                        serde_json::Value::String(value) if value == "last" => {
+                            crate::terminal::TerminalReadSince::Last
+                        }
+                        serde_json::Value::Number(value) => match value.as_u64() {
+                            Some(offset) => crate::terminal::TerminalReadSince::Offset(offset),
+                            None => return "Error: Since must be \"last\" or a non-negative byte offset.".to_string(),
+                        },
+                        _ => return "Error: Since must be \"last\" or a non-negative byte offset.".to_string(),
+                    },
+                };
+                let wait_ms = match args.get("WaitMs") {
+                    None => 0,
+                    Some(value) => match value.as_u64() {
+                        Some(wait_ms) => wait_ms.min(10_000),
+                        None => return "Error: WaitMs must be a non-negative integer.".to_string(),
+                    },
+                };
+                let match_text = match args.get("Match") {
+                    None => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return "Error: Match must be a string.".to_string(),
+                };
+                if match_text.is_some_and(|text| text.chars().count() > 256) {
+                    return "Error: Match cannot exceed 256 characters.".to_string();
+                }
+                let max_chars = match args.get("MaxChars") {
+                    None => 8_000,
+                    Some(value) => match value.as_u64() {
+                        Some(max_chars) if max_chars > 0 => max_chars.min(50_000) as usize,
+                        _ => return "Error: MaxChars must be a positive integer.".to_string(),
+                    },
+                };
+                let result = self
+                    .terminal_manager
+                    .read_terminal(
+                        conversation_id,
+                        terminal_id,
+                        since,
+                        wait_ms,
+                        match_text,
+                        max_chars,
+                    )
+                    .await;
+                match serde_json::to_string(&result) {
+                    Ok(result) => result,
+                    Err(error) => format!("Error serializing terminal output: {error}"),
+                }
+            }
+            "terminal_selection" => {
+                let terminal_id = match args.get("TerminalId") {
+                    None => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return "Error: TerminalId must be a string.".to_string(),
+                };
+                let result = self
+                    .terminal_manager
+                    .request_terminal_selection(conversation_id, terminal_id)
+                    .await;
+                match serde_json::to_string(&result) {
+                    Ok(result) => result,
+                    Err(error) => format!("Error serializing terminal selection: {error}"),
+                }
+            }
+            "terminal_selection_writeback" => {
+                let terminal_id = match args.get("TerminalId") {
+                    None => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return "Error: TerminalId must be a string.".to_string(),
+                };
+                let replacement = match args.get("Replacement") {
+                    Some(serde_json::Value::String(value)) => value,
+                    _ => return "Error: Replacement must be a string.".to_string(),
+                };
+                if replacement.chars().count() > 16_000 {
+                    return "Error: Replacement cannot exceed 16000 characters.".to_string();
+                }
+                let mode = match args.get("Mode").and_then(|value| value.as_str()) {
+                    Some("replace_draft") => {
+                        crate::terminal::TerminalDraftWritebackMode::ReplaceDraft
+                    }
+                    Some("append") => crate::terminal::TerminalDraftWritebackMode::Append,
+                    _ => return "Error: Mode must be replace_draft or append.".to_string(),
+                };
+                let result = self
+                    .terminal_manager
+                    .request_terminal_selection_writeback(
+                        conversation_id,
+                        terminal_id,
+                        replacement,
+                        mode,
+                    )
+                    .await;
+                match serde_json::to_string(&result) {
+                    Ok(result) => result,
+                    Err(error) => format!("Error serializing terminal selection write-back: {error}"),
+                }
+            }
+            "get_terminal_screen" => {
+                let terminal_id = match args.get("TerminalId") {
+                    None => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return "Error: TerminalId must be a string.".to_string(),
+                };
+                let max_chars = match args.get("MaxChars") {
+                    None => 16_000,
+                    Some(value) => match value.as_u64() {
+                        Some(max_chars) if max_chars > 0 => max_chars.min(40_000) as usize,
+                        _ => return "Error: MaxChars must be a positive integer.".to_string(),
+                    },
+                };
+                let result = self
+                    .terminal_manager
+                    .request_terminal_screen(conversation_id, terminal_id, max_chars)
+                    .await;
+                match serde_json::to_string(&result) {
+                    Ok(result) => result,
+                    Err(error) => format!("Error serializing terminal screen: {error}"),
                 }
             }
             "define_subagent" => {
@@ -4025,6 +4278,49 @@ mod tests {
             AgentEngineInner::effective_context_length(Some(262144), &config),
             8192
         );
+    }
+
+    #[tokio::test]
+    async fn terminal_selection_tool_is_available_without_write_tools() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone())
+            .await
+            .unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone())
+            .await
+            .unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone())
+            .await
+            .unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals)
+            .await
+            .unwrap();
+
+        let tools = engine.inner.build_tool_definitions(false, false).await;
+        let names: Vec<_> = tools
+            .iter()
+            .map(|tool| tool.function.name.as_str())
+            .collect();
+        assert!(names.contains(&"terminal_selection"));
+        assert!(names.contains(&"read_terminal"));
+        assert!(names.contains(&"get_terminal_screen"));
+        assert!(!names.contains(&"open_terminal"));
+        assert!(!names.contains(&"write_terminal"));
+        assert!(!names.contains(&"terminal_selection_writeback"));
+
+        let writable_tools = engine.inner.build_tool_definitions(true, false).await;
+        assert!(writable_tools
+            .iter()
+            .any(|tool| tool.function.name == "write_terminal"));
+        assert!(writable_tools
+            .iter()
+            .any(|tool| tool.function.name == "terminal_selection_writeback"));
     }
 
     #[tokio::test]

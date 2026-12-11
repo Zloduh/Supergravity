@@ -74,8 +74,8 @@ async fn pty_terminal_spawn_write_resize_and_kill_lifecycle() {
     assert_eq!(updated.rows, 42);
 
     tm.kill_terminal(&term.id).await.unwrap();
-    let killed = tm.get_terminal(&term.id).await.unwrap();
-    assert_eq!(killed.status, TerminalStatus::Closed);
+    assert!(tm.get_terminal(&term.id).await.is_none());
+    assert!(tm.get_output(&term.id).await.is_none());
 }
 
 #[tokio::test]

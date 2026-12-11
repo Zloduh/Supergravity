@@ -1,6 +1,7 @@
 import {
   createContext,
   isValidElement,
+  memo,
   useContext,
   useEffect,
   useId,
@@ -451,7 +452,7 @@ const MARKDOWN_COMPONENTS: Components = {
   },
 };
 
-export function MarkdownRenderer({
+export const MarkdownRenderer = memo(function MarkdownRenderer({
   content,
   className,
 }: {
@@ -479,4 +480,4 @@ export function MarkdownRenderer({
       </div>
     </MarkdownThemeContext.Provider>
   );
-}
+});

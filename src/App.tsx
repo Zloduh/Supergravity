@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { MainContent } from './components/MainContent';
 import { TerminalDrawer } from './components/TerminalDrawer';
+import { TerminalViewportManager } from './components/TerminalViewport';
 import { CommandPalette } from './components/CommandPalette';
 import { ArtifactPane } from './components/ArtifactPane';
 import { SettingsModal } from './components/SettingsModal';
@@ -166,6 +167,7 @@ function App() {
       }}
       className="flex h-screen w-screen bg-[#0b0f17] text-gray-100 overflow-hidden select-none"
     >
+      <TerminalViewportManager />
       <Sidebar isOpen={sidebarOpen} onClose={() => setSidebarOpen(!sidebarOpen)} />
       <div className="flex-1 flex flex-col overflow-hidden min-w-0">
         <div className="flex-1 flex overflow-hidden min-h-0">

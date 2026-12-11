@@ -14,6 +14,7 @@ import { useAppStore } from './appStore';
 import { useTerminalStore } from './terminalStore';
 
 const DEFAULT_CONTEXT_LIMIT = 262144;
+const STREAM_DELTA_BATCH_MS = 50;
 
 export type {
   AgentTask,
@@ -161,7 +162,46 @@ export const useConversationStore = create<ConversationState>((set, get) => {
     initListeners: async () => {
       if (!isTauri()) return () => {};
 
+      let pendingStreamDelta: {
+        conversationId: string;
+        messageId: string | null;
+        content: string[];
+        reasoning: string[];
+      } | null = null;
+      let streamFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const flushStreamDeltas = () => {
+        if (streamFlushTimer !== null) {
+          clearTimeout(streamFlushTimer);
+          streamFlushTimer = null;
+        }
+
+        const pending = pendingStreamDelta;
+        pendingStreamDelta = null;
+        if (!pending || pending.conversationId !== get().activeConversationId) return;
+
+        const contentDelta = pending.content.join('');
+        const reasoningDelta = pending.reasoning.join('');
+        set((state) => {
+          const incomingId = pending.messageId;
+          const isNewMessage = Boolean(
+            incomingId && state.streamingMessageId && state.streamingMessageId !== incomingId
+          );
+          return {
+            isStreaming: true,
+            streamingMessageId: incomingId ?? state.streamingMessageId,
+            streamingContent:
+              (isNewMessage ? '' : state.streamingContent) + contentDelta,
+            streamingReasoning:
+              (isNewMessage ? '' : state.streamingReasoning) + reasoningDelta,
+          };
+        });
+      };
+
       const un1 = await agentIpc.onAgentConversationUpdate((conv) => {
+        if (conv.id === get().activeConversationId) {
+          flushStreamDeltas();
+        }
         set((state) => {
           const isActive = state.activeConversationId === conv.id;
           return {
@@ -176,22 +216,29 @@ export const useConversationStore = create<ConversationState>((set, get) => {
 
       const un2 = await agentIpc.onAgentStreamDelta((delta) => {
         if (delta.conversation_id !== get().activeConversationId) return;
-        set((state) => {
-          const incomingId = delta.message_id || null;
-          const isNewMessage = Boolean(
-            incomingId && state.streamingMessageId && state.streamingMessageId !== incomingId
-          );
-          const nextContent =
-            (isNewMessage ? '' : state.streamingContent) + (delta.content_delta || '');
-          const nextReasoning =
-            (isNewMessage ? '' : state.streamingReasoning) + (delta.reasoning_delta || '');
-          return {
-            isStreaming: true,
-            streamingMessageId: incomingId ?? state.streamingMessageId,
-            streamingContent: nextContent,
-            streamingReasoning: nextReasoning,
+        const messageId = delta.message_id || null;
+        if (
+          pendingStreamDelta &&
+          (pendingStreamDelta.conversationId !== delta.conversation_id ||
+            pendingStreamDelta.messageId !== messageId)
+        ) {
+          flushStreamDeltas();
+        }
+
+        if (!pendingStreamDelta) {
+          pendingStreamDelta = {
+            conversationId: delta.conversation_id,
+            messageId,
+            content: [],
+            reasoning: [],
           };
-        });
+        }
+        pendingStreamDelta.content.push(delta.content_delta || '');
+        pendingStreamDelta.reasoning.push(delta.reasoning_delta || '');
+
+        if (streamFlushTimer === null) {
+          streamFlushTimer = setTimeout(flushStreamDeltas, STREAM_DELTA_BATCH_MS);
+        }
       });
 
       const un3 = await agentIpc.onAgentTaskUpdate((task) => {
@@ -199,6 +246,9 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         const matchesActive =
           task.id === get().activeTaskId ||
           task.conversation_id === get().activeConversationId;
+        if (finished && matchesActive) {
+          flushStreamDeltas();
+        }
 
         set((state) => ({
           activeTaskId:
@@ -311,10 +361,16 @@ export const useConversationStore = create<ConversationState>((set, get) => {
       });
 
       const un9 = await agentIpc.onAgentOpenTerminal((ev) => {
-        if (ev.terminal) {
-          useTerminalStore.getState().registerTerminal(ev.terminal);
+        const isActiveConversation = ev.conversation_id === get().activeConversationId;
+        if (isActiveConversation) {
+          useTerminalStore.getState().setActiveSurface('artifact');
         }
-        if (ev.conversation_id === get().activeConversationId) {
+        if (ev.terminal) {
+          useTerminalStore
+            .getState()
+            .registerTerminal(ev.terminal, ev.conversation_id, isActiveConversation);
+        }
+        if (isActiveConversation) {
           const app = useAppStore.getState();
           app.setArtifactPaneTab('terminal');
           app.setArtifactPaneOpen(true);
@@ -322,6 +378,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
       });
 
       return () => {
+        flushStreamDeltas();
         un1();
         un2();
         un3();

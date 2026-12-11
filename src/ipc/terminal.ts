@@ -4,20 +4,29 @@ import type {
   SpawnTerminalRequest,
   Terminal,
   TerminalOutputEvent,
+  TerminalResizeResult,
+  TerminalStateRequestEvent,
+  TerminalStateResponse,
   TerminalStatusEvent,
   WriteTerminalRequest,
 } from '../types';
 
-export function spawnTerminal(request: SpawnTerminalRequest = {}): Promise<Terminal> {
-  return safeInvoke<Terminal>('spawn_terminal', { request });
+export function spawnTerminal(
+  request: SpawnTerminalRequest = {},
+  conversationId?: string | null
+): Promise<Terminal> {
+  return safeInvoke<Terminal>('spawn_terminal', {
+    request,
+    conversation_id: conversationId ?? null,
+  });
 }
 
 export function writeTerminal(request: WriteTerminalRequest): Promise<void> {
   return safeInvoke<void>('write_terminal', { request });
 }
 
-export function resizeTerminal(request: ResizeTerminalRequest): Promise<void> {
-  return safeInvoke<void>('resize_terminal', { request });
+export function resizeTerminal(request: ResizeTerminalRequest): Promise<TerminalResizeResult> {
+  return safeInvoke<TerminalResizeResult>('resize_terminal', { request });
 }
 
 export function killTerminal(terminalId: string): Promise<void> {
@@ -26,6 +35,20 @@ export function killTerminal(terminalId: string): Promise<void> {
 
 export function listTerminals(): Promise<Terminal[]> {
   return safeInvoke<Terminal[]>('list_terminals');
+}
+
+export function focusTerminalForConversation(
+  terminalId: string,
+  conversationId: string
+): Promise<Terminal> {
+  return safeInvoke<Terminal>('focus_terminal_for_conversation', {
+    terminal_id: terminalId,
+    conversation_id: conversationId,
+  });
+}
+
+export function clearUiFocusedTerminal(): Promise<void> {
+  return safeInvoke<void>('clear_ui_focused_terminal');
 }
 
 export function onTerminalOutput(
@@ -38,4 +61,20 @@ export function onTerminalStatus(
   handler: (payload: TerminalStatusEvent) => void
 ): Promise<UnlistenFn> {
   return safeListen<TerminalStatusEvent>('terminal-status', handler);
+}
+
+export function onTerminalStateRequest(
+  handler: (payload: TerminalStateRequestEvent) => void
+): Promise<UnlistenFn> {
+  return safeListen<TerminalStateRequestEvent>('terminal-state-request', handler);
+}
+
+export function respondTerminalState(
+  requestId: string,
+  response: TerminalStateResponse
+): Promise<boolean> {
+  return safeInvoke<boolean>('respond_terminal_state', {
+    request_id: requestId,
+    response,
+  });
 }

@@ -1,10 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   useTerminalStore,
   formatTerminalStatus,
   isTerminalAlive,
+  filterTerminalsForConversation,
 } from '../stores/terminalStore';
 import { useAppStore } from '../stores/appStore';
+import { useConversationStore } from '../stores/conversationStore';
+import { TerminalViewport } from './TerminalViewport';
+import { InsertTerminalSelectionButton } from './InsertTerminalSelectionButton';
 import {
   Terminal as TerminalIcon,
   Plus,
@@ -16,28 +20,10 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { cn } from '../utils/cn';
-import { openExternal } from '../utils/tauri';
-import 'xterm/css/xterm.css';
 
 interface TerminalDrawerProps {
   isOpen: boolean;
   onClose: () => void;
-}
-
-interface XTermInstance {
-  term: {
-    write: (data: string) => void;
-    clear: () => void;
-    focus: () => void;
-    dispose: () => void;
-    cols: number;
-    rows: number;
-  };
-  fitAddon: {
-    fit: () => void;
-    proposeDimensions: () => { cols: number; rows: number } | undefined;
-  };
-  dispose: () => void;
 }
 
 const DEFAULT_HEIGHT = 260;
@@ -65,191 +51,6 @@ function TerminalTabDot({
       className={cn('inline-block w-2 h-2 rounded-full flex-shrink-0', dotClass)}
       title={status.label}
       aria-label={`Terminal status: ${status.label}`}
-    />
-  );
-}
-
-function XTermViewport({
-  terminalId,
-  isActive,
-  alive,
-  onData,
-  onResize,
-  onFallback,
-}: {
-  terminalId: string;
-  isActive: boolean;
-  alive: boolean;
-  onData: (terminalId: string, data: string) => void;
-  onResize: (terminalId: string, cols: number, rows: number) => void;
-  onFallback: () => void;
-}) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const instanceRef = useRef<XTermInstance | null>(null);
-  const lastSizeRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
-  const isActiveRef = useRef(isActive);
-  isActiveRef.current = isActive;
-  const aliveRef = useRef(alive);
-  aliveRef.current = alive;
-  const onDataRef = useRef(onData);
-  onDataRef.current = onData;
-  const onResizeRef = useRef(onResize);
-  onResizeRef.current = onResize;
-  const onFallbackRef = useRef(onFallback);
-  onFallbackRef.current = onFallback;
-
-  const fitAndSyncSize = useCallback(() => {
-    const inst = instanceRef.current;
-    const container = containerRef.current;
-    if (!inst || !container || container.clientWidth === 0 || container.clientHeight === 0) {
-      return;
-    }
-    try {
-      const dims = inst.fitAddon.proposeDimensions();
-      if (!dims || dims.cols < 1 || dims.rows < 1) return;
-      inst.fitAddon.fit();
-      if (
-        aliveRef.current &&
-        (lastSizeRef.current.cols !== inst.term.cols ||
-          lastSizeRef.current.rows !== inst.term.rows)
-      ) {
-        lastSizeRef.current = { cols: inst.term.cols, rows: inst.term.rows };
-        onResizeRef.current(terminalId, inst.term.cols, inst.term.rows);
-      }
-    } catch {
-      // ignore transient layout measurement failures
-    }
-  }, [terminalId]);
-
-  useEffect(() => {
-    const container = containerRef.current;
-    if (!container) return;
-
-    let cancelled = false;
-    let unsubOutput: (() => void) | null = null;
-    let unsubClear: (() => void) | null = null;
-    let resizeObserver: ResizeObserver | null = null;
-    let rafId: number | null = null;
-
-    (async () => {
-      try {
-        const [{ Terminal: XTerm }, { FitAddon }, { WebLinksAddon }] = await Promise.all([
-          import('xterm'),
-          import('xterm-addon-fit'),
-          import('xterm-addon-web-links'),
-        ]);
-        if (cancelled) return;
-
-        const term = new XTerm({
-          cursorBlink: true,
-          fontSize: 13,
-          fontFamily: 'JetBrains Mono, Fira Code, ui-monospace, SFMono-Regular, monospace',
-          scrollback: 5000,
-          convertEol: false,
-          theme: {
-            background: '#0b0f17',
-            foreground: '#e5e7eb',
-            cursor: '#60a5fa',
-            selectionBackground: 'rgba(59, 130, 246, 0.35)',
-          },
-        });
-
-        const fitAddon = new FitAddon();
-        const webLinksAddon = new WebLinksAddon((_event, uri) => {
-          if (/^https?:\/\//i.test(uri)) {
-            void openExternal(uri);
-          }
-        });
-
-        term.loadAddon(fitAddon);
-        term.loadAddon(webLinksAddon);
-        term.open(container);
-
-        const dataSub = term.onData((data: string) => {
-          onDataRef.current(terminalId, data);
-        });
-
-        instanceRef.current = {
-          term,
-          fitAddon,
-          dispose: () => {
-            dataSub.dispose();
-            term.dispose();
-          },
-        };
-
-        const store = useTerminalStore.getState();
-        const existing = store.output.get(terminalId) || '';
-        if (existing) {
-          term.write(existing);
-        }
-
-        unsubOutput = store.subscribeOutput(terminalId, (chunk) => {
-          term.write(chunk);
-        });
-        unsubClear = store.subscribeClear(terminalId, () => {
-          term.clear();
-        });
-
-        if (typeof ResizeObserver !== 'undefined') {
-          resizeObserver = new ResizeObserver(() => {
-            if (rafId !== null && typeof cancelAnimationFrame === 'function') {
-              cancelAnimationFrame(rafId);
-            }
-            if (typeof requestAnimationFrame === 'function') {
-              rafId = requestAnimationFrame(() => {
-                rafId = null;
-                fitAndSyncSize();
-              });
-            } else {
-              fitAndSyncSize();
-            }
-          });
-          resizeObserver.observe(container);
-        }
-
-        fitAndSyncSize();
-        if (isActiveRef.current) {
-          term.focus();
-        }
-      } catch {
-        if (!cancelled) {
-          onFallbackRef.current();
-        }
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(rafId);
-      }
-      resizeObserver?.disconnect();
-      unsubOutput?.();
-      unsubClear?.();
-      instanceRef.current?.dispose();
-      instanceRef.current = null;
-    };
-  }, [terminalId, fitAndSyncSize]);
-
-  useEffect(() => {
-    if (!isActive) return;
-    if (typeof requestAnimationFrame === 'function') {
-      const id = requestAnimationFrame(() => {
-        fitAndSyncSize();
-        instanceRef.current?.term.focus();
-      });
-      return () => cancelAnimationFrame(id);
-    }
-    fitAndSyncSize();
-    instanceRef.current?.term.focus();
-  }, [isActive, fitAndSyncSize]);
-
-  return (
-    <div
-      ref={containerRef}
-      className={isActive ? 'h-full w-full px-2 py-1' : 'hidden'}
-      data-testid={`xterm-container-${terminalId}`}
     />
   );
 }
@@ -305,19 +106,25 @@ function HeadlessTerminalFallback({
 
 export function TerminalDrawer({ isOpen, onClose }: TerminalDrawerProps) {
   const terminals = useTerminalStore((s) => s.terminals);
+  const terminalOwners = useTerminalStore((s) => s.terminalOwners);
   const activeTerminalId = useTerminalStore((s) => s.activeTerminalId);
   const error = useTerminalStore((s) => s.error);
   const initListeners = useTerminalStore((s) => s.initListeners);
   const setActiveTerminal = useTerminalStore((s) => s.setActiveTerminal);
+  const setActiveSurface = useTerminalStore((s) => s.setActiveSurface);
   const spawnTerminal = useTerminalStore((s) => s.spawnTerminal);
   const writeToTerminal = useTerminalStore((s) => s.writeToTerminal);
-  const resizeTerminal = useTerminalStore((s) => s.resizeTerminal);
   const killTerminal = useTerminalStore((s) => s.killTerminal);
   const clearOutput = useTerminalStore((s) => s.clearOutput);
   const clearError = useTerminalStore((s) => s.clearError);
   const fetchTerminals = useTerminalStore((s) => s.fetchTerminals);
 
   const activeWorkspace = useAppStore((s) => s.activeWorkspace);
+  const activeConversationId = useConversationStore((s) => s.activeConversationId);
+  const visibleTerminals = useMemo(
+    () => filterTerminalsForConversation(terminals, terminalOwners, activeConversationId),
+    [terminals, terminalOwners, activeConversationId]
+  );
 
   const [drawerHeight, setDrawerHeight] = useState<number>(DEFAULT_HEIGHT);
   const [headlessFallback, setHeadlessFallback] = useState<boolean>(false);
@@ -344,10 +151,23 @@ export function TerminalDrawer({ isOpen, onClose }: TerminalDrawerProps) {
   }, [initListeners, fetchTerminals]);
 
   useEffect(() => {
-    if (terminals.length > 0 && !activeTerminalId) {
-      setActiveTerminal(terminals[0].id);
+    if (!isOpen) return;
+    const terminalId = visibleTerminals.some((terminal) => terminal.id === activeTerminalId)
+      ? activeTerminalId
+      : visibleTerminals[0]?.id ?? null;
+    setActiveTerminal(terminalId);
+  }, [isOpen, visibleTerminals, activeTerminalId, setActiveTerminal]);
+
+  useEffect(() => {
+    if (isOpen) {
+      setActiveSurface('drawer');
+    } else if (useTerminalStore.getState().activeSurface === 'drawer') {
+      const app = useAppStore.getState();
+      setActiveSurface(
+        app.artifactPaneOpen && app.artifactPaneTab === 'terminal' ? 'artifact' : null
+      );
     }
-  }, [terminals, activeTerminalId, setActiveTerminal]);
+  }, [isOpen, setActiveSurface]);
 
   useEffect(() => {
     return () => {
@@ -356,7 +176,7 @@ export function TerminalDrawer({ isOpen, onClose }: TerminalDrawerProps) {
     };
   }, []);
 
-  const activeTerminal = terminals.find((t) => t.id === activeTerminalId) || null;
+  const activeTerminal = visibleTerminals.find((t) => t.id === activeTerminalId) || null;
   const activeStatus = activeTerminal ? formatTerminalStatus(activeTerminal.status) : null;
   const activeAlive = activeTerminal ? isTerminalAlive(activeTerminal.status) : false;
 
@@ -494,13 +314,16 @@ export function TerminalDrawer({ isOpen, onClose }: TerminalDrawerProps) {
 
       {/* Terminal Tabs */}
       <div className="flex items-center gap-1 px-3 py-1 border-b border-gray-800 bg-gray-900/50 overflow-x-auto flex-shrink-0">
-        {terminals.map((terminal) => {
+        {visibleTerminals.map((terminal) => {
           const parsed = formatTerminalStatus(terminal.status);
           const isSelected = activeTerminalId === terminal.id;
           return (
             <div
               key={terminal.id}
-              onClick={() => setActiveTerminal(terminal.id)}
+              onClick={() => {
+                setActiveSurface('drawer');
+                setActiveTerminal(terminal.id);
+              }}
               className={cn(
                 'flex items-center gap-2 px-2.5 py-1 rounded-md text-xs transition-colors cursor-pointer flex-shrink-0',
                 isSelected
@@ -533,7 +356,16 @@ export function TerminalDrawer({ isOpen, onClose }: TerminalDrawerProps) {
 
         <button
           type="button"
-          onClick={() => spawnTerminal(undefined, activeWorkspace || undefined)}
+          onClick={() => {
+            setActiveSurface('drawer');
+            void spawnTerminal(
+              undefined,
+              activeWorkspace || undefined,
+              undefined,
+              undefined,
+              activeConversationId
+            );
+          }}
           className="flex items-center gap-1 px-2 py-1 text-xs text-gray-400 hover:text-white hover:bg-gray-800 rounded transition-colors flex-shrink-0"
           aria-label="New terminal"
           title="Spawn new terminal in active workspace"
@@ -541,6 +373,7 @@ export function TerminalDrawer({ isOpen, onClose }: TerminalDrawerProps) {
           <Plus className="w-3.5 h-3.5" />
           <span>New</span>
         </button>
+        <InsertTerminalSelectionButton terminalId={activeTerminalId} />
       </div>
 
       {/* Inline Error Banner */}
@@ -563,12 +396,21 @@ export function TerminalDrawer({ isOpen, onClose }: TerminalDrawerProps) {
 
       {/* Terminal Viewport */}
       <div className="flex-1 min-h-0 overflow-hidden bg-[#0b0f17] relative">
-        {terminals.length === 0 ? (
+        {visibleTerminals.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full text-center px-4 text-gray-400">
             <p className="text-xs mb-2">No active terminal session.</p>
             <button
               type="button"
-              onClick={() => spawnTerminal(undefined, activeWorkspace || undefined)}
+              onClick={() => {
+                setActiveSurface('drawer');
+                void spawnTerminal(
+                  undefined,
+                  activeWorkspace || undefined,
+                  undefined,
+                  undefined,
+                  activeConversationId
+                );
+              }}
               className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium rounded-lg transition-colors"
             >
               Start Terminal
@@ -581,14 +423,12 @@ export function TerminalDrawer({ isOpen, onClose }: TerminalDrawerProps) {
             onSend={writeToTerminal}
           />
         ) : (
-          terminals.map((terminal) => (
-            <XTermViewport
+          visibleTerminals.map((terminal) => (
+            <TerminalViewport
               key={terminal.id}
               terminalId={terminal.id}
+              surface="drawer"
               isActive={terminal.id === activeTerminalId}
-              alive={isTerminalAlive(terminal.status)}
-              onData={writeToTerminal}
-              onResize={resizeTerminal}
               onFallback={handleFallback}
             />
           ))

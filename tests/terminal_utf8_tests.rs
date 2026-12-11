@@ -10,7 +10,8 @@ use tempfile::TempDir;
 
 use supergravity::config::ConfigManager;
 use supergravity::terminal::{
-    decode_utf8_boundary as decode, SpawnTerminalRequest, TerminalManager, WriteTerminalRequest,
+    decode_utf8_boundary as decode, SpawnTerminalRequest, TerminalManager, TerminalReadSince,
+    TerminalReadStatus, TerminalWriteStatus, WriteTerminalRequest,
 };
 
 /// Split a byte slice at every possible offset and confirm the boundary-aware
@@ -175,6 +176,463 @@ async fn pty_delivers_multibyte_char_split_across_reads() {
         stray, 0,
         "expected no U+FFFD from the split character, found {} replacement chars",
         stray
+    );
+}
+
+#[tokio::test]
+async fn closing_terminal_prunes_its_record_and_output_history() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let config = ConfigManager::new_with_path(&cfg_path).await.unwrap();
+    let tm = TerminalManager::new(config).await.unwrap();
+
+    let term = tm
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/bin/sh".to_string()),
+            args: None,
+            cwd: Some(tmp.path().to_string_lossy().to_string()),
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+    tm.focus_terminal_for_conversation(&term.id, "conversation-a")
+        .await
+        .unwrap();
+    tm.send_output(&term.id, "captured output").await.unwrap();
+    assert!(tm.get_output(&term.id).await.is_some());
+
+    tm.kill_terminal(&term.id).await.unwrap();
+
+    assert!(tm.get_terminal(&term.id).await.is_none());
+    assert!(tm.terminal_owner(&term.id).await.is_none());
+    assert!(tm
+        .list_terminals()
+        .await
+        .iter()
+        .all(|item| item.id != term.id));
+    assert!(tm.get_output(&term.id).await.is_none());
+    let closed = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Last,
+            0,
+            None,
+            100,
+        )
+        .await;
+    assert_eq!(closed.status, TerminalReadStatus::Closed);
+    let no_focus = tm
+        .read_terminal(
+            "conversation-a",
+            None,
+            TerminalReadSince::Last,
+            0,
+            None,
+            100,
+        )
+        .await;
+    assert_eq!(no_focus.status, TerminalReadStatus::Missing);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn closing_terminal_kills_processes_in_its_pty_group() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let config = ConfigManager::new_with_path(&cfg_path).await.unwrap();
+    let tm = TerminalManager::new(config).await.unwrap();
+    let child_pid_path = tmp.path().join("child.pid");
+    let grandchild_pid_path = tmp.path().join("grandchild.pid");
+    let command = format!(
+        "(/bin/sh -c 'sleep 60 & echo $! > \"{}\"; wait') & echo $! > \"{}\"; wait",
+        grandchild_pid_path.display(),
+        child_pid_path.display(),
+    );
+    let term = tm
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/bin/sh".to_string()),
+            args: Some(vec!["-c".to_string(), command]),
+            cwd: Some(tmp.path().to_string_lossy().to_string()),
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+
+    let mut child_pid = None;
+    let mut grandchild_pid = None;
+    for _ in 0..100 {
+        child_pid = std::fs::read_to_string(&child_pid_path)
+            .ok()
+            .and_then(|pid| pid.trim().parse::<i32>().ok());
+        grandchild_pid = std::fs::read_to_string(&grandchild_pid_path)
+            .ok()
+            .and_then(|pid| pid.trim().parse::<i32>().ok());
+        if child_pid.is_some() && grandchild_pid.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let child_pid = child_pid.expect("shell should have started its child process");
+    let grandchild_pid =
+        grandchild_pid.expect("child shell should have started its grandchild process");
+    tm.kill_terminal(&term.id).await.unwrap();
+
+    let mut live_pids = Vec::new();
+    for _ in 0..50 {
+        live_pids = [child_pid, grandchild_pid]
+            .into_iter()
+            .filter(|pid| unsafe { libc::kill(*pid, 0) == 0 })
+            .collect();
+        if live_pids.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if !live_pids.is_empty() {
+        for pid in &live_pids {
+            unsafe {
+                libc::kill(*pid, libc::SIGKILL);
+            }
+        }
+    }
+    assert!(
+        live_pids.is_empty(),
+        "closing a terminal must kill its child and grandchild processes: {live_pids:?}"
+    );
+}
+
+#[tokio::test]
+async fn bounded_output_history_trims_at_utf8_boundaries() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let config = ConfigManager::new_with_path(&cfg_path).await.unwrap();
+    let tm = TerminalManager::new(config).await.unwrap();
+    let term = tm
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/bin/sh".to_string()),
+            args: None,
+            cwd: Some(tmp.path().to_string_lossy().to_string()),
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+
+    let chunk = format!("{}─{}", "a".repeat(249_999), "b".repeat(249_998));
+    tm.send_output(&term.id, &chunk).await.unwrap();
+    let output = tm.get_output(&term.id).await.unwrap();
+
+    assert!(output.len() <= 250_000);
+    assert!(output.ends_with(&"b".repeat(249_998)));
+    tm.focus_terminal_for_conversation(&term.id, "conversation-a")
+        .await
+        .unwrap();
+    let read = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Offset(0),
+            0,
+            None,
+            100,
+        )
+        .await;
+    assert!(read.truncated);
+    assert_eq!(read.new_output.chars().count(), 100);
+    assert!(read.available_start > 0);
+    tm.kill_terminal(&term.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn terminal_reads_use_independent_conversation_cursors_and_enforce_ownership() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let config = ConfigManager::new_with_path(&cfg_path).await.unwrap();
+    let tm = TerminalManager::new(config).await.unwrap();
+    let term = tm
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/bin/sh".to_string()),
+            args: Some(vec!["-c".to_string(), "sleep 60".to_string()]),
+            cwd: Some(tmp.path().to_string_lossy().to_string()),
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+    let unowned = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Last,
+            0,
+            None,
+            100,
+        )
+        .await;
+    assert_eq!(unowned.status, TerminalReadStatus::Missing);
+    assert!(unowned
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("focus")));
+    tm.focus_terminal_for_conversation(&term.id, "conversation-a")
+        .await
+        .unwrap();
+    assert_eq!(
+        tm.get_terminal(&term.id)
+            .await
+            .unwrap()
+            .conversation_id
+            .as_deref(),
+        Some("conversation-a")
+    );
+    tm.send_output(&term.id, "first─\n").await.unwrap();
+
+    let first = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Last,
+            0,
+            None,
+            100,
+        )
+        .await;
+    assert_eq!(first.status, TerminalReadStatus::Running);
+    assert_eq!(first.new_output, "first─\n");
+    assert_eq!(first.cursor, "first─\n".len() as u64);
+
+    let repeated = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Last,
+            0,
+            None,
+            100,
+        )
+        .await;
+    assert!(repeated.new_output.is_empty());
+    assert_eq!(repeated.cursor, first.cursor);
+
+    let focused = tm
+        .read_terminal(
+            "conversation-a",
+            None,
+            TerminalReadSince::Last,
+            0,
+            None,
+            100,
+        )
+        .await;
+    assert_eq!(focused.terminal_id.as_deref(), Some(term.id.as_str()));
+    assert_eq!(focused.resolution, supergravity::terminal::TerminalTargetResolution::Focused);
+    assert!(focused.new_output.is_empty());
+
+    let other_conversation = tm
+        .read_terminal(
+            "conversation-b",
+            Some(&term.id),
+            TerminalReadSince::Offset(0),
+            0,
+            None,
+            100,
+        )
+        .await;
+    assert_eq!(other_conversation.status, TerminalReadStatus::Missing);
+    assert!(other_conversation.terminal_id.is_none());
+
+    let invalid_cursor = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Offset(first.cursor + 1),
+            0,
+            None,
+            100,
+        )
+        .await;
+    assert_eq!(invalid_cursor.status, TerminalReadStatus::InvalidCursor);
+    let mid_character_cursor = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Offset("first".len() as u64 + 1),
+            0,
+            None,
+            100,
+        )
+        .await;
+    assert_eq!(
+        mid_character_cursor.status,
+        TerminalReadStatus::InvalidCursor
+    );
+    tm.kill_terminal(&term.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn terminal_read_waits_for_literal_match_and_reports_timeout_without_consuming() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let config = ConfigManager::new_with_path(&cfg_path).await.unwrap();
+    let tm = TerminalManager::new(config).await.unwrap();
+    let term = tm
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/bin/sh".to_string()),
+            args: Some(vec!["-c".to_string(), "sleep 60".to_string()]),
+            cwd: Some(tmp.path().to_string_lossy().to_string()),
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+    tm.assign_terminal_to_conversation(&term.id, "conversation-a")
+        .await
+        .unwrap();
+
+    let producer = tm.clone();
+    let terminal_id = term.id.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        producer.send_output(&terminal_id, "ready\n").await.unwrap();
+    });
+    let matched = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Last,
+            1_000,
+            Some("ready"),
+            100,
+        )
+        .await;
+    assert_eq!(matched.match_found, Some(true));
+    assert_eq!(matched.new_output, "ready\n");
+
+    let timed_out = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Last,
+            30,
+            Some("never"),
+            100,
+        )
+        .await;
+    assert_eq!(timed_out.status, TerminalReadStatus::Timeout);
+    assert!(timed_out.new_output.is_empty());
+    assert_eq!(timed_out.cursor, matched.cursor);
+    tm.send_output(&term.id, "later\n").await.unwrap();
+    let after_timeout = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Last,
+            0,
+            None,
+            100,
+        )
+        .await;
+    assert_eq!(after_timeout.new_output, "later\n");
+    tm.kill_terminal(&term.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn raw_terminal_writer_sends_bare_keystrokes_without_newline() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let config = ConfigManager::new_with_path(&cfg_path).await.unwrap();
+    let tm = TerminalManager::new(config).await.unwrap();
+    let term = tm
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/bin/cat".to_string()),
+            args: None,
+            cwd: Some(tmp.path().to_string_lossy().to_string()),
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+    tm.focus_terminal_for_conversation(&term.id, "conversation-a")
+        .await
+        .unwrap();
+
+    let written = tm
+        .write_terminal_for_conversation("conversation-a", Some(&term.id), "j")
+        .await;
+    assert_eq!(written.status, TerminalWriteStatus::Written);
+    assert_eq!(written.bytes_written, 1);
+    assert_eq!(written.resolution, supergravity::terminal::TerminalTargetResolution::Explicit);
+
+    let output = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Last,
+            1_000,
+            Some("j"),
+            100,
+        )
+        .await;
+    assert_eq!(output.match_found, Some(true));
+    assert!(output.new_output.ends_with('j'));
+    assert!(
+        !output.new_output.contains('\n'),
+        "raw write must not append a newline: {:?}",
+        output.new_output
+    );
+    tm.kill_terminal(&term.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn pty_resize_readback_matches_child_stty_size() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let config = ConfigManager::new_with_path(&cfg_path).await.unwrap();
+    let tm = TerminalManager::new(config).await.unwrap();
+    let term = tm
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/bin/sh".to_string()),
+            args: None,
+            cwd: Some(tmp.path().to_string_lossy().to_string()),
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+
+    let resized = tm
+        .resize_terminal(supergravity::terminal::ResizeTerminalRequest {
+            terminal_id: term.id.clone(),
+            cols: 132,
+            rows: 42,
+        })
+        .await
+        .unwrap();
+    assert_eq!((resized.requested_cols, resized.requested_rows), (132, 42));
+    assert_eq!((resized.actual_cols, resized.actual_rows), (Some(132), Some(42)));
+
+    tm.write_terminal(WriteTerminalRequest {
+        terminal_id: term.id.clone(),
+        data: "stty size\n".to_string(),
+    })
+    .await
+    .unwrap();
+    let mut output = String::new();
+    for _ in 0..100 {
+        output = tm.get_output(&term.id).await.unwrap_or_default();
+        if output.contains("42 132") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    tm.kill_terminal(&term.id).await.unwrap();
+    assert!(
+        output.contains("42 132"),
+        "child stty size did not report the resized PTY dimensions: {output:?}"
     );
 }
 

@@ -5,6 +5,58 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.15] - 2026-12-11
+
+### Summary
+
+Terminal sessions are more reliable for both users and agents, while large
+conversations are easier to navigate and remain more responsive during replies.
+
+### Added
+
+- Select text in a terminal, insert it into the existing chat draft, and ask the
+  agent to inspect the current selection. Insertion does not send automatically.
+- Chat messages show sender labels and local timestamps, with day separators for
+  today, yesterday, and older dates. The display name is configurable and
+  defaults to `User`; no profile avatars are shown.
+
+### Fixed
+
+- Closing a terminal tab now terminates its PTY process group and child
+  processes. Open terminals remain correctly associated with their
+  conversations, and closing one tab no longer breaks bridge requests for other
+  terminals.
+- Agent terminal tools can use terminals opened by the user and resolve the
+  default target from UI focus instead of silently choosing an unrelated
+  session. The agent can inspect the live xterm screen even when its renderer is
+  hidden.
+- Empty terminal selections are distinguished from an unavailable bridge, and
+  selection write-back preserves the existing unsent draft unless a safe
+  replacement is possible.
+- Unchanged historical Markdown is no longer reparsed for every streamed token.
+  Stream updates are batched to reduce rendering work in long conversations.
+
+### Changed
+
+- Agent terminal input now sends raw supplied keystrokes without adding a
+  newline.
+- Release workflow actions were updated to versions compatible with the
+  Node 24 action runtime.
+
+### Upgrade and compatibility notes
+
+- Existing configuration files without a display name default to `User`. No
+  manual configuration or conversation migration is required.
+
+### Known issues
+
+- Text escape notation passed to `write_terminal`, such as `\u0003` or
+  `\u001b[A`, is not yet decoded into control bytes and may be sent literally.
+- A `read_terminal` literal wait can match echoed input before the command's
+  output appears.
+- A previously reported AI vision regression remains unresolved and was not
+  investigated in this release.
+
 ## [0.1.14] - 2026-12-10
 
 ### Summary
@@ -38,13 +90,6 @@ it can sit beside the chat.
 - A pane width saved by an earlier version is preserved. Widths above the new
   half-window ceiling are clamped on the next window resize.
 - None for configuration, providers, or stored conversations.
-
-### Known issues
-
-- Building the macOS disk image locally requires the hosting app to be granted
-  Automation access to Finder under System Settings → Privacy & Security →
-  Automation. Without that grant the `.app` bundle builds but `bundle_dmg.sh`
-  fails while styling the disk image.
 
 ## [0.1.13] - 2026-12-10
 

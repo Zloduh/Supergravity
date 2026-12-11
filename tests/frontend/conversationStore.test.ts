@@ -4,6 +4,10 @@ import { createMockTauriEnv } from './mock_tauri.ts';
 
 const env = createMockTauriEnv();
 const { useConversationStore } = await import('../../src/stores/conversationStore.ts');
+const { useTerminalStore, filterTerminalsForConversation } = await import(
+  '../../src/stores/terminalStore.ts'
+);
+const { useAppStore } = await import('../../src/stores/appStore.ts');
 
 function delay(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -27,6 +31,23 @@ describe('conversationStore', () => {
       loading: false,
       error: null,
     });
+    useTerminalStore.setState({
+      terminals: [],
+      activeTerminalId: null,
+      activeSurface: null,
+      terminalOwners: new Map(),
+      terminalSelections: new Map(),
+      output: new Map(),
+      outputTruncated: new Set(),
+      closedTerminalIds: new Set(),
+      loading: false,
+      error: null,
+    });
+    useAppStore.setState({
+      artifactPaneOpen: false,
+      artifactPaneTab: 'artifacts',
+      composerDraft: '',
+    });
   });
 
   it('routes agent-stream-delta by message_id and ignores non-active conversations', async () => {
@@ -45,6 +66,10 @@ describe('conversationStore', () => {
     });
 
     const cleanup = await useConversationStore.getState().initListeners();
+    let streamUpdates = 0;
+    const unsubscribe = useConversationStore.subscribe(() => {
+      streamUpdates++;
+    });
 
     env.emitEvent('agent-stream-delta', {
       conversation_id: 'conv-b',
@@ -66,9 +91,24 @@ describe('conversationStore', () => {
       content_delta: 'world',
       reasoning_delta: '...',
     });
-    assert.equal(useConversationStore.getState().streamingContent, 'Hello world');
+    for (let i = 0; i < 100; i++) {
+      env.emitEvent('agent-stream-delta', {
+        conversation_id: 'conv-a',
+        message_id: 'msg-1',
+        content_delta: '!',
+        reasoning_delta: '',
+      });
+    }
+    assert.equal(useConversationStore.getState().streamingContent, '');
+    assert.equal(streamUpdates, 0);
+    await delay(75);
+    assert.equal(
+      useConversationStore.getState().streamingContent,
+      `Hello world${'!'.repeat(100)}`
+    );
     assert.equal(useConversationStore.getState().streamingReasoning, 'Think 1...');
     assert.equal(useConversationStore.getState().streamingMessageId, 'msg-1');
+    assert.equal(streamUpdates, 1);
 
     // New message_id resets stream buffer instead of bleeding across turns
     env.emitEvent('agent-stream-delta', {
@@ -77,6 +117,7 @@ describe('conversationStore', () => {
       content_delta: 'Next turn',
       reasoning_delta: 'Think 2',
     });
+    await delay(75);
     assert.equal(useConversationStore.getState().streamingContent, 'Next turn');
     assert.equal(useConversationStore.getState().streamingReasoning, 'Think 2');
     assert.equal(useConversationStore.getState().streamingMessageId, 'msg-2');
@@ -85,6 +126,68 @@ describe('conversationStore', () => {
     env.emitEvent('agent-conversation-update', convB);
     assert.equal(useConversationStore.getState().streamingContent, 'Next turn');
 
+    cleanup();
+    unsubscribe();
+  });
+
+  it('surfaces open_terminal only in its owning conversation', async () => {
+    const convA = {
+      id: 'conv-a',
+      title: 'A',
+      messages: [],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+    useConversationStore.setState({
+      conversations: [convA],
+      activeConversationId: convA.id,
+      activeConversation: convA,
+    });
+
+    const cleanup = await useConversationStore.getState().initListeners();
+    const terminal = (id: string) => ({
+      id,
+      pid: 1234,
+      shell: '/bin/bash',
+      args: [],
+      cwd: '/tmp',
+      cols: 80,
+      rows: 24,
+      status: 'running' as const,
+      created_at: '2026-01-01T00:00:00Z',
+      last_activity: '2026-01-01T00:00:00Z',
+    });
+
+    env.emitEvent('agent-open-terminal', {
+      conversation_id: 'conv-b',
+      terminal: terminal('term-b'),
+    });
+    assert.equal(useTerminalStore.getState().activeTerminalId, null);
+    assert.deepEqual(
+      filterTerminalsForConversation(
+        useTerminalStore.getState().terminals,
+        useTerminalStore.getState().terminalOwners,
+        convA.id
+      ),
+      []
+    );
+    assert.equal(useAppStore.getState().artifactPaneOpen, false);
+
+    env.emitEvent('agent-open-terminal', {
+      conversation_id: convA.id,
+      terminal: terminal('term-a'),
+    });
+    assert.equal(useTerminalStore.getState().activeTerminalId, 'term-a');
+    assert.deepEqual(
+      filterTerminalsForConversation(
+        useTerminalStore.getState().terminals,
+        useTerminalStore.getState().terminalOwners,
+        convA.id
+      ).map((item) => item.id),
+      ['term-a']
+    );
+    assert.equal(useAppStore.getState().artifactPaneOpen, true);
+    assert.equal(useAppStore.getState().artifactPaneTab, 'terminal');
     cleanup();
   });
 
@@ -119,6 +222,12 @@ describe('conversationStore', () => {
 
     // Simulate the agent task completing via the Tauri event listener
     const cleanup = await useConversationStore.getState().initListeners();
+    env.emitEvent('agent-stream-delta', {
+      conversation_id: 'conv-poll',
+      message_id: 'msg-final',
+      content_delta: 'Final buffered output',
+      reasoning_delta: '',
+    });
     env.emitEvent('agent-task-update', {
       id: 'task-1',
       conversation_id: 'conv-poll',
@@ -131,6 +240,7 @@ describe('conversationStore', () => {
     });
     assert.equal(useConversationStore.getState().isStreaming, false);
     assert.equal(useConversationStore.getState().activeTaskId, null);
+    assert.equal(useConversationStore.getState().streamingContent, 'Final buffered output');
     cleanup();
   });
 

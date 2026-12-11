@@ -87,6 +87,7 @@ export type AuxTab = 'artifacts' | 'changes' | 'subagents' | 'tasks' | 'files' |
 interface AppState {
   sidebarOpen: boolean;
   terminalOpen: boolean;
+  composerDraft: string;
   commandPaletteOpen: boolean;
   settingsOpen: boolean;
   settingsTab: 'providers' | 'mcp' | 'skills';
@@ -114,6 +115,7 @@ interface AppState {
 
   setSidebarOpen: (open: boolean) => void;
   setTerminalOpen: (open: boolean) => void;
+  setComposerDraft: (draft: string) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean, tab?: 'providers' | 'mcp' | 'skills') => void;
   setProjectModalOpen: (open: boolean, projectId?: string | null) => void;
@@ -227,6 +229,7 @@ export const useAppStore = create<AppState>((set, get) => {
   return {
     sidebarOpen: true,
     terminalOpen: false,
+    composerDraft: '',
     commandPaletteOpen: false,
     settingsOpen: false,
     settingsTab: 'providers',
@@ -254,6 +257,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     setSidebarOpen: (open) => set({ sidebarOpen: open }),
     setTerminalOpen: (open) => set({ terminalOpen: open }),
+    setComposerDraft: (draft) => set({ composerDraft: draft }),
     setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
     setSettingsOpen: (open, tab) =>
       set((s) => ({ settingsOpen: open, settingsTab: tab || s.settingsTab })),

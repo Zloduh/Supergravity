@@ -113,6 +113,7 @@ export function SettingsModal() {
   const [requireApproval, setRequireApproval] = useState(false);
   const [approvalMode, setApprovalMode] = useState<ApprovalMode>('confirm');
   const [systemPrompt, setSystemPrompt] = useState('');
+  const [displayName, setDisplayName] = useState('');
   const [uiTheme, setUiTheme] = useState<ThemeMode>('dark');
   const [uiFontSize, setUiFontSize] = useState(14);
   const [compactMode, setCompactMode] = useState(false);
@@ -171,6 +172,7 @@ export function SettingsModal() {
       setCommandDenylist((cfg.agent.command_denylist || []).join(', '));
 
       setUiTheme(cfg.ui.theme ?? 'dark');
+      setDisplayName(cfg.ui.display_name?.trim() || 'User');
       setUiFontSize(cfg.ui.font_size ?? 14);
       setCompactMode(cfg.ui.compact_mode ?? false);
       setTerminalShell(cfg.terminal.shell ?? '');
@@ -320,6 +322,7 @@ export function SettingsModal() {
       },
       ui: {
         ...config.ui,
+        display_name: displayName.trim(),
         theme: uiTheme,
         font_size: uiFontSize,
         compact_mode: compactMode,
@@ -1212,7 +1215,20 @@ export function SettingsModal() {
                 <h3 className="text-sm font-medium text-white">
                   Appearance, Terminal & Workspace
                 </h3>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                  <div>
+                    <label className="block text-xs text-gray-400 mb-1">
+                      Your display name
+                    </label>
+                    <input
+                      aria-label="Your display name"
+                      maxLength={40}
+                      value={displayName}
+                      onChange={(e) => setDisplayName(e.target.value)}
+                      placeholder="User"
+                      className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded text-sm text-white"
+                    />
+                  </div>
                   <div>
                     <label className="block text-xs text-gray-400 mb-1">Theme</label>
                     <select
