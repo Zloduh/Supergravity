@@ -5,6 +5,74 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.17] - 2026-12-11
+
+### Summary
+
+Adds response-speed history, reliable terminal control input, and a patched
+KaTeX dependency, with clearer scheduled-task and project permission behavior.
+
+### Added
+
+- The Model state card shows the current tok/s rate, its change from the
+  previous response, and recent per-response bars with a dynamic maximum and
+  dashed average reference. History remains visible while idle.
+
+### Fixed
+
+- `write_terminal` decodes documented Unicode and control-key escapes before
+  sending bytes to the PTY; the 16000-byte limit is applied after decoding.
+- PTY writes now wait for completion, retry interrupted system writes, and
+  surface write failures instead of reporting queued input as written.
+- `read_terminal` literal matches no longer treat a plain command-line echo as
+  command output.
+- One-shot scheduled tasks now retain their full names, show fired/expired
+  state, persist completion, and resume after restart. Legacy overdue timers
+  without conversation context expire instead of being replayed.
+- Project command approval now follows the selected preset. Inherit Global
+  follows the global policy, Default prompts outside project scope, and Auto
+  prompts only for risky commands; stale hidden overrides are cleared.
+- Commands requiring approval now prompt once instead of twice.
+- A command that is not approved now reports why it was gated and whether you
+  rejected it or simply did not answer, instead of a single "denied by user or
+  timed out" line. Examples: `Command not run: the user rejected it (global
+  require_command_approval is enabled). Command: rm -rf /tmp/x` and
+  `Command not run: it was not answered within 120 seconds (project permission
+  preset is 'auto' and the command matches the dangerous pattern 'sudo ')`.
+- Changing a project's permission preset away from Always Ask now clears the
+  stored command-approval override, so `config.toml` no longer claims a rule
+  the agent never applies.
+
+### Security
+
+- Upgraded all KaTeX consumers to 0.19.1. `npm audit --omit=dev` reports no
+  production dependency advisories.
+
+### Changed
+
+- Refreshed the application icon design across platforms. The PNG source icons
+  are RGBA-formatted for Tauri compatibility.
+- Removed the inert "Approval Mode" setting from Settings. Nothing read it, so
+  it could contradict the approval checkbox next to it; that checkbox
+  (`require_command_approval`) is the switch that actually gates commands.
+  Existing configs keep working — the stale key is ignored on load.
+
+### Upgrade and compatibility notes
+
+- Existing configuration remains readable. New one-shot timer state fields
+  default safely for existing schedules; overdue legacy timers without
+  conversation context are marked expired rather than rerun.
+- Saving a project clears a legacy `require_command_approval` override unless
+  the preset is Always Ask.
+
+### Known issues
+
+- A local signed 0.1.16-to-0.1.17 round-trip passed at an isolated test path.
+  The official GitHub stable endpoint and the user's custom install path
+  remain unverified; those require the published 0.1.17 build.
+- A previously reported AI vision regression remains unresolved and was not
+  investigated in this release.
+
 ## [0.1.16] - 2026-12-11
 
 ### Summary
