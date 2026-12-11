@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useConversationStore } from '../stores/conversationStore';
 import { useAppStore } from '../stores/appStore';
 import {
@@ -24,6 +24,8 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { cn } from '../utils/cn';
+import { isTauri, safeListen } from '../utils/tauri';
+import { scheduledTaskName, scheduledTaskStatus } from '../utils/scheduledTasks';
 
 interface SidebarProps {
   isOpen: boolean;
@@ -43,6 +45,7 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
 
   const {
     config,
+    fetchConfig,
     saveConfig,
     artifactPaneOpen,
     terminalOpen,
@@ -68,6 +71,30 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
     const saved = Number(window.localStorage.getItem('supergravity.sidebarWidth'));
     return Number.isFinite(saved) && saved >= 220 ? saved : 288;
   });
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let mounted = true;
+    let unlisten: (() => void) | undefined;
+    void safeListen('scheduled-task-updated', () => {
+      void fetchConfig();
+    })
+      .then((stopListening) => {
+        if (mounted) {
+          unlisten = stopListening;
+          void fetchConfig();
+        } else {
+          stopListening();
+        }
+      })
+      .catch((error) => {
+        console.error('Failed to subscribe to scheduled task updates:', error);
+      });
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
+  }, [fetchConfig]);
 
   const clampSidebarWidth = (w: number) => {
     const maxW =
@@ -689,7 +716,7 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
                         if (!schedPrompt.trim()) return;
                         const nextTask = {
                           id: `sched-${Date.now()}`,
-                          name: schedPrompt.trim().slice(0, 32),
+                          name: schedPrompt.trim(),
                           prompt: schedPrompt.trim(),
                           cron_expression: schedCron.trim() || '0 9 * * *',
                           duration_seconds: null,
@@ -725,9 +752,23 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
                     className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-gray-900/50 border border-gray-800/80 text-xs animate-fade-in"
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="text-gray-200 truncate">{st.name}</div>
-                      <div className="text-[10px] text-amber-400 font-mono truncate">
-                        {st.cron_expression || `${st.duration_seconds || 60}s`}
+                      <div className="text-gray-200 whitespace-normal break-words leading-4">
+                        {scheduledTaskName(st)}
+                      </div>
+                      <div
+                        className={cn(
+                          'text-[10px] font-mono truncate',
+                          st.fired_at
+                            ? 'text-emerald-400'
+                            : st.expired_at
+                              ? 'text-gray-500'
+                            : st.enabled
+                              ? 'text-amber-400'
+                              : 'text-gray-500'
+                        )}
+                        title={st.fired_at || st.expired_at || undefined}
+                      >
+                        {scheduledTaskStatus(st)}
                       </div>
                     </div>
                     <button

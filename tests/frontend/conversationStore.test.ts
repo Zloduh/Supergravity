@@ -26,6 +26,7 @@ describe('conversationStore', () => {
       streamingReasoning: '',
       streamingMessageId: null,
       isStreaming: false,
+      tokenSpeedHistoryByConversation: {},
       pendingQuestions: [],
       pendingApprovals: [],
       loading: false,
@@ -241,6 +242,72 @@ describe('conversationStore', () => {
     assert.equal(useConversationStore.getState().isStreaming, false);
     assert.equal(useConversationStore.getState().activeTaskId, null);
     assert.equal(useConversationStore.getState().streamingContent, 'Final buffered output');
+    cleanup();
+  });
+
+  it('records one speed sample per completed response and keeps it while idle', async () => {
+    const conv = {
+      id: 'conv-speed',
+      title: 'Speed',
+      messages: [],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+    useConversationStore.setState({
+      conversations: [conv],
+      activeConversationId: conv.id,
+      activeConversation: conv,
+      tokenSpeedHistoryByConversation: {},
+    });
+    env.setHandler('start_agent_task', () => ({
+      id: 'task-speed',
+      conversation_id: conv.id,
+      prompt: 'generate',
+      status: 'running',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+      iterations: 0,
+      max_iterations: 5,
+    }));
+
+    await useConversationStore.getState().sendMessage(conv.id, 'generate');
+    const cleanup = await useConversationStore.getState().initListeners();
+    env.emitEvent('agent-telemetry', {
+      conversation_id: conv.id,
+      model_state: 'generating',
+      tokens_generated: 24,
+      tokens_per_sec: 120,
+      context_tokens: 100,
+      context_limit: 1000,
+    });
+    env.emitEvent('agent-telemetry', {
+      conversation_id: conv.id,
+      model_state: 'ready',
+      tokens_generated: 0,
+      tokens_per_sec: 0,
+      context_tokens: 100,
+      context_limit: 1000,
+    });
+    env.emitEvent('agent-task-update', {
+      id: 'task-speed',
+      conversation_id: conv.id,
+      prompt: 'generate',
+      status: 'completed',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:01Z',
+      iterations: 1,
+      max_iterations: 5,
+    });
+
+    assert.deepEqual(
+      useConversationStore.getState().tokenSpeedHistoryByConversation[conv.id],
+      [120]
+    );
+    useConversationStore.getState().setActiveConversation(null);
+    assert.deepEqual(
+      useConversationStore.getState().tokenSpeedHistoryByConversation[conv.id],
+      [120]
+    );
     cleanup();
   });
 

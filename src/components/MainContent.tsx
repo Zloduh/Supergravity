@@ -9,6 +9,7 @@ import {
 import { useAppStore } from '../stores/appStore';
 import { useAutoScroll } from '../hooks/useAutoScroll';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { TokenSpeedHistory } from './TokenSpeedHistory';
 import {
   MessageSquare,
   Send,
@@ -601,6 +602,7 @@ export function MainContent() {
     pendingApprovals,
     pendingPlanReviews,
     telemetry,
+    tokenSpeedHistoryByConversation,
     sendMessage,
     regenerateLastResponse,
     cancelAgentTask,
@@ -1735,13 +1737,15 @@ export function MainContent() {
                   </span>
                 </div>
                 <div className="space-y-1.5">
+                  <TokenSpeedHistory
+                    history={
+                      tokenSpeedHistoryByConversation[activeConversationId || ''] || []
+                    }
+                    currentSpeed={telemetry.tokensPerSec}
+                    isStreaming={isStreaming}
+                  />
                   <div className="flex items-baseline justify-between text-[11px] text-gray-400">
                     <span>{formatK(telemetry.tokensGenerated)} tok</span>
-                    <span className="font-mono text-gray-200 font-medium">
-                      {telemetry.tokensPerSec > 0
-                        ? `${telemetry.tokensPerSec.toFixed(1)} tok/s`
-                        : '— tok/s'}
-                    </span>
                   </div>
                   <div className="h-1.5 w-full rounded-full bg-gray-800/90 overflow-hidden">
                     <div

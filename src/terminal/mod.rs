@@ -252,9 +252,14 @@ pub struct TerminalOutput {
 }
 
 struct TerminalSessionControl {
-    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    tx: tokio::sync::mpsc::UnboundedSender<TerminalInputWrite>,
     master_fd: Option<RawFd>,
     pid: Option<u32>,
+}
+
+struct TerminalInputWrite {
+    data: String,
+    acknowledgement: oneshot::Sender<std::io::Result<()>>,
 }
 
 /// Decode as much of `pending` as forms complete UTF-8 sequences, leaving any
@@ -304,6 +309,12 @@ struct OutputHistory {
     data: String,
     start_offset: u64,
     next_offset: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PendingTerminalEcho {
+    start_offset: u64,
+    expected: String,
 }
 
 #[derive(Debug, Clone)]
@@ -372,6 +383,79 @@ struct TerminalDraftWritebackPayload {
 
 const MAX_OUTPUT_HISTORY_BYTES: usize = 250_000;
 const MAX_CLOSED_TERMINAL_IDS: usize = 512;
+const MAX_TERMINAL_INPUT_BYTES: usize = 16_000;
+const MAX_PENDING_TERMINAL_ECHOES: usize = 8;
+
+fn decode_terminal_escapes(data: &str) -> std::result::Result<String, String> {
+    let mut chars = data.chars().peekable();
+    let mut decoded = String::with_capacity(data.len());
+
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            decoded.push(character);
+        } else {
+            match chars.next() {
+                Some('u') => {
+                    let mut codepoint = 0_u32;
+                    for _ in 0..4 {
+                        let Some(hex) = chars.next() else {
+                            return Err(
+                                "Incomplete Unicode escape; expected four hex digits".to_string()
+                            );
+                        };
+                        let Some(digit) = hex.to_digit(16) else {
+                            return Err(
+                                "Invalid Unicode escape; expected four hex digits".to_string()
+                            );
+                        };
+                        codepoint = (codepoint << 4) | digit;
+                    }
+                    let Some(decoded_character) = char::from_u32(codepoint) else {
+                        return Err(format!("Invalid Unicode scalar value U+{codepoint:04X}"));
+                    };
+                    decoded.push(decoded_character);
+                }
+                Some('e') => decoded.push('\u{1b}'),
+                Some('n') => decoded.push('\n'),
+                Some('r') => decoded.push('\r'),
+                Some('t') => decoded.push('\t'),
+                Some('\\') => decoded.push('\\'),
+                Some(other) => {
+                    decoded.push('\\');
+                    decoded.push(other);
+                }
+                None => decoded.push('\\'),
+            }
+        }
+
+        if decoded.len() > MAX_TERMINAL_INPUT_BYTES {
+            return Err(format!(
+                "Decoded terminal input exceeds the {MAX_TERMINAL_INPUT_BYTES}-byte limit"
+            ));
+        }
+    }
+
+    Ok(decoded)
+}
+
+fn expected_terminal_echo(data: &str) -> Option<String> {
+    if !data.chars().any(|character| matches!(character, '\n' | '\r'))
+        || data
+            .chars()
+            .any(|character| character.is_control() && !matches!(character, '\n' | '\r'))
+    {
+        return None;
+    }
+
+    let mut expected = String::with_capacity(data.len());
+    for character in data.chars() {
+        match character {
+            '\n' | '\r' => expected.push_str("\r\n"),
+            _ => expected.push(character),
+        }
+    }
+    Some(expected)
+}
 
 fn empty_read_result(
     terminal_id: Option<String>,
@@ -621,6 +705,7 @@ pub struct TerminalManager {
     terminal_owners: Arc<RwLock<HashMap<String, String>>>,
     ui_focused_terminal: Arc<RwLock<Option<(String, String)>>>,
     read_cursors: Arc<Mutex<HashMap<(String, String), u64>>>,
+    pending_terminal_echoes: Arc<Mutex<HashMap<(String, String), VecDeque<PendingTerminalEcho>>>>,
     closed_terminal_ids: Arc<RwLock<HashSet<String>>>,
     closed_terminal_order: Arc<Mutex<VecDeque<String>>>,
     pending_terminal_state_requests: Arc<Mutex<HashMap<String, PendingTerminalStateRequest>>>,
@@ -638,6 +723,7 @@ impl TerminalManager {
             terminal_owners: Arc::new(RwLock::new(HashMap::new())),
             ui_focused_terminal: Arc::new(RwLock::new(None)),
             read_cursors: Arc::new(Mutex::new(HashMap::new())),
+            pending_terminal_echoes: Arc::new(Mutex::new(HashMap::new())),
             closed_terminal_ids: Arc::new(RwLock::new(HashSet::new())),
             closed_terminal_order: Arc::new(Mutex::new(VecDeque::new())),
             pending_terminal_state_requests: Arc::new(Mutex::new(HashMap::new())),
@@ -681,7 +767,7 @@ impl TerminalManager {
         let id = Uuid::new_v4().to_string();
         let now = chrono::Utc::now();
 
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<TerminalInputWrite>();
 
         let (child, master_fd, slave_fd) = Self::spawn_process(&shell, &args, cwd.as_deref(), cols, rows, &env_vars)?;
         let pid = child.id();
@@ -812,6 +898,36 @@ impl TerminalManager {
     }
 
     #[cfg(unix)]
+    fn write_all_to_pty(fd: RawFd, bytes: &[u8]) -> std::io::Result<()> {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let written = unsafe {
+                libc::write(
+                    fd,
+                    bytes[offset..].as_ptr() as *const libc::c_void,
+                    bytes.len() - offset,
+                )
+            };
+            if written > 0 {
+                offset += written as usize;
+                continue;
+            }
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "PTY accepted zero bytes",
+                ));
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
     fn open_unix_pty(cols: u16, rows: u16) -> Option<(RawFd, RawFd)> {
         unsafe {
             let mut master: libc::c_int = -1;
@@ -830,7 +946,7 @@ impl TerminalManager {
                 &mut ws,
             );
             if rc == 0 && master >= 0 && slave >= 0 {
-                // Set non-blocking mode on master fd works cleanly with async / spawn_blocking
+                // Keep both PTY descriptors out of child processes.
                 let flags = libc::fcntl(master, libc::F_GETFD);
                 if flags >= 0 {
                     libc::fcntl(master, libc::F_SETFD, flags | libc::FD_CLOEXEC);
@@ -847,16 +963,23 @@ impl TerminalManager {
     }
 
     pub async fn write_terminal(&self, request: WriteTerminalRequest) -> Result<()> {
-        let sessions = self.sessions.read().await;
-        if let Some(session) = sessions.get(&request.terminal_id) {
-            session
-                .tx
-                .send(request.data.clone())
-                .map_err(|e| anyhow::anyhow!("Failed to write to terminal: {}", e))?;
-        } else {
-            return Err(anyhow::anyhow!("Terminal not found: {}", request.terminal_id));
-        }
-        drop(sessions);
+        let tx = self
+            .sessions
+            .read()
+            .await
+            .get(&request.terminal_id)
+            .map(|session| session.tx.clone())
+            .ok_or_else(|| anyhow::anyhow!("Terminal not found: {}", request.terminal_id))?;
+        let (acknowledgement, delivered) = oneshot::channel();
+        tx.send(TerminalInputWrite {
+            data: request.data,
+            acknowledgement,
+        })
+        .map_err(|_| anyhow::anyhow!("Terminal input writer is unavailable"))?;
+        delivered
+            .await
+            .map_err(|_| anyhow::anyhow!("Terminal input writer stopped before acknowledging input"))?
+            .map_err(|error| anyhow::anyhow!("Failed to write to terminal: {error}"))?;
 
         let mut terminals = self.terminals.write().await;
         if let Some(t) = terminals.get_mut(&request.terminal_id) {
@@ -915,32 +1038,69 @@ impl TerminalManager {
                 reason: Some("No keystrokes were provided".to_string()),
             };
         }
-        if data.len() > 16_000 {
-            return TerminalWriteResult {
-                terminal_id: Some(terminal_id),
-                status: TerminalWriteStatus::Error,
-                resolution: target.resolution,
-                candidates: target.candidates,
-                bytes_written: 0,
-                reason: Some("Raw terminal input exceeds the 16000-byte limit".to_string()),
-            };
-        }
+        let decoded = match decode_terminal_escapes(data) {
+            Ok(decoded) => decoded,
+            Err(reason) => {
+                return TerminalWriteResult {
+                    terminal_id: Some(terminal_id),
+                    status: TerminalWriteStatus::Error,
+                    resolution: target.resolution,
+                    candidates: target.candidates,
+                    bytes_written: 0,
+                    reason: Some(reason),
+                };
+            }
+        };
+        let expected_echo = expected_terminal_echo(&decoded);
+        let echo_start_offset = if expected_echo.is_some() {
+            Some(
+                self.output_history
+                    .read()
+                    .await
+                    .get(&terminal_id)
+                    .map(|history| history.next_offset)
+                    .unwrap_or_default(),
+            )
+        } else {
+            None
+        };
 
         match self
             .write_terminal(WriteTerminalRequest {
                 terminal_id: terminal_id.clone(),
-                data: data.to_string(),
+                data: decoded.clone(),
             })
             .await
         {
-            Ok(()) => TerminalWriteResult {
-                terminal_id: Some(terminal_id),
-                status: TerminalWriteStatus::Written,
-                resolution: target.resolution,
-                candidates: target.candidates,
-                bytes_written: data.len(),
-                reason: None,
-            },
+            Ok(()) => {
+                if let (Some(expected), Some(start_offset)) = (expected_echo, echo_start_offset) {
+                    let key = (conversation_id.to_string(), terminal_id.clone());
+                    let mut pending = self.pending_terminal_echoes.lock().await;
+                    let echoes = pending.entry(key).or_default();
+                    if let Some(previous) = echoes
+                        .back_mut()
+                        .filter(|echo| echo.start_offset == start_offset)
+                    {
+                        previous.expected.push_str(&expected);
+                    } else {
+                        if echoes.len() == MAX_PENDING_TERMINAL_ECHOES {
+                            echoes.pop_front();
+                        }
+                        echoes.push_back(PendingTerminalEcho {
+                            start_offset,
+                            expected,
+                        });
+                    }
+                }
+                TerminalWriteResult {
+                    terminal_id: Some(terminal_id),
+                    status: TerminalWriteStatus::Written,
+                    resolution: target.resolution,
+                    candidates: target.candidates,
+                    bytes_written: decoded.len(),
+                    reason: None,
+                }
+            }
             Err(error) => TerminalWriteResult {
                 terminal_id: Some(terminal_id),
                 status: TerminalWriteStatus::Error,
@@ -1135,6 +1295,10 @@ impl TerminalManager {
             }
         }
         self.read_cursors
+            .lock()
+            .await
+            .retain(|(_, id), _| id != terminal_id);
+        self.pending_terminal_echoes
             .lock()
             .await
             .retain(|(_, id), _| id != terminal_id);
@@ -1336,6 +1500,103 @@ impl TerminalManager {
         }
     }
 
+    async fn matchable_terminal_output(
+        &self,
+        conversation_id: &str,
+        terminal_id: &str,
+        cursor: u64,
+        history: &OutputHistory,
+        output: &str,
+    ) -> String {
+        let key = (conversation_id.to_string(), terminal_id.to_string());
+        let mut pending_echoes = self.pending_terminal_echoes.lock().await;
+        let Some(echoes) = pending_echoes.get_mut(&key) else {
+            return output.to_string();
+        };
+        let mut ignored_ranges = Vec::new();
+
+        echoes.retain(|echo| {
+            let echo_end = echo
+                .start_offset
+                .saturating_add(echo.expected.len() as u64);
+            if cursor >= echo_end || history.start_offset > echo.start_offset {
+                return false;
+            }
+
+            let Some(history_offset) = echo.start_offset.checked_sub(history.start_offset) else {
+                return false;
+            };
+            let Ok(history_offset) = usize::try_from(history_offset) else {
+                return false;
+            };
+            let Some(history_from_echo) = history.data.get(history_offset..) else {
+                return false;
+            };
+            let skipped = cursor.saturating_sub(echo.start_offset) as usize;
+            let Some(expected_from_cursor) = echo.expected.get(skipped..) else {
+                return false;
+            };
+            let Some(actual_from_cursor) = history_from_echo.get(skipped..) else {
+                return false;
+            };
+            if actual_from_cursor.is_empty() || expected_from_cursor.is_empty() {
+                return true;
+            }
+
+            let common_prefix_len = actual_from_cursor
+                .as_bytes()
+                .iter()
+                .zip(expected_from_cursor.as_bytes())
+                .take_while(|(actual, expected)| actual == expected)
+                .count();
+            if common_prefix_len == 0 {
+                return false;
+            }
+
+            let start = echo.start_offset.saturating_sub(cursor) as usize;
+            if start < output.len() && output.is_char_boundary(start) {
+                let tail = &output[start..];
+                let mut visible_len = common_prefix_len.min(tail.len());
+                while visible_len > 0
+                    && (!tail.is_char_boundary(visible_len)
+                        || !expected_from_cursor.is_char_boundary(visible_len))
+                {
+                    visible_len -= 1;
+                }
+                if visible_len > 0
+                    && tail.as_bytes()[..visible_len]
+                        == expected_from_cursor.as_bytes()[..visible_len]
+                {
+                    ignored_ranges.push((start, start + visible_len));
+                }
+            }
+
+            common_prefix_len == expected_from_cursor.len()
+                || common_prefix_len == actual_from_cursor.len()
+        });
+
+        if echoes.is_empty() {
+            pending_echoes.remove(&key);
+        }
+
+        if ignored_ranges.is_empty() {
+            return output.to_string();
+        }
+        ignored_ranges.sort_unstable_by_key(|range| range.0);
+        let mut matchable = String::with_capacity(output.len());
+        let mut copied_until = 0;
+        for (start, end) in ignored_ranges {
+            let start = start.max(copied_until).min(output.len());
+            let end = end.max(start).min(output.len());
+            if output.is_char_boundary(start) && output.is_char_boundary(end) {
+                matchable.push_str(&output[copied_until..start]);
+                copied_until = end;
+            }
+        }
+        matchable.push_str(&output[copied_until..]);
+        matchable
+    }
+
     pub async fn read_terminal(
         &self,
         conversation_id: &str,
@@ -1452,7 +1713,19 @@ impl TerminalManager {
             let output_bytes = output.len() as u64;
             let has_more = output_bytes < available.len() as u64;
             truncated |= has_more;
-            let match_found = match_text.map(|needle| output.contains(needle));
+            let matchable_output = if match_text.is_some() {
+                self.matchable_terminal_output(
+                    conversation_id,
+                    &terminal_id,
+                    effective_cursor,
+                    &history,
+                    &output,
+                )
+                .await
+            } else {
+                output.clone()
+            };
+            let match_found = match_text.map(|needle| matchable_output.contains(needle));
             let should_wait_for_match = match_text.is_some()
                 && match_found == Some(false)
                 && !has_more
@@ -1980,7 +2253,7 @@ impl TerminalManagerInner {
         mut child: tokio::process::Child,
         master_fd: Option<RawFd>,
         _slave_fd: Option<RawFd>,
-        rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+        rx: tokio::sync::mpsc::UnboundedReceiver<TerminalInputWrite>,
     ) {
         #[allow(unused_mut)]
         let mut use_pipes = true;
@@ -2043,31 +2316,30 @@ impl TerminalManagerInner {
 
             if let Some(mut rx) = rx_opt.take() {
                 tokio::spawn(async move {
-                    while let Some(data) = rx.recv().await {
-                    let bytes = data.into_bytes();
-                    let ok = tokio::task::spawn_blocking(move || {
-                        let mut offset = 0;
-                        while offset < bytes.len() {
-                            let written = unsafe {
-                                libc::write(
-                                    write_fd,
-                                    bytes[offset..].as_ptr() as *const libc::c_void,
-                                    bytes.len() - offset,
-                                )
+                    while let Some(TerminalInputWrite {
+                        data,
+                        acknowledgement,
+                    }) = rx.recv().await
+                    {
+                        let bytes = data.into_bytes();
+                        let result =
+                            match tokio::task::spawn_blocking(move || {
+                                TerminalManager::write_all_to_pty(write_fd, &bytes)
+                            })
+                            .await
+                            {
+                                Ok(result) => result,
+                                Err(error) => Err(std::io::Error::new(
+                                    std::io::ErrorKind::Other,
+                                    format!("PTY writer task failed: {error}"),
+                                )),
                             };
-                            if written <= 0 {
-                                return false;
-                            }
-                            offset += written as usize;
+                        let stop_writer = result.is_err();
+                        let _ = acknowledgement.send(result);
+                        if stop_writer {
+                            break;
                         }
-                        true
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if !ok {
-                        break;
                     }
-                }
                 });
             }
         }
@@ -2151,11 +2423,20 @@ impl TerminalManagerInner {
                 if let Some(mut rx) = rx_opt.take() {
                     tokio::spawn(async move {
                         use tokio::io::AsyncWriteExt;
-                        while let Some(data) = rx.recv().await {
-                            if stdin.write_all(data.as_bytes()).await.is_err() {
+                        while let Some(TerminalInputWrite {
+                            data,
+                            acknowledgement,
+                        }) = rx.recv().await
+                        {
+                            let result = match stdin.write_all(data.as_bytes()).await {
+                                Ok(()) => stdin.flush().await,
+                                Err(error) => Err(error),
+                            };
+                            let stop_writer = result.is_err();
+                            let _ = acknowledgement.send(result);
+                            if stop_writer {
                                 break;
                             }
-                            let _ = stdin.flush().await;
                         }
                     });
                 }
@@ -2263,6 +2544,40 @@ mod tests {
             .await
             .unwrap();
         (TerminalManager::new(config).await.unwrap(), temp)
+    }
+
+    #[test]
+    fn terminal_input_decodes_documented_escapes_and_enforces_decoded_byte_limit() {
+        assert_eq!(
+            decode_terminal_escapes(r"\u001b[A\u0003\e\r\n\t\\q").unwrap(),
+            "\u{1b}[A\u{3}\u{1b}\r\n\t\\q"
+        );
+        assert!(decode_terminal_escapes(r"\u12X4").is_err());
+        assert_eq!(
+            decode_terminal_escapes(&r"\u00E9".repeat(8_000))
+                .unwrap()
+                .len(),
+            MAX_TERMINAL_INPUT_BYTES
+        );
+        assert!(decode_terminal_escapes(&r"\u00E9".repeat(8_001))
+            .unwrap_err()
+            .contains("16000-byte limit"));
+        assert_eq!(
+            decode_terminal_escapes(&r"\u001b".repeat(4_000))
+                .unwrap()
+                .len(),
+            4_000
+        );
+    }
+
+    #[test]
+    fn terminal_echo_expectation_only_tracks_plain_line_input() {
+        assert_eq!(
+            expected_terminal_echo("printf ready\n"),
+            Some("printf ready\r\n".into())
+        );
+        assert_eq!(expected_terminal_echo("j"), None);
+        assert_eq!(expected_terminal_echo("\u{1b}[A\n"), None);
     }
 
     #[tokio::test]

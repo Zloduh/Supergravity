@@ -15,6 +15,7 @@ import { useTerminalStore } from './terminalStore';
 
 const DEFAULT_CONTEXT_LIMIT = 262144;
 const STREAM_DELTA_BATCH_MS = 50;
+const TOKEN_SPEED_HISTORY_LIMIT = 12;
 
 export type {
   AgentTask,
@@ -46,6 +47,7 @@ interface ConversationState {
     contextTokens: number;
     contextLimit: number;
   };
+  tokenSpeedHistoryByConversation: Record<string, number[]>;
   loading: boolean;
   error: string | null;
 
@@ -156,6 +158,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
       contextTokens: 0,
       contextLimit: DEFAULT_CONTEXT_LIMIT,
     },
+    tokenSpeedHistoryByConversation: {},
     loading: false,
     error: null,
 
@@ -250,17 +253,39 @@ export const useConversationStore = create<ConversationState>((set, get) => {
           flushStreamDeltas();
         }
 
-        set((state) => ({
-          activeTaskId:
-            finished && state.activeTaskId === task.id
-              ? null
-              : !finished && matchesActive
-                ? task.id
-                : state.activeTaskId,
-          isStreaming: finished && matchesActive ? false : state.isStreaming,
-          error: task.status === 'failed' ? task.error || 'Agent task failed' : state.error,
-          tasks: upsertTask(state.tasks, task),
-        }));
+        set((state) => {
+          const previousTask = state.tasks.find((candidate) => candidate.id === task.id);
+          const completedSpeed =
+            task.status === 'completed' &&
+            previousTask?.status !== 'completed' &&
+            task.conversation_id === state.activeConversationId &&
+            Number.isFinite(state.telemetry.tokensPerSec)
+              ? state.telemetry.tokensPerSec
+              : 0;
+          const tokenSpeedHistoryByConversation =
+            completedSpeed > 0
+              ? {
+                  ...state.tokenSpeedHistoryByConversation,
+                  [task.conversation_id]: [
+                    ...(state.tokenSpeedHistoryByConversation[task.conversation_id] || []),
+                    completedSpeed,
+                  ].slice(-TOKEN_SPEED_HISTORY_LIMIT),
+                }
+              : state.tokenSpeedHistoryByConversation;
+
+          return {
+            activeTaskId:
+              finished && state.activeTaskId === task.id
+                ? null
+                : !finished && matchesActive
+                  ? task.id
+                  : state.activeTaskId,
+            isStreaming: finished && matchesActive ? false : state.isStreaming,
+            error: task.status === 'failed' ? task.error || 'Agent task failed' : state.error,
+            tasks: upsertTask(state.tasks, task),
+            tokenSpeedHistoryByConversation,
+          };
+        });
 
         if (finished && task.conversation_id) {
           agentIpc
@@ -537,6 +562,10 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         }
         set((state) => {
           const remaining = state.conversations.filter((c) => c.id !== conversationId);
+          const tokenSpeedHistoryByConversation = {
+            ...state.tokenSpeedHistoryByConversation,
+          };
+          delete tokenSpeedHistoryByConversation[conversationId];
           const nextActive =
             state.activeConversationId === conversationId
               ? remaining[0] || null
@@ -544,6 +573,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
           const resetStream = state.activeConversationId === conversationId;
           return {
             conversations: remaining,
+            tokenSpeedHistoryByConversation,
             activeConversationId: nextActive?.id || null,
             activeConversation: nextActive,
             ...(resetStream
@@ -618,6 +648,12 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         return {
           error: null,
           isStreaming: true,
+          telemetry: {
+            ...state.telemetry,
+            modelState: 'thinking',
+            tokensGenerated: 0,
+            tokensPerSec: 0,
+          },
           streamingContent: '',
           streamingReasoning: '',
           streamingMessageId: null,
@@ -709,13 +745,19 @@ export const useConversationStore = create<ConversationState>((set, get) => {
     ) => {
       if (!isTauri()) return null;
       const effectiveMode = worktreeMode ?? get().activeWorktreeMode;
-      set({
+      set((state) => ({
         error: null,
         isStreaming: true,
+        telemetry: {
+          ...state.telemetry,
+          modelState: 'thinking',
+          tokensGenerated: 0,
+          tokensPerSec: 0,
+        },
         streamingContent: '',
         streamingReasoning: '',
         streamingMessageId: null,
-      });
+      }));
       try {
         const task = await agentIpc.startAgentTask({
           conversation_id: conversationId ?? null,

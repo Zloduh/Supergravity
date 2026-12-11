@@ -137,13 +137,13 @@ async fn pty_delivers_multibyte_char_split_across_reads() {
     let script = tmp.path().join("emit.py");
     std::fs::write(
         &script,
-        "import sys\n\ndata = b'A'*4094 + b'\\xe2\\x94\\x80' + b'B'*20 + b'\\n'\nsys.stdout.buffer.write(data)\nsys.stdout.buffer.flush()\n",
+        "import sys\n\ndata = b'A'*4094 + b'\\xe2\\x94\\x80' + b'B'*20 + b'\\nPTY_UTF8_DONE\\n'\nsys.stdout.buffer.write(data)\nsys.stdout.buffer.flush()\n",
     )
     .unwrap();
 
     tm.write_terminal(WriteTerminalRequest {
         terminal_id: term.id.clone(),
-        data: format!("python3 {} ; echo PTY_UTF8_DONE\n", script.display()),
+        data: format!("python3 {}\n", script.display()),
     })
     .await
     .unwrap();
@@ -167,7 +167,8 @@ async fn pty_delivers_multibyte_char_split_across_reads() {
     );
     assert!(
         out.contains('─'),
-        "expected the split box-drawing character to survive intact"
+        "expected the split box-drawing character to survive intact; output prefix: {:?}",
+        out.chars().take(160).collect::<String>()
     );
     // U+FFFD may legitimately appear when the payload itself contains one;
     // count occurrences beyond what the payload accounts for.
@@ -583,6 +584,152 @@ async fn raw_terminal_writer_sends_bare_keystrokes_without_newline() {
         "raw write must not append a newline: {:?}",
         output.new_output
     );
+    tm.kill_terminal(&term.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn raw_terminal_writer_decodes_control_escapes_before_writing_to_the_pty() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let config = ConfigManager::new_with_path(&cfg_path).await.unwrap();
+    let tm = TerminalManager::new(config).await.unwrap();
+    let term = tm
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/bin/sh".to_string()),
+            args: Some(vec![
+                "-c".to_string(),
+                "stty -icanon -echo -isig; printf READY; od -An -tx1 -N4".to_string(),
+            ]),
+            cwd: Some(tmp.path().to_string_lossy().to_string()),
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+    tm.assign_terminal_to_conversation(&term.id, "conversation-a")
+        .await
+        .unwrap();
+
+    let ready = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Last,
+            1_000,
+            Some("READY"),
+            100,
+        )
+        .await;
+    assert_eq!(ready.match_found, Some(true));
+
+    let written = tm
+        .write_terminal_for_conversation(
+            "conversation-a",
+            Some(&term.id),
+            r"\u001b[A\u0003",
+        )
+        .await;
+    assert_eq!(written.status, TerminalWriteStatus::Written);
+    assert_eq!(written.bytes_written, 4);
+
+    let output = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Last,
+            1_000,
+            Some("1b  5b  41  03"),
+            100,
+        )
+        .await;
+    assert_eq!(
+        output.match_found,
+        Some(true),
+        "PTY output was {:?}",
+        output.new_output
+    );
+    assert!(output.new_output.contains("1b  5b  41  03"));
+    tm.kill_terminal(&term.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn terminal_read_match_does_not_match_the_command_echo() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let config = ConfigManager::new_with_path(&cfg_path).await.unwrap();
+    let tm = TerminalManager::new(config).await.unwrap();
+    let term = tm
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/bin/sh".to_string()),
+            args: Some(vec!["-c".to_string(), "sleep 60".to_string()]),
+            cwd: Some(tmp.path().to_string_lossy().to_string()),
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+    tm.assign_terminal_to_conversation(&term.id, "conversation-a")
+        .await
+        .unwrap();
+
+    let start = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Last,
+            0,
+            None,
+            100,
+        )
+        .await;
+    let written = tm
+        .write_terminal_for_conversation(
+            "conversation-a",
+            Some(&term.id),
+            "echo_only_marker\n",
+        )
+        .await;
+    assert_eq!(written.status, TerminalWriteStatus::Written);
+
+    let echo_match = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Offset(start.cursor),
+            150,
+            Some("echo_only_marker"),
+            500,
+        )
+        .await;
+    assert_eq!(echo_match.status, TerminalReadStatus::Timeout);
+    assert_eq!(echo_match.match_found, Some(false));
+
+    let raw_echo = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Offset(start.cursor),
+            0,
+            None,
+            500,
+        )
+        .await;
+    assert!(raw_echo.new_output.contains("echo_only_marker"));
+
+    tm.send_output(&term.id, "REAL_RESULT\n").await.unwrap();
+    let real_match = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Offset(start.cursor),
+            1_000,
+            Some("REAL_RESULT"),
+            500,
+        )
+        .await;
+    assert_eq!(real_match.match_found, Some(true));
+    assert!(real_match.new_output.contains("echo_only_marker"));
+    assert!(real_match.new_output.contains("REAL_RESULT"));
     tm.kill_terminal(&term.id).await.unwrap();
 }
 
