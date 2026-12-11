@@ -50,8 +50,9 @@ conversations are easier to navigate and remain more responsive during replies.
 
 ### Known issues
 
-- Text escape notation passed to `write_terminal`, such as `\u0003` or
-  `\u001b[A`, is not yet decoded into control bytes and may be sent literally.
+- `write_terminal` does not yet translate textual control-key escape notation
+  for Ctrl-C or the Up arrow into control bytes; such input may reach the
+  terminal literally.
 - A `read_terminal` literal wait can match echoed input before the command's
   output appears.
 - A previously reported AI vision regression remains unresolved and was not
