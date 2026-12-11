@@ -135,6 +135,7 @@ describe('terminalStore', () => {
     });
 
     const cleanup = await useTerminalStore.getState().initListeners();
+    const cleanupSecond = await useTerminalStore.getState().initListeners();
     assert.equal(env.listenerCount('terminal-output'), 1);
     assert.equal(env.listenerCount('terminal-status'), 1);
 
@@ -167,6 +168,8 @@ describe('terminalStore', () => {
     unsubChunk();
     unsubClear();
     cleanup();
+    assert.equal(env.listenerCount('terminal-output'), 1);
+    cleanupSecond();
     assert.equal(env.listenerCount('terminal-output'), 0);
     assert.equal(env.listenerCount('terminal-status'), 0);
   });

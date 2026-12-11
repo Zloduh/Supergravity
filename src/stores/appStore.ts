@@ -106,6 +106,7 @@ interface AppState {
   workspaceFiles: DirEntry[];
   workspaceFilesLoading: boolean;
   config: AppConfig;
+  configReloadRequired: boolean;
   providers: LLMProvider[];
   activeProviderId: string | null;
   models: LLMModel[];
@@ -147,6 +148,8 @@ interface AppState {
   clearNotifications: () => void;
 
   fetchConfig: () => Promise<AppConfig>;
+  markConfigReloadRequired: () => void;
+  clearConfigReloadRequired: () => void;
   updateInfo: configIpc.UpdateCheckResult | null;
   checkForUpdates: (notifyIfLatest?: boolean) => Promise<configIpc.UpdateCheckResult | null>;
   installUpdate: () => Promise<void>;
@@ -251,6 +254,7 @@ export const useAppStore = create<AppState>((set, get) => {
     workspaceFiles: [],
     workspaceFilesLoading: false,
     config: cloneDefaultConfig(),
+    configReloadRequired: false,
     providers: [],
     activeProviderId: null,
     models: [],
@@ -521,7 +525,16 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
+    markConfigReloadRequired: () => set({ configReloadRequired: true }),
+    clearConfigReloadRequired: () => set({ configReloadRequired: false }),
+
     saveConfig: async (partialOrFull) => {
+      if (get().configReloadRequired) {
+        notifyAndSetError(
+          'External config.toml changes were loaded. Reload Settings before saving to avoid overwriting them.'
+        );
+        return false;
+      }
       const next = mergeAppConfig(get().config, partialOrFull);
       set({ actionStatus: { type: 'loading', message: 'Saving settings...' }, lastError: null });
       try {
@@ -536,7 +549,11 @@ export const useAppStore = create<AppState>((set, get) => {
         });
         return true;
       } catch (err) {
-        notifyAndSetError(err, 'Failed to save config');
+        const message = notifyAndSetError(err, 'Failed to save config');
+        if (message.includes('config.toml changed outside Supergravity')) {
+          set({ configReloadRequired: true });
+          void get().fetchConfig();
+        }
         return false;
       }
     },
@@ -552,6 +569,7 @@ export const useAppStore = create<AppState>((set, get) => {
             get().fetchMCPServers(),
             get().fetchSkills(),
           ]);
+          set({ configReloadRequired: false });
         } else {
           const def = cloneDefaultConfig();
           applyThemeToDocument(def.ui.theme);

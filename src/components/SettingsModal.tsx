@@ -16,11 +16,26 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../stores/appStore';
 import { isTauri } from '../utils/tauri';
-import type { ThemeMode } from '../types/config';
+import {
+  formatKeyboardShortcut,
+  keyboardShortcutFromEvent,
+  sameKeyboardShortcut,
+} from '../utils/approvalShortcuts';
+import {
+  DEFAULT_APP_CONFIG,
+  DEFAULT_MAX_ITERATIONS,
+  MAX_AGENT_ITERATIONS,
+  normalizeMaxIterations,
+  type KeyboardShortcutBinding,
+  type ThemeMode,
+  type ThinkingDisplay,
+} from '../types/config';
 
 type ModalTab = 'providers' | 'mcp' | 'skills' | 'preferences';
 const INHERITED_CONTEXT_FALLBACK = 262144;
 const DEFAULT_MAX_TOKENS = 32768;
+// Mirrors INHERITED_CONTEXT_HEADROOM_PERCENT in the Rust core.
+const INHERITED_CONTEXT_HEADROOM_PERCENT = 80;
 
 export function SettingsModal() {
   const {
@@ -28,6 +43,7 @@ export function SettingsModal() {
     setSettingsOpen,
     settingsTab,
     config,
+    configReloadRequired,
     providers,
     activeProviderId,
     selectedModel,
@@ -38,6 +54,7 @@ export function SettingsModal() {
     clearError,
     clearActionStatus,
     fetchConfig,
+    clearConfigReloadRequired,
     saveConfig,
     resetConfig,
     fetchProviders,
@@ -74,6 +91,12 @@ export function SettingsModal() {
   const inheritedContextLength =
     providerContextLength ??
     Math.max(config.llm.context_length ?? 0, INHERITED_CONTEXT_FALLBACK);
+  // The agent reserves headroom inside an inherited window, so Settings shows
+  // the cap it actually compacts against rather than the raw provider window.
+  const inheritedWorkingContextLength = Math.max(
+    1,
+    Math.floor((inheritedContextLength * INHERITED_CONTEXT_HEADROOM_PERCENT) / 100)
+  );
 
   // Add Provider form state
   const [name, setName] = useState('');
@@ -109,7 +132,7 @@ export function SettingsModal() {
   } | null>(null);
 
   // Agent & UI Preferences state
-  const [maxIterations, setMaxIterations] = useState(50);
+  const [maxIterations, setMaxIterations] = useState(DEFAULT_MAX_ITERATIONS);
   const [maxSubagents, setMaxSubagents] = useState(10);
   const [toolTimeout, setToolTimeout] = useState(60);
   const [enableStreaming, setEnableStreaming] = useState(true);
@@ -119,6 +142,17 @@ export function SettingsModal() {
   const [uiTheme, setUiTheme] = useState<ThemeMode>('dark');
   const [uiFontSize, setUiFontSize] = useState(14);
   const [compactMode, setCompactMode] = useState(false);
+  const [thinkingDisplay, setThinkingDisplay] = useState<ThinkingDisplay>('inline');
+  const [approveKey, setApproveKey] = useState<KeyboardShortcutBinding>(
+    DEFAULT_APP_CONFIG.ui.approve_key
+  );
+  const [denyKey, setDenyKey] = useState<KeyboardShortcutBinding>(
+    DEFAULT_APP_CONFIG.ui.deny_key
+  );
+  const [capturingApprovalKey, setCapturingApprovalKey] = useState<
+    'approve' | 'deny' | null
+  >(null);
+  const [shortcutCaptureError, setShortcutCaptureError] = useState<string | null>(null);
   const [terminalShell, setTerminalShell] = useState('');
   const [terminalScrollback, setTerminalScrollback] = useState(5000);
   const [ignoredPatterns, setIgnoredPatterns] = useState('');
@@ -160,7 +194,7 @@ export function SettingsModal() {
       setSearchUrl(cfg.llm.search_url ?? '');
       setInheritModelSettings(cfg.llm.inherit_model_settings ?? true);
 
-      setMaxIterations(cfg.agent.max_iterations ?? 50);
+      setMaxIterations(cfg.agent.max_iterations ?? DEFAULT_MAX_ITERATIONS);
       setMaxSubagents(cfg.agent.max_subagents ?? 10);
       setToolTimeout(cfg.agent.tool_timeout_seconds ?? 60);
       setEnableStreaming(cfg.agent.enable_streaming ?? true);
@@ -176,6 +210,11 @@ export function SettingsModal() {
       setDisplayName(cfg.ui.display_name?.trim() || 'User');
       setUiFontSize(cfg.ui.font_size ?? 14);
       setCompactMode(cfg.ui.compact_mode ?? false);
+      setThinkingDisplay(cfg.ui.thinking_display ?? 'inline');
+      setApproveKey(cfg.ui.approve_key ?? DEFAULT_APP_CONFIG.ui.approve_key);
+      setDenyKey(cfg.ui.deny_key ?? DEFAULT_APP_CONFIG.ui.deny_key);
+      setCapturingApprovalKey(null);
+      setShortcutCaptureError(null);
       setTerminalShell(cfg.terminal.shell ?? '');
       setTerminalScrollback(cfg.terminal.scrollback ?? 5000);
       setIgnoredPatterns((cfg.workspace.ignored_patterns || []).join(', '));
@@ -326,6 +365,9 @@ export function SettingsModal() {
         theme: uiTheme,
         font_size: uiFontSize,
         compact_mode: compactMode,
+        thinking_display: thinkingDisplay,
+        approve_key: approveKey,
+        deny_key: denyKey,
       },
       terminal: {
         ...config.terminal,
@@ -341,6 +383,28 @@ export function SettingsModal() {
           .filter(Boolean),
       },
     });
+  };
+
+  const captureApprovalShortcut = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (!capturingApprovalKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === 'Escape') {
+      setCapturingApprovalKey(null);
+      setShortcutCaptureError(null);
+      return;
+    }
+    const binding = keyboardShortcutFromEvent(event.nativeEvent);
+    if (!binding) return;
+    const otherBinding = capturingApprovalKey === 'approve' ? denyKey : approveKey;
+    if (sameKeyboardShortcut(binding, otherBinding)) {
+      setShortcutCaptureError('Approve and deny keys must be different.');
+      return;
+    }
+    if (capturingApprovalKey === 'approve') setApproveKey(binding);
+    else setDenyKey(binding);
+    setShortcutCaptureError(null);
+    setCapturingApprovalKey(null);
   };
 
   const filteredSkills = skills.filter(
@@ -397,6 +461,31 @@ export function SettingsModal() {
               aria-label="Dismiss status message"
             >
               <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {configReloadRequired && (
+          <div
+            role="alert"
+            className="px-5 py-3 border-b border-amber-500/30 bg-amber-950/40 text-amber-100 flex items-center justify-between gap-3"
+          >
+            <p className="text-xs">
+              config.toml changed outside the app. Saving is paused to protect
+              those edits. Reload the latest config and reopen Settings before
+              making further changes.
+            </p>
+            <button
+              type="button"
+              onClick={async () => {
+                await fetchConfig();
+                clearConfigReloadRequired();
+                clearError();
+                setSettingsOpen(false);
+              }}
+              className="flex-shrink-0 rounded bg-amber-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-amber-500"
+            >
+              Reload & Close
             </button>
           </div>
         )}
@@ -636,10 +725,17 @@ export function SettingsModal() {
                       aria-label="Context Length"
                       type="number"
                       disabled={inheritModelSettings}
-                      value={inheritModelSettings ? inheritedContextLength : contextLength}
+                      value={inheritModelSettings ? inheritedWorkingContextLength : contextLength}
                       onChange={(e) => setContextLength(Number(e.target.value))}
                       className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded text-sm text-white disabled:opacity-45"
                     />
+                    {inheritModelSettings && (
+                      <p className="mt-1 text-[10px] leading-snug text-gray-500">
+                        Working cap: {inheritedWorkingContextLength.toLocaleString()} tokens — 80% of
+                        the inherited {inheritedContextLength.toLocaleString()}-token window. The
+                        remaining 20% is reserved so auto-compaction runs before the provider limit.
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="block text-xs text-gray-400 mb-1">Max Tokens</label>
@@ -1062,9 +1158,11 @@ export function SettingsModal() {
                       aria-label="Max Iterations"
                       type="number"
                       min="1"
-                      max="200"
+                      max={MAX_AGENT_ITERATIONS}
                       value={maxIterations}
-                      onChange={(e) => setMaxIterations(Number(e.target.value))}
+                      onChange={(e) =>
+                        setMaxIterations(normalizeMaxIterations(Number(e.target.value)))
+                      }
                       className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded text-sm text-white"
                     />
                   </div>
@@ -1113,6 +1211,40 @@ export function SettingsModal() {
                     />
                     Require User Approval Before Running Shell Commands
                   </label>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-gray-800 pt-3">
+                  {([
+                    ['approve', 'Approve Key', approveKey],
+                    ['deny', 'Deny Key', denyKey],
+                  ] as const).map(([target, label, binding]) => (
+                    <div key={target}>
+                      <label className="block text-xs text-gray-400 mb-1">{label}</label>
+                      <button
+                        type="button"
+                        aria-label={label}
+                        aria-pressed={capturingApprovalKey === target}
+                        onClick={() => {
+                          setCapturingApprovalKey(target);
+                          setShortcutCaptureError(null);
+                        }}
+                        onKeyDown={captureApprovalShortcut}
+                        className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded text-sm text-left text-white"
+                      >
+                        {capturingApprovalKey === target
+                          ? 'Press a key… (Esc cancels)'
+                          : formatKeyboardShortcut(binding)}
+                      </button>
+                    </div>
+                  ))}
+                  {shortcutCaptureError && (
+                    <p role="alert" className="sm:col-span-2 text-xs text-red-300">
+                      {shortcutCaptureError}
+                    </p>
+                  )}
+                  <p className="sm:col-span-2 text-[11px] text-gray-500">
+                    Approval keys resolve the oldest pending command approval and are
+                    ignored while Settings is open or focus is in an input.
+                  </p>
                 </div>
                 <div>
                   <label className="block text-xs text-gray-400 mb-1">
@@ -1226,6 +1358,23 @@ export function SettingsModal() {
                       <option value="dark">Dark</option>
                       <option value="light">Light</option>
                       <option value="system">System</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-gray-400 mb-1">
+                      Reasoning Display
+                    </label>
+                    <select
+                      aria-label="Reasoning Display"
+                      value={thinkingDisplay}
+                      onChange={(e) =>
+                        setThinkingDisplay(e.target.value as ThinkingDisplay)
+                      }
+                      className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded text-sm text-white"
+                    >
+                      <option value="inline">Inline only</option>
+                      <option value="bubbles">Dismissible bubbles</option>
+                      <option value="both">Inline and bubbles</option>
                     </select>
                   </div>
                   <div>

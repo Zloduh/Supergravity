@@ -783,3 +783,162 @@ async fn pty_resize_readback_matches_child_stty_size() {
     );
 }
 
+/// B2 acceptance criterion 4: a terminal spawned without explicit dimensions
+/// must come up at the configured size, not a hardcoded pair. The old code
+/// passed cols: 100 / rows: 28 while TerminalConfig defaults to 120x30, so the
+/// PTY was resized underneath the agent once the viewport measured itself.
+#[cfg(unix)]
+#[tokio::test]
+async fn spawned_terminal_uses_configured_dimensions_without_explicit_size() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let config = ConfigManager::new_with_path(&cfg_path).await.unwrap();
+    let mut terminal_config = config.get_terminal_config().await;
+    terminal_config.cols = 111;
+    terminal_config.rows = 33;
+    config.set_terminal_config(terminal_config).await.unwrap();
+
+    let tm = TerminalManager::new(config).await.unwrap();
+    let term = tm
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/bin/sh".to_string()),
+            args: None,
+            cwd: Some(tmp.path().to_string_lossy().to_string()),
+            cols: None,
+            rows: None,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!((term.cols, term.rows), (111, 33));
+
+    tm.write_terminal(WriteTerminalRequest {
+        terminal_id: term.id.clone(),
+        data: "stty size\n".to_string(),
+    })
+    .await
+    .unwrap();
+    let mut output = String::new();
+    for _ in 0..100 {
+        output = tm.get_output(&term.id).await.unwrap_or_default();
+        if output.contains("33 111") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    tm.kill_terminal(&term.id).await.unwrap();
+    assert!(
+        output.contains("33 111"),
+        "child stty size did not report the configured PTY dimensions: {output:?}"
+    );
+}
+
+/// B2 acceptance criterion 5: readiness waits are bounded and report failure
+/// instead of hanging. Before any viewport resize or shell output, both waits
+/// must time out with false; after the resize and the first output they must
+/// resolve true immediately.
+#[cfg(unix)]
+#[tokio::test]
+async fn readiness_waits_time_out_before_ready_and_resolve_after() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let config = ConfigManager::new_with_path(&cfg_path).await.unwrap();
+    let tm = TerminalManager::new(config).await.unwrap();
+    let term = tm
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/bin/sh".to_string()),
+            args: Some(vec!["-c".to_string(), "exec cat".to_string()]),
+            cwd: Some(tmp.path().to_string_lossy().to_string()),
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+
+    assert!(!tm
+        .wait_for_ui_ready(&term.id, Duration::from_millis(50))
+        .await
+        .unwrap());
+    assert!(!tm
+        .wait_for_initial_output(&term.id, Duration::from_millis(50))
+        .await
+        .unwrap());
+
+    tm.resize_terminal(supergravity::terminal::ResizeTerminalRequest {
+        terminal_id: term.id.clone(),
+        cols: 90,
+        rows: 30,
+    })
+    .await
+    .unwrap();
+    tm.write_terminal(WriteTerminalRequest {
+        terminal_id: term.id.clone(),
+        data: "HELLO\n".to_string(),
+    })
+    .await
+    .unwrap();
+
+    assert!(tm
+        .wait_for_ui_ready(&term.id, Duration::from_millis(500))
+        .await
+        .unwrap());
+    assert!(tm
+        .wait_for_initial_output(&term.id, Duration::from_millis(500))
+        .await
+        .unwrap());
+
+    tm.kill_terminal(&term.id).await.unwrap();
+}
+
+/// B2 acceptance criterion 6: the agent can read a terminal's accumulated
+/// output through the read tool, including a Match wait that skips past the
+/// command echo, without running ps or lsof.
+#[cfg(unix)]
+#[tokio::test]
+async fn read_terminal_returns_accumulated_output_and_waits_for_match() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let config = ConfigManager::new_with_path(&cfg_path).await.unwrap();
+    let tm = TerminalManager::new(config).await.unwrap();
+    let term = tm
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/bin/sh".to_string()),
+            args: Some(vec!["-c".to_string(), "exec cat".to_string()]),
+            cwd: Some(tmp.path().to_string_lossy().to_string()),
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+    tm.assign_terminal_to_conversation(&term.id, "conversation-a")
+        .await
+        .unwrap();
+
+    tm.write_terminal(WriteTerminalRequest {
+        terminal_id: term.id.clone(),
+        data: "echo MARKER_42\n".to_string(),
+    })
+    .await
+    .unwrap();
+
+    let read = tm
+        .read_terminal(
+            "conversation-a",
+            Some(&term.id),
+            TerminalReadSince::Last,
+            2_000,
+            Some("MARKER_42"),
+            8_000,
+        )
+        .await;
+    assert_eq!(read.status, TerminalReadStatus::Running);
+    assert_eq!(read.match_found, Some(true));
+    assert!(
+        read.new_output.contains("MARKER_42"),
+        "read did not return the accumulated output: {read:?}"
+    );
+
+    tm.kill_terminal(&term.id).await.unwrap();
+}
+

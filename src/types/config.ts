@@ -4,6 +4,24 @@ export type LLMProviderType = ProviderType;
 export type ThemeMode = 'dark' | 'light' | 'system';
 export type TerminalTheme = ThemeMode;
 export type UITheme = ThemeMode;
+export type ThinkingDisplay = 'inline' | 'bubbles' | 'both';
+
+export interface KeyboardShortcutBinding {
+  key: string;
+  mod: boolean;
+  ctrl: boolean;
+  meta: boolean;
+  shift: boolean;
+  alt: boolean;
+}
+
+export const DEFAULT_MAX_ITERATIONS = 50;
+export const MAX_AGENT_ITERATIONS = 1000;
+
+export function normalizeMaxIterations(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_MAX_ITERATIONS;
+  return Math.min(MAX_AGENT_ITERATIONS, Math.max(1, Math.trunc(value)));
+}
 
 export type MCPTransportConfig =
   | {
@@ -94,6 +112,9 @@ export interface UIConfig {
   font_family: string;
   animations_enabled: boolean;
   compact_mode: boolean;
+  thinking_display: ThinkingDisplay;
+  approve_key: KeyboardShortcutBinding;
+  deny_key: KeyboardShortcutBinding;
 }
 
 export interface SkillsConfig {
@@ -192,7 +213,7 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
     auto_connect: true,
   },
   agent: {
-    max_iterations: 25,
+    max_iterations: DEFAULT_MAX_ITERATIONS,
     max_subagents: 4,
     tool_timeout_seconds: 60,
     enable_streaming: true,
@@ -227,6 +248,9 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
     font_family: 'Inter, system-ui, sans-serif',
     animations_enabled: true,
     compact_mode: false,
+    thinking_display: 'inline',
+    approve_key: { key: 'y', mod: false, ctrl: false, meta: false, shift: false, alt: false },
+    deny_key: { key: 'n', mod: false, ctrl: false, meta: false, shift: false, alt: false },
   },
   skills: {
     directories: [],

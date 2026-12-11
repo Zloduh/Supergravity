@@ -702,6 +702,7 @@ pub struct TerminalManager {
     sessions: Arc<RwLock<HashMap<String, TerminalSessionControl>>>,
     output_history: Arc<RwLock<HashMap<String, OutputHistory>>>,
     output_updates: Arc<RwLock<HashMap<String, watch::Sender<u64>>>>,
+    ui_ready_updates: Arc<RwLock<HashMap<String, watch::Sender<bool>>>>,
     terminal_owners: Arc<RwLock<HashMap<String, String>>>,
     ui_focused_terminal: Arc<RwLock<Option<(String, String)>>>,
     read_cursors: Arc<Mutex<HashMap<(String, String), u64>>>,
@@ -720,6 +721,7 @@ impl TerminalManager {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             output_history: Arc::new(RwLock::new(HashMap::new())),
             output_updates: Arc::new(RwLock::new(HashMap::new())),
+            ui_ready_updates: Arc::new(RwLock::new(HashMap::new())),
             terminal_owners: Arc::new(RwLock::new(HashMap::new())),
             ui_focused_terminal: Arc::new(RwLock::new(None)),
             read_cursors: Arc::new(Mutex::new(HashMap::new())),
@@ -804,6 +806,11 @@ impl TerminalManager {
             .write()
             .await
             .insert(id.clone(), output_tx);
+        let (ui_ready_tx, _) = watch::channel(false);
+        self.ui_ready_updates
+            .write()
+            .await
+            .insert(id.clone(), ui_ready_tx);
 
         let inner = self.clone_inner();
         inner.emit_terminal_status(&id, TerminalStatus::Running).await;
@@ -1174,6 +1181,16 @@ impl TerminalManager {
         } else {
             return Err(anyhow::anyhow!("Terminal not found: {}", request.terminal_id));
         }
+        drop(terminals);
+
+        if let Some(ready) = self
+            .ui_ready_updates
+            .read()
+            .await
+            .get(&request.terminal_id)
+        {
+            ready.send_replace(true);
+        }
 
         Ok(TerminalResizeResult {
             terminal_id: request.terminal_id,
@@ -1309,6 +1326,7 @@ impl TerminalManager {
         if let Some(sender) = self.output_updates.write().await.remove(terminal_id) {
             sender.send_modify(|revision| *revision = revision.wrapping_add(1));
         }
+        self.ui_ready_updates.write().await.remove(terminal_id);
 
         Ok(())
     }
@@ -1329,6 +1347,73 @@ impl TerminalManager {
             .await
             .get(terminal_id)
             .map(|history| history.data.clone())
+    }
+
+    pub async fn wait_for_ui_ready(
+        &self,
+        terminal_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<bool> {
+        let Some(mut ready) = self
+            .ui_ready_updates
+            .read()
+            .await
+            .get(terminal_id)
+            .map(watch::Sender::subscribe)
+        else {
+            return Err(anyhow::anyhow!("Terminal not found: {terminal_id}"));
+        };
+        if *ready.borrow() {
+            return Ok(true);
+        }
+
+        let wait = async move {
+            while ready.changed().await.is_ok() {
+                if *ready.borrow() {
+                    return true;
+                }
+            }
+            false
+        };
+        Ok(tokio::time::timeout(timeout, wait).await.unwrap_or(false))
+    }
+
+    pub async fn wait_for_initial_output(
+        &self,
+        terminal_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<bool> {
+        let Some(mut updates) = self
+            .output_updates
+            .read()
+            .await
+            .get(terminal_id)
+            .map(watch::Sender::subscribe)
+        else {
+            return Err(anyhow::anyhow!("Terminal not found: {terminal_id}"));
+        };
+        if self
+            .get_output(terminal_id)
+            .await
+            .is_some_and(|output| !output.is_empty())
+        {
+            return Ok(true);
+        }
+
+        let terminal_id = terminal_id.to_string();
+        let wait = async move {
+            while updates.changed().await.is_ok() {
+                if self
+                    .get_output(&terminal_id)
+                    .await
+                    .is_some_and(|output| !output.is_empty())
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        Ok(tokio::time::timeout(timeout, wait).await.unwrap_or(false))
     }
 
     pub async fn assign_terminal_to_conversation(
@@ -2578,6 +2663,52 @@ mod tests {
         );
         assert_eq!(expected_terminal_echo("j"), None);
         assert_eq!(expected_terminal_echo("\u{1b}[A\n"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_readiness_waits_for_viewport_resize_and_shell_output() {
+        let (manager, _temp) = test_manager().await;
+        let terminal = manager
+            .spawn_terminal(SpawnTerminalRequest {
+                shell: Some("/bin/sh".to_string()),
+                args: Some(vec![
+                    "-c".to_string(),
+                    "printf READY; exec cat".to_string(),
+                ]),
+                cwd: None,
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+
+        assert!(!manager
+            .wait_for_ui_ready(&terminal.id, std::time::Duration::from_millis(10))
+            .await
+            .unwrap());
+        manager
+            .resize_terminal(ResizeTerminalRequest {
+                terminal_id: terminal.id.clone(),
+                cols: 90,
+                rows: 30,
+            })
+            .await
+            .unwrap();
+        assert!(manager
+            .wait_for_ui_ready(&terminal.id, std::time::Duration::from_millis(10))
+            .await
+            .unwrap());
+        assert!(manager
+            .wait_for_initial_output(&terminal.id, std::time::Duration::from_secs(2))
+            .await
+            .unwrap());
+        assert!(manager
+            .get_output(&terminal.id)
+            .await
+            .is_some_and(|output| output.contains("READY")));
+
+        manager.kill_terminal(&terminal.id).await.unwrap();
     }
 
     #[tokio::test]

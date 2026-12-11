@@ -14,6 +14,10 @@ writing a bug report or preparing a release:
 - Inspect the relevant implementation and tests before editing.
 - Make focused changes, preserve existing behavior, and add tests for behavior
   the change introduces or fixes.
+- Any change to the agent tool surface in `src/agent/mod.rs` must update
+  `resources/builtin-skills/internal-tools/SKILL.md` in the same change.
+  `cargo test --test skills_seeding_tests internal_tools_manifest_matches_agent_tool_definitions`
+  enforces that manifest.
 - Run the smallest relevant tests, then the required checks listed in
   `docs/RELEASING.md` before a release.
 - Report observed results accurately. Separate confirmed causes from hypotheses

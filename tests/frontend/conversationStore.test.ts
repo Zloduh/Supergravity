@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { createMockTauriEnv } from './mock_tauri.ts';
 
 const env = createMockTauriEnv();
-const { useConversationStore } = await import('../../src/stores/conversationStore.ts');
+const {
+  filterPendingForConversation,
+  useConversationStore,
+} = await import('../../src/stores/conversationStore.ts');
 const { useTerminalStore, filterTerminalsForConversation } = await import(
   '../../src/stores/terminalStore.ts'
 );
@@ -29,6 +32,8 @@ describe('conversationStore', () => {
       tokenSpeedHistoryByConversation: {},
       pendingQuestions: [],
       pendingApprovals: [],
+      pendingPlanReviews: [],
+      thinkingBubbles: [],
       loading: false,
       error: null,
     });
@@ -131,7 +136,92 @@ describe('conversationStore', () => {
     unsubscribe();
   });
 
-  it('surfaces open_terminal only in its owning conversation', async () => {
+  it('deduplicates pending actions and registers conversation listeners once', async () => {
+    const cleanupFirst = await useConversationStore.getState().initListeners();
+    const cleanupSecond = await useConversationStore.getState().initListeners();
+
+    assert.equal(env.listenerCount('agent-ask-question'), 1);
+    assert.equal(env.listenerCount('agent-command-approval'), 1);
+    assert.equal(env.listenerCount('agent-plan-review'), 1);
+
+    const question = {
+      question_id: 'question-1',
+      conversation_id: 'conv-a',
+      questions: [{ question: 'Continue?', options: ['yes', 'no'] }],
+    };
+    const approval = {
+      approval_id: 'approval-1',
+      conversation_id: 'conv-a',
+      command: 'npm test',
+      summary: 'Run tests',
+    };
+    const review = {
+      review_id: 'review-1',
+      conversation_id: 'conv-a',
+      path: '/workspace/plan.md',
+      summary: 'Review the plan',
+      content: '# Plan',
+    };
+
+    env.emitEvent('agent-ask-question', question);
+    env.emitEvent('agent-ask-question', question);
+    env.emitEvent('agent-command-approval', approval);
+    env.emitEvent('agent-command-approval', approval);
+    env.emitEvent('agent-plan-review', review);
+    env.emitEvent('agent-plan-review', review);
+
+    const state = useConversationStore.getState();
+    assert.equal(state.pendingQuestions.length, 1);
+    assert.equal(state.pendingApprovals.length, 1);
+    assert.equal(state.pendingPlanReviews.length, 1);
+    assert.deepEqual(
+      filterPendingForConversation(
+        [...state.pendingQuestions, { ...question, question_id: 'question-2', conversation_id: 'conv-b' }],
+        'conv-a'
+      ).map((item) => item.question_id),
+      ['question-1']
+    );
+    assert.deepEqual(
+      filterPendingForConversation(
+        [
+          ...state.pendingApprovals,
+          { ...approval, approval_id: 'approval-2', conversation_id: 'conv-b' },
+        ],
+        'conv-a'
+      ).map((item) => item.approval_id),
+      ['approval-1']
+    );
+    assert.deepEqual(
+      filterPendingForConversation(
+        [
+          ...state.pendingPlanReviews,
+          { ...review, review_id: 'review-2', conversation_id: 'conv-b' },
+        ],
+        'conv-a'
+      ).map((item) => item.review_id),
+      ['review-1']
+    );
+    assert.deepEqual(filterPendingForConversation(state.pendingApprovals, null), []);
+
+    cleanupFirst();
+    assert.equal(env.listenerCount('agent-ask-question'), 1);
+    cleanupSecond();
+    assert.equal(env.listenerCount('agent-ask-question'), 0);
+    assert.equal(env.listenerCount('agent-command-approval'), 0);
+    assert.equal(env.listenerCount('agent-plan-review'), 0);
+  });
+
+  it('makes submissions for already-resolved pending actions no-ops', async () => {
+    await useConversationStore.getState().answerQuestion('stale-question', {});
+    await useConversationStore.getState().approveCommand('stale-approval', true);
+    await useConversationStore
+      .getState()
+      .submitPlanReview('stale-review', true, 'Looks good');
+
+    assert.equal(env.invocations.length, 0);
+  });
+
+  it('opens agent terminals without yanking the chat and hides exited tabs', async () => {
     const convA = {
       id: 'conv-a',
       title: 'A',
@@ -139,8 +229,9 @@ describe('conversationStore', () => {
       created_at: '2026-01-01T00:00:00Z',
       updated_at: '2026-01-01T00:00:00Z',
     };
+    const convB = { ...convA, id: 'conv-b', title: 'B' };
     useConversationStore.setState({
-      conversations: [convA],
+      conversations: [convA, convB],
       activeConversationId: convA.id,
       activeConversation: convA,
     });
@@ -163,21 +254,25 @@ describe('conversationStore', () => {
       conversation_id: 'conv-b',
       terminal: terminal('term-b'),
     });
-    assert.equal(useTerminalStore.getState().activeTerminalId, null);
+    assert.equal(useConversationStore.getState().activeConversationId, 'conv-a');
+    assert.equal(useTerminalStore.getState().activeTerminalId, 'term-b');
     assert.deepEqual(
       filterTerminalsForConversation(
         useTerminalStore.getState().terminals,
         useTerminalStore.getState().terminalOwners,
-        convA.id
-      ),
-      []
+        convA.id,
+        'term-b'
+      ).map((item) => item.id),
+      ['term-b']
     );
-    assert.equal(useAppStore.getState().artifactPaneOpen, false);
+    assert.equal(useAppStore.getState().artifactPaneOpen, true);
+    assert.equal(useAppStore.getState().artifactPaneTab, 'terminal');
 
     env.emitEvent('agent-open-terminal', {
       conversation_id: convA.id,
       terminal: terminal('term-a'),
     });
+    assert.equal(useConversationStore.getState().activeConversationId, 'conv-a');
     assert.equal(useTerminalStore.getState().activeTerminalId, 'term-a');
     assert.deepEqual(
       filterTerminalsForConversation(
@@ -189,6 +284,19 @@ describe('conversationStore', () => {
     );
     assert.equal(useAppStore.getState().artifactPaneOpen, true);
     assert.equal(useAppStore.getState().artifactPaneTab, 'terminal');
+
+    useTerminalStore.getState().registerTerminal({
+      ...terminal('term-exited'),
+      status: { exited: 0 },
+    }, convA.id);
+    assert.deepEqual(
+      filterTerminalsForConversation(
+        useTerminalStore.getState().terminals,
+        useTerminalStore.getState().terminalOwners,
+        convA.id
+      ).map((item) => item.id),
+      ['term-a']
+    );
     cleanup();
   });
 
@@ -259,6 +367,7 @@ describe('conversationStore', () => {
       activeConversation: conv,
       tokenSpeedHistoryByConversation: {},
     });
+
     env.setHandler('start_agent_task', () => ({
       id: 'task-speed',
       conversation_id: conv.id,
@@ -308,6 +417,65 @@ describe('conversationStore', () => {
       useConversationStore.getState().tokenSpeedHistoryByConversation[conv.id],
       [120]
     );
+    cleanup();
+  });
+
+  it('creates one reasoning bubble per streamed turn and clears them on chat switch', async () => {
+    const convA = {
+      id: 'conv-thinking-a',
+      title: 'A',
+      messages: [],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+    const convB = { ...convA, id: 'conv-thinking-b', title: 'B' };
+    useConversationStore.setState({
+      conversations: [convA, convB],
+      activeConversationId: convA.id,
+      activeConversation: convA,
+    });
+
+    const cleanup = await useConversationStore.getState().initListeners();
+    env.emitEvent('agent-stream-delta', {
+      conversation_id: convA.id,
+      message_id: 'thinking-turn',
+      content_delta: '',
+      reasoning_delta: 'Thinking ',
+    });
+    env.emitEvent('agent-stream-delta', {
+      conversation_id: convA.id,
+      message_id: 'thinking-turn',
+      content_delta: '',
+      reasoning_delta: 'continues.',
+    });
+    await delay(75);
+
+    assert.deepEqual(useConversationStore.getState().thinkingBubbles, [
+      {
+        id: 'thinking-turn',
+        conversation_id: convA.id,
+        content: 'Thinking continues.',
+      },
+    ]);
+
+    useConversationStore.getState().dismissThinkingBubble('thinking-turn');
+    env.emitEvent('agent-stream-delta', {
+      conversation_id: convA.id,
+      message_id: 'thinking-turn',
+      content_delta: '',
+      reasoning_delta: ' Resumed.',
+    });
+    await delay(75);
+    assert.deepEqual(useConversationStore.getState().thinkingBubbles, [
+      {
+        id: 'thinking-turn',
+        conversation_id: convA.id,
+        content: ' Resumed.',
+      },
+    ]);
+
+    useConversationStore.getState().setActiveConversation(convB.id);
+    assert.deepEqual(useConversationStore.getState().thinkingBubbles, []);
     cleanup();
   });
 
@@ -367,6 +535,21 @@ describe('conversationStore', () => {
       conversations: [conv],
       activeConversationId: 'conv-regen',
       activeConversation: conv,
+      pendingQuestions: [
+        {
+          question_id: 'q-9',
+          conversation_id: 'conv-regen',
+          questions: [{ question: 'Continue?', options: ['yes', 'no'] }],
+        },
+      ],
+      pendingApprovals: [
+        {
+          approval_id: 'app-9',
+          conversation_id: 'conv-regen',
+          command: 'npm test',
+          summary: 'Run tests',
+        },
+      ],
     });
 
     env.setReject('answer_question', 'question timeout');

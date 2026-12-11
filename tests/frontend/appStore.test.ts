@@ -4,7 +4,12 @@ import { createMockTauriEnv } from './mock_tauri.ts';
 
 const env = createMockTauriEnv();
 const { useAppStore } = await import('../../src/stores/appStore.ts');
-const { DEFAULT_APP_CONFIG } = await import('../../src/types/config.ts');
+const {
+  DEFAULT_APP_CONFIG,
+  DEFAULT_MAX_ITERATIONS,
+  MAX_AGENT_ITERATIONS,
+  normalizeMaxIterations,
+} = await import('../../src/types/config.ts');
 
 describe('appStore', () => {
   beforeEach(() => {
@@ -13,6 +18,7 @@ describe('appStore', () => {
       theme: 'dark',
       composerDraft: '',
       config: structuredClone(DEFAULT_APP_CONFIG),
+      configReloadRequired: false,
       providers: [],
       activeProviderId: null,
       models: [],
@@ -35,6 +41,33 @@ describe('appStore', () => {
     assert.equal(providers.length, 0);
     assert.equal(config.llm.default_model, null);
     assert.equal(config.ui.display_name, 'User');
+  });
+
+  it('uses the aligned Max Iterations default and enforces the 1–1000 range', () => {
+    assert.equal(DEFAULT_APP_CONFIG.agent.max_iterations, DEFAULT_MAX_ITERATIONS);
+    assert.equal(DEFAULT_MAX_ITERATIONS, 50);
+    assert.equal(normalizeMaxIterations(0), 1);
+    assert.equal(normalizeMaxIterations(-10), 1);
+    assert.equal(normalizeMaxIterations(200), 200);
+    assert.equal(normalizeMaxIterations(1000), MAX_AGENT_ITERATIONS);
+    assert.equal(normalizeMaxIterations(1001), MAX_AGENT_ITERATIONS);
+    assert.equal(normalizeMaxIterations(Number.NaN), DEFAULT_MAX_ITERATIONS);
+  });
+
+  it('blocks stale settings saves after an external config change until reload', async () => {
+    env.setHandler('set_config', () => null);
+    useAppStore.setState({ configReloadRequired: true });
+
+    const saved = await useAppStore.getState().saveConfig({
+      ui: { theme: 'light' },
+    });
+
+    assert.equal(saved, false);
+    assert.equal(
+      env.invocations.some((invocation) => invocation.cmd === 'set_config'),
+      false
+    );
+    assert.match(useAppStore.getState().lastError || '', /Reload Settings/);
   });
 
   it('applies dark, light, and system themes to documentElement and persists config', async () => {
