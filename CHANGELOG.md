@@ -27,6 +27,10 @@ tasks. Agent-opened terminals no longer switch the user's active conversation.
 
 ### Fixed
 
+- Long conversations now auto-compact before the inherited provider context
+  limit: the agent works within 80% of the reported window or 262,144-token
+  fallback, reserving the remainder for responses, pending tool output, and
+  estimate drift.
 - Agent-opened terminals activate the returned terminal in the Aux Pane without
   switching the active chat. Terminal tabs stay with their owning
   conversations, exited sessions leave active lists, and optional commands wait
@@ -41,6 +45,9 @@ tasks. Agent-opened terminals no longer switch the user's active conversation.
 
 ### Changed
 
+- The context gauge and Settings now show the 80% working cap used by
+  auto-compaction, not the raw inherited provider limit. Explicit Context Length
+  remains unchanged.
 - Max Iterations now supports 1–1000, honors the configured value in goal mode,
   and defaults consistently to 50. Three consecutive empty responses with no
   tool calls stop with a clear stall message.
@@ -53,7 +60,8 @@ tasks. Agent-opened terminals no longer switch the user's active conversation.
 - Existing configuration files remain readable. The new UI preferences receive
   defaults when absent; Max Iterations is clamped to 1–1000.
 - Inherited context continues to use an 80% working cap, with the remaining
-  20% reserved. Explicit Context Length remains literal.
+  20% reserved. This is a fixed fraction rather than a Max Tokens-aware reserve,
+  so a very high output limit can consume some of it.
 
 ### Known issues
 
@@ -63,8 +71,8 @@ tasks. Agent-opened terminals no longer switch the user's active conversation.
   v0.1.17.
 - Approval keybinds were covered by automated tests but were not manually
   exercised because no command approval prompt arose during the retest.
-- The inherited-context 20% headroom is a fixed fraction, not a computed
-  reserve for Max Tokens; very large Max Tokens can consume part of it.
+- The context-headroom change was verified by tests and builds; a long run
+  against a real provider was not exercised for this change.
 
 ## [0.1.17] - 2026-12-11
 
