@@ -300,4 +300,64 @@ describe('appStore', () => {
     await useAppStore.getState().deleteProject(created!.id);
     assert.equal((useAppStore.getState().config.workspace.projects || []).length, 0);
   });
+
+  it('drops a stale command approval override when the preset leaves Always Ask', async () => {
+    let savedConfig = structuredClone(DEFAULT_APP_CONFIG);
+    env.setHandler('set_config', (args) => {
+      savedConfig = structuredClone(args.config);
+      return null;
+    });
+    env.setHandler('get_config', () => savedConfig);
+
+    useAppStore.setState({
+      config: {
+        ...structuredClone(DEFAULT_APP_CONFIG),
+        workspace: {
+          ...structuredClone(DEFAULT_APP_CONFIG.workspace),
+          projects: [
+            {
+              id: 'proj-stale',
+              name: 'Stale Override',
+              description: null,
+              folders: [{ path: '/workspace/stale', name: 'stale' }],
+              settings: {
+                permission_preset: 'always_ask',
+                default_worktree_mode: 'local',
+                system_prompt: null,
+                require_command_approval: true,
+                allowed_paths: [],
+              },
+              created_at: '2026-01-01T00:00:00Z',
+              updated_at: '2026-01-01T00:00:00Z',
+            },
+          ],
+        },
+      },
+    });
+
+    // Always Ask keeps the override, since that preset is what reads it.
+    await useAppStore
+      .getState()
+      .updateProject('proj-stale', { settings: { permission_preset: 'always_ask' } });
+    assert.equal(
+      (useAppStore.getState().config.workspace.projects || [])[0]?.settings
+        .require_command_approval,
+      true
+    );
+
+    // Moving off Always Ask must clear it, otherwise config.toml keeps claiming a
+    // rule the agent never applies.
+    await useAppStore
+      .getState()
+      .updateProject('proj-stale', { settings: { permission_preset: 'inherit_global' } });
+    const afterPresetChange = (useAppStore.getState().config.workspace.projects || [])[0];
+    assert.equal(afterPresetChange?.settings.permission_preset, 'inherit_global');
+    assert.equal(afterPresetChange?.settings.require_command_approval, null);
+
+    // A patch that does not touch settings still clears the stale override.
+    await useAppStore.getState().updateProject('proj-stale', { name: 'Renamed' });
+    const afterRename = (useAppStore.getState().config.workspace.projects || [])[0];
+    assert.equal(afterRename?.name, 'Renamed');
+    assert.equal(afterRename?.settings.require_command_approval, null);
+  });
 });

@@ -753,6 +753,7 @@ impl AgentEngine {
             inner: self.inner.clone(),
         };
         tokio::spawn(async move {
+            restore_scheduled_one_shots(&engine).await;
             let mut last_fired: HashMap<String, String> = HashMap::new();
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
             loop {
@@ -803,26 +804,346 @@ impl AgentEngine {
 fn spawn_delayed_agent_task(
     inner: AgentEngineInner,
     secs: u64,
-    conversation_id: String,
+    conversation_id: Option<String>,
+    project_id: Option<String>,
     prompt: String,
+    task_id: String,
 ) {
     let engine_clone = AgentEngine { inner };
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(secs.max(1))).await;
-        let _ = engine_clone
+        let fired_at = Utc::now().to_rfc3339();
+        let mut task_fired = false;
+        if let Err(error) = engine_clone
+            .inner
+            .config
+            .update(|config| {
+                task_fired = mark_one_shot_task_fired(config, &task_id, &fired_at);
+            })
+            .await
+        {
+            tracing::error!(
+                task_id = %task_id,
+                error = %error,
+                "Failed to persist scheduled task firing"
+            );
+        }
+        if task_fired {
+            if let Some(handle) = engine_clone.inner.app_handle.read().await.as_ref() {
+                if let Err(error) = handle.emit(
+                    "scheduled-task-updated",
+                    serde_json::json!({ "task_id": task_id, "fired_at": fired_at }),
+                ) {
+                    tracing::warn!(
+                        task_id = %task_id,
+                        error = %error,
+                        "Failed to notify the UI about a fired scheduled task"
+                    );
+                }
+            }
+        }
+        if !task_fired {
+            return;
+        }
+        if let Err(error) = engine_clone
             .start_agent_task(StartAgentTaskRequest {
-                conversation_id: Some(conversation_id),
+                conversation_id,
                 prompt: format!("[Scheduled Timer Fired] {}", prompt),
                 images: vec![],
                 system_prompt: None,
                 provider_id: None,
                 model: None,
                 workspace_path: None,
-                project_id: None,
+                project_id,
                 worktree_mode: None,
             })
-            .await;
+            .await
+        {
+            tracing::error!(
+                task_id = %task_id,
+                error = %error,
+                "Scheduled one-shot task failed to start"
+            );
+        }
     });
+}
+
+fn mark_one_shot_task_fired(
+    config: &mut crate::config::AppConfig,
+    task_id: &str,
+    fired_at: &str,
+) -> bool {
+    let Some(task) = config
+        .workspace
+        .scheduled_tasks
+        .iter_mut()
+        .find(|task| task.id == task_id)
+    else {
+        return false;
+    };
+    if !task.enabled
+        || task.cron_expression.is_some()
+        || task.duration_seconds.is_none()
+        || task.fired_at.is_some()
+        || task.expired_at.is_some()
+    {
+        return false;
+    }
+
+    task.enabled = false;
+    task.fired_at = Some(fired_at.to_string());
+    true
+}
+
+fn mark_one_shot_task_expired(
+    task: &mut crate::config::ScheduledTaskConfig,
+    expired_at: &str,
+) -> bool {
+    if !task.enabled
+        || task.cron_expression.is_some()
+        || task.duration_seconds.is_none()
+        || task.conversation_id.is_some()
+        || task.fired_at.is_some()
+        || task.expired_at.is_some()
+    {
+        return false;
+    }
+
+    task.enabled = false;
+    task.expired_at = Some(expired_at.to_string());
+    true
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ScheduledTaskRestorePlan {
+    Resume { delay_seconds: u64 },
+    Expire,
+}
+
+fn scheduled_task_restore_plan(
+    task: &crate::config::ScheduledTaskConfig,
+    now: &DateTime<Utc>,
+) -> std::result::Result<Option<ScheduledTaskRestorePlan>, String> {
+    if !task.enabled
+        || task.cron_expression.is_some()
+        || task.duration_seconds.is_none()
+        || task.fired_at.is_some()
+        || task.expired_at.is_some()
+    {
+        return Ok(None);
+    }
+
+    let Some(duration_seconds) = task.duration_seconds else {
+        return Ok(None);
+    };
+    let created_at = DateTime::parse_from_rfc3339(&task.created_at)
+        .map_err(|error| error.to_string())?
+        .with_timezone(&Utc);
+    let duration = chrono::Duration::from_std(std::time::Duration::from_secs(duration_seconds))
+        .map_err(|error| error.to_string())?;
+    let deadline = created_at
+        .checked_add_signed(duration)
+        .ok_or_else(|| "Scheduled task deadline is out of range".to_string())?;
+
+    if task.conversation_id.is_none() && deadline <= now.clone() {
+        return Ok(Some(ScheduledTaskRestorePlan::Expire));
+    }
+
+    let remaining = deadline
+        .signed_duration_since(now.clone())
+        .to_std()
+        .unwrap_or_else(|_| std::time::Duration::from_secs(1));
+    let delay_seconds = remaining
+        .as_secs()
+        .saturating_add(u64::from(remaining.subsec_nanos() > 0))
+        .max(1);
+    Ok(Some(ScheduledTaskRestorePlan::Resume { delay_seconds }))
+}
+
+async fn restore_scheduled_one_shots(engine: &AgentEngine) {
+    let config = engine.inner.config.get().await;
+    let now = Utc::now();
+    let mut overdue_legacy_ids = Vec::new();
+    let mut timers = Vec::new();
+
+    for task in config.workspace.scheduled_tasks {
+        match scheduled_task_restore_plan(&task, &now) {
+            Ok(Some(ScheduledTaskRestorePlan::Resume { delay_seconds })) => {
+                timers.push((task, delay_seconds));
+            }
+            Ok(Some(ScheduledTaskRestorePlan::Expire)) => overdue_legacy_ids.push(task.id),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    task_id = %task.id,
+                    error = %error,
+                    "Cannot restore scheduled task"
+                );
+            }
+        }
+    }
+
+    if !overdue_legacy_ids.is_empty() {
+        let expired_at = now.to_rfc3339();
+        let mut updated_ids = Vec::new();
+        let ids = overdue_legacy_ids.clone();
+        if let Err(error) = engine
+            .inner
+            .config
+            .update(|config| {
+                for task in &mut config.workspace.scheduled_tasks {
+                    if ids.iter().any(|id| id == &task.id)
+                        && mark_one_shot_task_expired(task, &expired_at)
+                    {
+                        updated_ids.push(task.id.clone());
+                    }
+                }
+            })
+            .await
+        {
+            tracing::error!(
+                error = %error,
+                "Failed to persist expiration of legacy scheduled tasks"
+            );
+        }
+        if !updated_ids.is_empty() {
+            if let Some(handle) = engine.inner.app_handle.read().await.as_ref() {
+                if let Err(error) = handle.emit(
+                    "scheduled-task-updated",
+                    serde_json::json!({
+                        "task_ids": updated_ids,
+                        "expired_at": expired_at,
+                    }),
+                ) {
+                    tracing::warn!(
+                        error = %error,
+                        "Failed to notify the UI about expired scheduled tasks"
+                    );
+                }
+            }
+        }
+    }
+
+    for (task, seconds) in timers {
+        spawn_delayed_agent_task(
+            engine.inner.clone(),
+            seconds,
+            task.conversation_id,
+            task.project_id,
+            task.prompt,
+            task.id,
+        );
+    }
+}
+
+fn path_is_within_scope(path: &str, scope: &str) -> bool {
+    !scope.is_empty() && std::path::Path::new(path).starts_with(scope)
+}
+
+fn project_path_is_in_scope(
+    project: &crate::config::ProjectConfig,
+    workspace_path: Option<&str>,
+    worktree_paths: &[String],
+) -> bool {
+    let Some(workspace_path) = workspace_path else {
+        return false;
+    };
+    project
+        .folders
+        .iter()
+        .any(|folder| path_is_within_scope(workspace_path, &folder.path))
+        || worktree_paths
+            .iter()
+            .any(|worktree| path_is_within_scope(workspace_path, worktree))
+        || project
+            .settings
+            .allowed_paths
+            .iter()
+            .any(|allowed_path| path_is_within_scope(workspace_path, allowed_path))
+}
+
+/// Why a command needed the user's approval, and which setting produced it.
+///
+/// The permission pipeline has three layers (global require/allowlist, project
+/// preset, project scope) and only one of them can actually be the reason a
+/// command was gated. Returning that reason lets the denial message name the
+/// rule that fired instead of forcing the reader to guess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ApprovalRule {
+    /// No project is bound to this conversation, so the global setting decides.
+    GlobalRequireApproval,
+    /// The project preset is `always_ask`.
+    ProjectPresetAlwaysAsk,
+    /// The project preset is `default` and the command ran outside project scope.
+    ProjectPresetOutOfScope,
+    /// The project preset is `auto` and the command matched a dangerous pattern.
+    ProjectPresetDangerousPattern(&'static str),
+}
+
+impl ApprovalRule {
+    fn describe(&self) -> String {
+        match self {
+            ApprovalRule::GlobalRequireApproval => {
+                "global require_command_approval is enabled".to_string()
+            }
+            ApprovalRule::ProjectPresetAlwaysAsk => {
+                "project permission preset is 'always_ask'".to_string()
+            }
+            ApprovalRule::ProjectPresetOutOfScope => {
+                "project permission preset is 'default' and the command is outside the project folders"
+                    .to_string()
+            }
+            ApprovalRule::ProjectPresetDangerousPattern(pattern) => format!(
+                "project permission preset is 'auto' and the command matches the dangerous pattern '{}'",
+                pattern
+            ),
+        }
+    }
+}
+
+const APPROVAL_TIMEOUT_SECS: u64 = 120;
+
+fn project_command_needs_approval(
+    cmd_line: &str,
+    workspace_path: Option<&str>,
+    worktree_paths: &[String],
+    project: Option<&crate::config::ProjectConfig>,
+    global_needs_approval: bool,
+) -> Option<ApprovalRule> {
+    let Some(project) = project else {
+        return global_needs_approval.then_some(ApprovalRule::GlobalRequireApproval);
+    };
+
+    match project.settings.permission_preset {
+        crate::config::ProjectPermissionPreset::InheritGlobal => {
+            global_needs_approval.then_some(ApprovalRule::GlobalRequireApproval)
+        }
+        crate::config::ProjectPermissionPreset::AlwaysAsk => {
+            Some(ApprovalRule::ProjectPresetAlwaysAsk)
+        }
+        crate::config::ProjectPermissionPreset::Default => {
+            if project_path_is_in_scope(project, workspace_path, worktree_paths) {
+                None
+            } else {
+                Some(ApprovalRule::ProjectPresetOutOfScope)
+            }
+        }
+        crate::config::ProjectPermissionPreset::Auto => {
+            let lower = cmd_line.to_lowercase();
+            const DANGEROUS_PATTERNS: [&str; 5] = [
+                "rm -rf",
+                "mkfs",
+                "dd if=",
+                "sudo ",
+                "chmod -r 777",
+            ];
+            DANGEROUS_PATTERNS
+                .iter()
+                .copied()
+                .find(|pattern| lower.contains(pattern))
+                .map(ApprovalRule::ProjectPresetDangerousPattern)
+        }
+    }
 }
 
 fn cron_field_matches(field: &str, value: u32) -> bool {
@@ -1611,12 +1932,12 @@ impl AgentEngineInner {
                 ),
                 Self::tool_def(
                     "write_terminal",
-                    "Send raw input to a terminal owned by this conversation exactly as provided. No newline is appended. Use escape sequences such as \\u001b[A for Up and \\u0003 for Ctrl-C. This is a write operation; provide Data up to 16000 bytes.",
+                    "Send raw input to a terminal owned by this conversation. Decode \\uXXXX Unicode escapes and \\e, \\r, \\n, and \\t; unknown escapes remain literal. No newline is appended. The decoded UTF-8 input is limited to 16000 bytes.",
                     serde_json::json!({
                         "type": "object",
                         "properties": {
                             "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the UI-focused terminal for this conversation." },
-                            "Data": { "type": "string", "maxLength": 16000, "description": "Exact text or control-key sequence to send; no newline is added." }
+                            "Data": { "type": "string", "description": "Text or documented escape notation for control keys; at most 16000 UTF-8 bytes after decoding." }
                         },
                         "required": ["Data"]
                     }),
@@ -2788,65 +3109,38 @@ impl AgentEngineInner {
                     return format!("Command blocked by security denylist: {}", cmd_line);
                 }
 
-                // Determine if approval is needed first
-                let mut needs_approval = {
+                let global_needs_approval = {
                     let is_allowlisted = agent_cfg
                         .command_allowlist
                         .iter()
                         .any(|pat| !pat.is_empty() && lower_cmd.contains(&pat.to_lowercase()));
-                    if is_allowlisted {
-                        false
-                    } else {
-                        agent_cfg.require_command_approval
-                    }
+                    !is_allowlisted && agent_cfg.require_command_approval
                 };
-                if let Some(conv) = self.conversations.read().await.get(conversation_id).cloned() {
-                    if let Some(project) = self.resolve_conversation_project(&conv).await {
-                        match project.settings.permission_preset {
-                            crate::config::ProjectPermissionPreset::InheritGlobal => {
-                                needs_approval = project
-                                    .settings
-                                    .require_command_approval
-                                    .unwrap_or(agent_cfg.require_command_approval);
-                            }
-                            crate::config::ProjectPermissionPreset::AlwaysAsk => {
-                                needs_approval = true;
-                            }
-                            crate::config::ProjectPermissionPreset::Default => {
-                                let cwd = workspace_path.unwrap_or("");
-                                let in_project_scope = project
-                                    .folders
-                                    .iter()
-                                    .any(|f| !f.path.is_empty() && cwd.starts_with(&f.path))
-                                    || conv
-                                        .worktree_paths
-                                        .iter()
-                                        .any(|w| !w.is_empty() && cwd.starts_with(w))
-                                    || project
-                                        .settings
-                                        .allowed_paths
-                                        .iter()
-                                        .any(|a| !a.is_empty() && cwd.starts_with(a));
-                                needs_approval = !in_project_scope
-                                    || project.settings.require_command_approval.unwrap_or(false);
-                            }
-                            crate::config::ProjectPermissionPreset::Auto => {
-                                let lower = cmd_line.to_lowercase();
-                                let is_risky = lower.contains("rm -rf")
-                                    || lower.contains("mkfs")
-                                    || lower.contains("dd if=")
-                                    || lower.contains("sudo ")
-                                    || lower.contains("chmod -r 777");
-                                needs_approval = is_risky
-                                    || project.settings.require_command_approval.unwrap_or(false);
-                            }
-                        }
-                    }
-                }
+                let conversation = self
+                    .conversations
+                    .read()
+                    .await
+                    .get(conversation_id)
+                    .cloned();
+                let project = match conversation.as_ref() {
+                    Some(conversation) => self.resolve_conversation_project(conversation).await,
+                    None => None,
+                };
+                let worktree_paths = conversation
+                    .as_ref()
+                    .map(|conversation| conversation.worktree_paths.as_slice())
+                    .unwrap_or(&[]);
+                let needs_approval = project_command_needs_approval(
+                    cmd_line,
+                    workspace_path,
+                    worktree_paths,
+                    project.as_ref(),
+                    global_needs_approval,
+                );
 
                 // If approval is needed, ask the user first - this allows sandbox bypass on approval
                 let mut user_approved = false;
-                if needs_approval {
+                if let Some(rule) = needs_approval {
                     let approval_id = Uuid::new_v4().to_string();
                     let (tx, rx) = oneshot::channel();
                     self.pending_approvals.lock().await.insert(approval_id.clone(), tx);
@@ -2861,13 +3155,31 @@ impl AgentEngineInner {
                             }),
                         );
                     }
-                    let approved = tokio::time::timeout(std::time::Duration::from_secs(120), rx)
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or(false);
+                    // Distinguish "the user said no" from "nobody answered in time".
+                    // Both previously collapsed into one message, which made a denied
+                    // command indistinguishable from an unattended one.
+                    let decision =
+                        tokio::time::timeout(std::time::Duration::from_secs(APPROVAL_TIMEOUT_SECS), rx)
+                            .await;
+                    let approved = matches!(decision, Ok(Ok(true)));
                     if !approved {
-                        return "Command denied by user or timed out.".to_string();
+                        let outcome = match decision {
+                            Ok(Ok(true)) => "approved".to_string(),
+                            Ok(Ok(false)) => "the user rejected it".to_string(),
+                            Ok(Err(_)) => {
+                                "the approval request was dropped before a decision".to_string()
+                            }
+                            Err(_) => format!(
+                                "it was not answered within {} seconds",
+                                APPROVAL_TIMEOUT_SECS
+                            ),
+                        };
+                        return format!(
+                            "Command not run: {} ({}). Command: {}",
+                            outcome,
+                            rule.describe(),
+                            cmd_line
+                        );
                     }
                     user_approved = true;
                 }
@@ -2876,39 +3188,25 @@ impl AgentEngineInner {
                 if agent_cfg.sandbox_enabled && !user_approved {
                     let in_scope = match workspace_path {
                         Some(w) => {
-                            let conv_opt = self
-                                .conversations
-                                .read()
-                                .await
-                                .get(conversation_id)
-                                .cloned();
-                            let conv_in_scope = conv_opt.as_ref().is_some_and(|c| {
+                            let conv_in_scope = conversation.as_ref().is_some_and(|c| {
                                 c.workspace_path
                                     .as_deref()
-                                    .map(|ws| w.starts_with(ws))
+                                    .map(|ws| path_is_within_scope(w, ws))
                                     .unwrap_or(false)
                                     || c.worktree_paths
                                         .iter()
-                                        .any(|wt| !wt.is_empty() && w.starts_with(wt))
+                                        .any(|wt| path_is_within_scope(w, wt))
                             });
-                            match conv_opt {
-                                Some(conv) => match self
-                                    .resolve_conversation_project(&conv)
-                                    .await
-                                {
-                                    Some(project) => project
-                                        .folders
-                                        .iter()
-                                        .any(|f| !f.path.is_empty() && w.starts_with(&f.path))
-                                        || project
-                                            .settings
-                                            .allowed_paths
-                                            .iter()
-                                            .any(|a| !a.is_empty() && w.starts_with(a)),
-                                    None => conv_in_scope,
-                                },
-                                None => conv_in_scope,
-                            }
+                            project
+                                .as_ref()
+                                .map(|project| {
+                                    project.folders.iter().any(|folder| {
+                                        path_is_within_scope(w, &folder.path)
+                                    }) || project.settings.allowed_paths.iter().any(
+                                        |allowed_path| path_is_within_scope(w, allowed_path),
+                                    )
+                                })
+                                .unwrap_or(conv_in_scope)
                         }
                         None => false,
                     };
@@ -2923,74 +3221,6 @@ impl AgentEngineInner {
                         );
                     }
                 }
-                if let Some(conv) = self.conversations.read().await.get(conversation_id).cloned() {
-                    if let Some(project) = self.resolve_conversation_project(&conv).await {
-                        match project.settings.permission_preset {
-                            crate::config::ProjectPermissionPreset::InheritGlobal => {
-                                needs_approval = project
-                                    .settings
-                                    .require_command_approval
-                                    .unwrap_or(agent_cfg.require_command_approval);
-                            }
-                            crate::config::ProjectPermissionPreset::AlwaysAsk => {
-                                needs_approval = true;
-                            }
-                            crate::config::ProjectPermissionPreset::Default => {
-                                let cwd = workspace_path.unwrap_or("");
-                                let in_project_scope = project
-                                    .folders
-                                    .iter()
-                                    .any(|f| !f.path.is_empty() && cwd.starts_with(&f.path))
-                                    || conv
-                                        .worktree_paths
-                                        .iter()
-                                        .any(|w| !w.is_empty() && cwd.starts_with(w))
-                                    || project
-                                        .settings
-                                        .allowed_paths
-                                        .iter()
-                                        .any(|a| !a.is_empty() && cwd.starts_with(a));
-                                needs_approval = !in_project_scope
-                                    || project.settings.require_command_approval.unwrap_or(false);
-                            }
-                            crate::config::ProjectPermissionPreset::Auto => {
-                                let lower = cmd_line.to_lowercase();
-                                let is_risky = lower.contains("rm -rf")
-                                    || lower.contains("mkfs")
-                                    || lower.contains("dd if=")
-                                    || lower.contains("sudo ")
-                                    || lower.contains("chmod -r 777");
-                                needs_approval = is_risky
-                                    || project.settings.require_command_approval.unwrap_or(false);
-                            }
-                        }
-                    }
-                }
-                if needs_approval {
-                    let approval_id = Uuid::new_v4().to_string();
-                    let (tx, rx) = oneshot::channel();
-                    self.pending_approvals.lock().await.insert(approval_id.clone(), tx);
-                    if let Some(handle) = self.app_handle.read().await.as_ref() {
-                        let _ = handle.emit(
-                            "agent-command-approval",
-                            serde_json::json!({
-                                "approval_id": approval_id,
-                                "conversation_id": conversation_id,
-                                "command": cmd_line,
-                                "summary": summary,
-                            }),
-                        );
-                    }
-                    let approved = tokio::time::timeout(std::time::Duration::from_secs(120), rx)
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .unwrap_or(false);
-                    if !approved {
-                        return "Command denied by user or timed out.".to_string();
-                    }
-                }
-
                 let out = self
                     .run_shell_command(conversation_id, cmd_line, workspace_path, wait_ms, is_daemon, task_id)
                     .await;
@@ -3015,9 +3245,6 @@ impl AgentEngineInner {
                     Some(serde_json::Value::String(value)) => value,
                     _ => return "Error: Data must be a string.".to_string(),
                 };
-                if data.len() > 16_000 {
-                    return "Error: Data cannot exceed 16000 UTF-8 bytes.".to_string();
-                }
                 let result = self
                     .terminal_manager
                     .write_terminal_for_conversation(conversation_id, terminal_id, data)
@@ -3428,29 +3655,60 @@ impl AgentEngineInner {
                 out
             }
             "schedule" => {
-                let prompt = args.get("Prompt").and_then(|v| v.as_str()).unwrap_or("");
-                let cron_expr = args.get("CronExpression").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let prompt = args
+                    .get("Prompt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if prompt.is_empty() {
+                    return "Scheduled task prompt cannot be empty.".to_string();
+                }
+                let cron_expr = args
+                    .get("CronExpression")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
                 let dur_secs = args.get("DurationSeconds").and_then(|v| v.as_u64());
+                if cron_expr.is_some() == dur_secs.is_some() {
+                    return "Provide exactly one of CronExpression or DurationSeconds.".to_string();
+                }
                 let sched_id = format!("sched-{}", &Uuid::new_v4().simple().to_string()[..8]);
-                let mut full_cfg = self.config.get().await;
-                let proj_id = full_cfg.workspace.active_project_id.clone();
-                full_cfg.workspace.scheduled_tasks.push(crate::config::ScheduledTaskConfig {
-                    id: sched_id.clone(),
-                    name: prompt.chars().take(36).collect(),
-                    prompt: prompt.to_string(),
-                    cron_expression: cron_expr.clone(),
-                    duration_seconds: dur_secs,
-                    project_id: proj_id,
-                    enabled: true,
-                    created_at: Utc::now().to_rfc3339(),
-                });
-                let _ = self.config.set(full_cfg).await;
+                let created_at = Utc::now().to_rfc3339();
+                let mut project_id = None;
+                if let Err(error) =
+                    self.config
+                        .update(|config| {
+                            project_id = config.workspace.active_project_id.clone();
+                            config.workspace.scheduled_tasks.push(
+                                crate::config::ScheduledTaskConfig {
+                                    id: sched_id.clone(),
+                                    name: prompt.clone(),
+                                    prompt: prompt.clone(),
+                                    cron_expression: cron_expr.clone(),
+                                    duration_seconds: dur_secs,
+                                    project_id: project_id.clone(),
+                                    conversation_id: Some(conversation_id.to_string()),
+                                    enabled: true,
+                                    created_at,
+                                    fired_at: None,
+                                    expired_at: None,
+                                },
+                            );
+                        })
+                        .await
+                {
+                    return format!("Failed to save scheduled task: {error:#}");
+                }
                 if let Some(secs) = dur_secs {
                     spawn_delayed_agent_task(
                         self.clone(),
                         secs,
-                        conversation_id.to_string(),
-                        prompt.to_string(),
+                        Some(conversation_id.to_string()),
+                        project_id,
+                        prompt.clone(),
+                        sched_id.clone(),
                     );
                 }
                 format!(
@@ -4278,6 +4536,312 @@ mod tests {
             AgentEngineInner::effective_context_length(Some(262144), &config),
             8192
         );
+    }
+
+    #[test]
+    fn project_permission_presets_ignore_stale_overrides_and_follow_scope() {
+        use crate::config::{
+            ProjectConfig, ProjectFolder, ProjectPermissionPreset, ProjectSettings,
+        };
+
+        let project_with = |preset, approval| ProjectConfig {
+            folders: vec![ProjectFolder {
+                path: "/workspace/project".to_string(),
+                ..Default::default()
+            }],
+            settings: ProjectSettings {
+                permission_preset: preset,
+                require_command_approval: approval,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let no_worktrees = Vec::new();
+
+        // InheritGlobal follows the global flag and ignores the stored project
+        // override in both directions.
+        let inherited = project_with(ProjectPermissionPreset::InheritGlobal, Some(true));
+        assert_eq!(
+            project_command_needs_approval(
+                "echo ok",
+                Some("/workspace/project"),
+                &no_worktrees,
+                Some(&inherited),
+                false,
+            ),
+            None
+        );
+        let inherited = project_with(ProjectPermissionPreset::InheritGlobal, Some(false));
+        assert_eq!(
+            project_command_needs_approval(
+                "echo ok",
+                Some("/workspace/project"),
+                &no_worktrees,
+                Some(&inherited),
+                true,
+            ),
+            Some(ApprovalRule::GlobalRequireApproval)
+        );
+
+        // With no project bound, the global flag decides on its own.
+        assert_eq!(
+            project_command_needs_approval("echo ok", Some("/workspace/project"), &no_worktrees, None, true),
+            Some(ApprovalRule::GlobalRequireApproval)
+        );
+        assert_eq!(
+            project_command_needs_approval("echo ok", Some("/workspace/project"), &no_worktrees, None, false),
+            None
+        );
+
+        // Default preset asks only when the command leaves project scope.
+        let default = project_with(ProjectPermissionPreset::Default, Some(true));
+        assert_eq!(
+            project_command_needs_approval(
+                "echo ok",
+                Some("/workspace/project/src"),
+                &no_worktrees,
+                Some(&default),
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            project_command_needs_approval(
+                "echo ok",
+                Some("/workspace/project-neighbor"),
+                &no_worktrees,
+                Some(&default),
+                false,
+            ),
+            Some(ApprovalRule::ProjectPresetOutOfScope)
+        );
+
+        // Auto preset asks only for the dangerous patterns, and reports which one.
+        let auto = project_with(ProjectPermissionPreset::Auto, Some(true));
+        assert_eq!(
+            project_command_needs_approval(
+                "echo ok",
+                Some("/workspace/project"),
+                &no_worktrees,
+                Some(&auto),
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            project_command_needs_approval(
+                "sudo rm -rf /tmp/example",
+                Some("/workspace/project"),
+                &no_worktrees,
+                Some(&auto),
+                false,
+            ),
+            Some(ApprovalRule::ProjectPresetDangerousPattern("rm -rf"))
+        );
+
+        let always_ask = project_with(ProjectPermissionPreset::AlwaysAsk, None);
+        assert_eq!(
+            project_command_needs_approval(
+                "echo ok",
+                Some("/workspace/project"),
+                &no_worktrees,
+                Some(&always_ask),
+                false,
+            ),
+            Some(ApprovalRule::ProjectPresetAlwaysAsk)
+        );
+    }
+
+    #[test]
+    fn each_approval_rule_names_the_setting_that_gated_the_command() {
+        assert_eq!(
+            ApprovalRule::GlobalRequireApproval.describe(),
+            "global require_command_approval is enabled"
+        );
+        assert_eq!(
+            ApprovalRule::ProjectPresetAlwaysAsk.describe(),
+            "project permission preset is 'always_ask'"
+        );
+        assert!(ApprovalRule::ProjectPresetOutOfScope
+            .describe()
+            .contains("outside the project folders"));
+        assert!(ApprovalRule::ProjectPresetDangerousPattern("sudo ")
+            .describe()
+            .contains("sudo "));
+    }
+
+    #[test]
+    fn a_denied_command_says_who_decided_and_what_was_rejected() {
+        // The old message collapsed a rejection and a timeout into one string and
+        // never named the rule, so a denied command was indistinguishable from an
+        // unattended one.
+        let format_denial = |outcome: &str, rule: ApprovalRule, cmd: &str| {
+            format!("Command not run: {} ({}). Command: {}", outcome, rule.describe(), cmd)
+        };
+
+        let rejected = format_denial(
+            "the user rejected it",
+            ApprovalRule::GlobalRequireApproval,
+            "rm -rf /tmp/example",
+        );
+        assert!(rejected.contains("the user rejected it"));
+        assert!(rejected.contains("global require_command_approval is enabled"));
+        assert!(rejected.contains("rm -rf /tmp/example"));
+
+        let timed_out = format_denial(
+            &format!("it was not answered within {} seconds", APPROVAL_TIMEOUT_SECS),
+            ApprovalRule::ProjectPresetDangerousPattern("sudo "),
+            "sudo systemctl restart app",
+        );
+        assert!(timed_out.contains("not answered within 120 seconds"));
+        assert!(timed_out.contains("sudo "));
+        assert!(timed_out.contains("sudo systemctl restart app"));
+    }
+
+    #[test]
+    fn firing_a_one_shot_task_disables_it_and_records_the_fire_time() {
+        let mut config = crate::config::AppConfig::default();
+        config
+            .workspace
+            .scheduled_tasks
+            .push(crate::config::ScheduledTaskConfig {
+                id: "timer-1".to_string(),
+                name: "Run the checks".to_string(),
+                prompt: "Run the checks".to_string(),
+                cron_expression: None,
+                duration_seconds: Some(420),
+                project_id: None,
+                conversation_id: None,
+                enabled: true,
+                created_at: "2026-12-11T12:00:00Z".to_string(),
+                fired_at: None,
+                expired_at: None,
+            });
+
+        assert!(mark_one_shot_task_fired(
+            &mut config,
+            "timer-1",
+            "2026-12-11T12:07:00Z",
+        ));
+        let task = &config.workspace.scheduled_tasks[0];
+        assert!(!task.enabled);
+        assert_eq!(task.fired_at.as_deref(), Some("2026-12-11T12:07:00Z"));
+        assert!(!mark_one_shot_task_fired(
+            &mut config,
+            "timer-1",
+            "2026-12-11T12:08:00Z",
+        ));
+    }
+
+    #[test]
+    fn expiring_a_legacy_one_shot_disables_it_without_claiming_it_fired() {
+        let mut task = crate::config::ScheduledTaskConfig {
+            id: "legacy-timer".to_string(),
+            name: "Old timer".to_string(),
+            prompt: "Old timer".to_string(),
+            cron_expression: None,
+            duration_seconds: Some(420),
+            project_id: None,
+            conversation_id: None,
+            enabled: true,
+            created_at: "2026-12-10T12:00:00Z".to_string(),
+            fired_at: None,
+            expired_at: None,
+        };
+
+        assert!(mark_one_shot_task_expired(
+            &mut task,
+            "2026-12-11T12:00:00Z",
+        ));
+        assert!(!task.enabled);
+        assert_eq!(task.fired_at, None);
+        assert_eq!(task.expired_at.as_deref(), Some("2026-12-11T12:00:00Z"));
+    }
+
+    #[test]
+    fn scheduler_restores_pending_timers_and_expires_overdue_legacy_timers() {
+        let now = DateTime::parse_from_rfc3339("2026-12-11T12:06:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let one_shot = |id: &str, created_at: &str, conversation_id: Option<&str>| {
+            crate::config::ScheduledTaskConfig {
+                id: id.to_string(),
+                name: "Run the checks".to_string(),
+                prompt: "Run the checks".to_string(),
+                cron_expression: None,
+                duration_seconds: Some(420),
+                project_id: None,
+                conversation_id: conversation_id.map(str::to_string),
+                enabled: true,
+                created_at: created_at.to_string(),
+                fired_at: None,
+                expired_at: None,
+            }
+        };
+        let pending = one_shot("pending", "2026-12-11T12:00:00Z", Some("conversation-1"));
+        assert_eq!(
+            scheduled_task_restore_plan(&pending, &now).unwrap(),
+            Some(ScheduledTaskRestorePlan::Resume { delay_seconds: 60 })
+        );
+
+        let expired_legacy = one_shot("legacy", "2026-12-11T12:00:00Z", None);
+        let after_deadline = DateTime::parse_from_rfc3339("2026-12-11T12:08:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            scheduled_task_restore_plan(&expired_legacy, &after_deadline).unwrap(),
+            Some(ScheduledTaskRestorePlan::Expire)
+        );
+    }
+
+    #[tokio::test]
+    async fn fired_one_shot_state_is_persisted_for_the_sidebar() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let config = crate::config::ConfigManager::new_with_path(config_path.clone())
+            .await
+            .unwrap();
+        config
+            .update(|config| {
+                config
+                    .workspace
+                    .scheduled_tasks
+                    .push(crate::config::ScheduledTaskConfig {
+                        id: "timer-1".to_string(),
+                        name: "Run the checks and report every result".to_string(),
+                        prompt: "Run the checks and report every result".to_string(),
+                        cron_expression: None,
+                        duration_seconds: Some(420),
+                        project_id: None,
+                        conversation_id: None,
+                        enabled: true,
+                        created_at: "2026-12-11T12:00:00Z".to_string(),
+                        fired_at: None,
+                        expired_at: None,
+                    });
+            })
+            .await
+            .unwrap();
+        config
+            .update(|config| {
+                assert!(mark_one_shot_task_fired(
+                    config,
+                    "timer-1",
+                    "2026-12-11T12:07:00Z",
+                ));
+            })
+            .await
+            .unwrap();
+
+        let restored = crate::config::ConfigManager::new_with_path(config_path)
+            .await
+            .unwrap()
+            .get()
+            .await;
+        let task = &restored.workspace.scheduled_tasks[0];
+        assert_eq!(task.name, "Run the checks and report every result");
+        assert!(!task.enabled);
+        assert_eq!(task.fired_at.as_deref(), Some("2026-12-11T12:07:00Z"));
     }
 
     #[tokio::test]

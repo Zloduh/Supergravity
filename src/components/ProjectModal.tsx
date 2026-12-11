@@ -16,6 +16,7 @@ import { useConversationStore } from '../stores/conversationStore';
 import type { ProjectPermissionPreset, WorktreeMode } from '../types/config';
 import { isTauri } from '../utils/tauri';
 import { cn } from '../utils/cn';
+import { commandApprovalOverrideForPreset } from '../utils/projectPermissions';
 
 interface DraftFolder {
   path: string;
@@ -220,10 +221,7 @@ export function ProjectModal() {
             permission_preset: permissionPreset,
             default_worktree_mode: defaultWorktreeMode,
             system_prompt: systemPrompt.trim() || null,
-            require_command_approval:
-              permissionPreset === 'always_ask'
-                ? true
-                : editingProject.settings.require_command_approval ?? null,
+            require_command_approval: commandApprovalOverrideForPreset(permissionPreset),
             allowed_paths: allowedPaths,
             file_access_policy: fileAccessPolicy === 'inherit' ? null : fileAccessPolicy,
             internet_access_policy:
@@ -243,7 +241,7 @@ export function ProjectModal() {
             permission_preset: permissionPreset,
             default_worktree_mode: defaultWorktreeMode,
             system_prompt: systemPrompt.trim() || null,
-            require_command_approval: permissionPreset === 'always_ask' ? true : null,
+            require_command_approval: commandApprovalOverrideForPreset(permissionPreset),
             allowed_paths: allowedPaths,
             file_access_policy: fileAccessPolicy === 'inherit' ? null : fileAccessPolicy,
             internet_access_policy:

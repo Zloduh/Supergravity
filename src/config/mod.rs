@@ -199,16 +199,6 @@ impl Default for MCPTransportConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "kebab-case")]
-pub enum ApprovalMode {
-    #[default]
-    Confirm,
-    Auto,
-    Autopilot,
-    AcceptChanges,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
@@ -218,7 +208,6 @@ pub struct AgentConfig {
     pub enable_streaming: bool,
     pub system_prompt: Option<String>,
     pub require_command_approval: bool,
-    pub approval_mode: ApprovalMode,
     pub sandbox_enabled: bool,
     pub non_workspace_file_access: String,
     pub internet_access_policy: String,
@@ -347,8 +336,11 @@ pub struct ScheduledTaskConfig {
     pub cron_expression: Option<String>,
     pub duration_seconds: Option<u64>,
     pub project_id: Option<String>,
+    pub conversation_id: Option<String>,
     pub enabled: bool,
     pub created_at: String,
+    pub fired_at: Option<String>,
+    pub expired_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -413,7 +405,6 @@ impl Default for AgentConfig {
             enable_streaming: true,
             system_prompt: None,
             require_command_approval: false,
-            approval_mode: ApprovalMode::Confirm,
             sandbox_enabled: true,
             non_workspace_file_access: "deny".to_string(),
             internet_access_policy: "ask".to_string(),
@@ -830,6 +821,27 @@ mod tests {
 
         assert!(cfg.llm.providers.is_empty());
         assert_eq!(cfg.ui.display_name, "User");
+    }
+
+    #[tokio::test]
+    async fn stale_approval_mode_key_is_ignored_instead_of_rejecting_the_config() {
+        // approval_mode was removed from AgentConfig once nothing read it. Configs
+        // written by older builds still carry the key, so loading one must ignore it
+        // rather than fail and fall back to defaults (which would silently reset the
+        // user's other settings).
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("stale.toml");
+        tokio::fs::write(
+            &cfg_path,
+            "[agent]\nrequire_command_approval = true\napproval_mode = \"autopilot\"\nsandbox_enabled = false\n",
+        )
+        .await
+        .unwrap();
+
+        let mgr = ConfigManager::new_with_path(&cfg_path).await.unwrap();
+        let cfg = mgr.get().await;
+        assert!(cfg.agent.require_command_approval);
+        assert!(!cfg.agent.sandbox_enabled);
     }
 
     #[tokio::test]

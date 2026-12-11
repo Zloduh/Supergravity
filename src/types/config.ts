@@ -5,8 +5,6 @@ export type ThemeMode = 'dark' | 'light' | 'system';
 export type TerminalTheme = ThemeMode;
 export type UITheme = ThemeMode;
 
-export type ApprovalMode = 'confirm' | 'auto' | 'autopilot' | 'accept-changes';
-
 export type MCPTransportConfig =
   | {
       type: 'stdio';
@@ -65,7 +63,6 @@ export interface AgentConfig {
   enable_streaming: boolean;
   system_prompt?: string | null;
   require_command_approval: boolean;
-  approval_mode?: ApprovalMode;
   sandbox_enabled?: boolean;
   non_workspace_file_access?: 'allow' | 'ask' | 'deny' | string;
   internet_access_policy?: 'allow' | 'ask' | 'deny' | string;
@@ -149,8 +146,11 @@ export interface ScheduledTaskConfig {
   cron_expression?: string | null;
   duration_seconds?: number | null;
   project_id?: string | null;
+  conversation_id?: string | null;
   enabled: boolean;
   created_at: string;
+  fired_at?: string | null;
+  expired_at?: string | null;
 }
 
 export interface WorkspaceConfig {
@@ -198,7 +198,6 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
     enable_streaming: true,
     system_prompt: null,
     require_command_approval: false,
-    approval_mode: 'confirm',
     sandbox_enabled: true,
     non_workspace_file_access: 'allow',
     internet_access_policy: 'allow',

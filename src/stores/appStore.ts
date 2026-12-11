@@ -1089,16 +1089,25 @@ export const useAppStore = create<AppState>((set, get) => {
 
     updateProject: async (projectId, patch) => {
       const prevWs = get().config.workspace;
-      const projects = (prevWs.projects || []).map((p) =>
-        p.id === projectId
-          ? {
-              ...p,
-              ...patch,
-              settings: patch.settings ? { ...p.settings, ...patch.settings } : p.settings,
-              updated_at: new Date().toISOString(),
-            }
-          : p
-      );
+      const projects = (prevWs.projects || []).map((p) => {
+        if (p.id !== projectId) return p;
+        const mergedSettings: ProjectSettings = patch.settings
+          ? { ...p.settings, ...patch.settings }
+          : p.settings;
+        // The permission preset is the source of truth for command approval. A
+        // stored require_command_approval only means something under 'always_ask';
+        // leaving a stale true behind after a preset change makes config.toml claim
+        // a rule the agent never applies.
+        if (mergedSettings.permission_preset !== 'always_ask') {
+          mergedSettings.require_command_approval = null;
+        }
+        return {
+          ...p,
+          ...patch,
+          settings: mergedSettings,
+          updated_at: new Date().toISOString(),
+        };
+      });
       const ok = await get().saveConfig({
         workspace: {
           ...prevWs,

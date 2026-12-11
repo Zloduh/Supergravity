@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../stores/appStore';
 import { isTauri } from '../utils/tauri';
-import type { ThemeMode, ApprovalMode } from '../types/config';
+import type { ThemeMode } from '../types/config';
 
 type ModalTab = 'providers' | 'mcp' | 'skills' | 'preferences';
 const INHERITED_CONTEXT_FALLBACK = 262144;
@@ -114,7 +114,6 @@ export function SettingsModal() {
   const [toolTimeout, setToolTimeout] = useState(60);
   const [enableStreaming, setEnableStreaming] = useState(true);
   const [requireApproval, setRequireApproval] = useState(false);
-  const [approvalMode, setApprovalMode] = useState<ApprovalMode>('confirm');
   const [systemPrompt, setSystemPrompt] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [uiTheme, setUiTheme] = useState<ThemeMode>('dark');
@@ -166,7 +165,6 @@ export function SettingsModal() {
       setToolTimeout(cfg.agent.tool_timeout_seconds ?? 60);
       setEnableStreaming(cfg.agent.enable_streaming ?? true);
       setRequireApproval(cfg.agent.require_command_approval ?? false);
-      setApprovalMode(cfg.agent.approval_mode ?? 'confirm');
       setSystemPrompt(cfg.agent.system_prompt ?? '');
       setSandboxEnabled(cfg.agent.sandbox_enabled ?? true);
       setNonWorkspaceFileAccess(cfg.agent.non_workspace_file_access || 'allow');
@@ -309,7 +307,6 @@ export function SettingsModal() {
         tool_timeout_seconds: toolTimeout,
         enable_streaming: enableStreaming,
         require_command_approval: requireApproval,
-        approval_mode: approvalMode,
         system_prompt: systemPrompt.trim() ? systemPrompt.trim() : null,
         sandbox_enabled: sandboxEnabled,
         non_workspace_file_access: nonWorkspaceFileAccess,
@@ -1116,20 +1113,6 @@ export function SettingsModal() {
                     />
                     Require User Approval Before Running Shell Commands
                   </label>
-                </div>
-                <div>
-                  <label className="block text-xs text-gray-400 mb-1">Approval Mode</label>
-                  <select
-                    aria-label="Approval Mode"
-                    value={approvalMode}
-                    onChange={(e) => setApprovalMode(e.target.value as ApprovalMode)}
-                    className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded text-sm text-white"
-                  >
-                    <option value="confirm">Confirm — Ask before each command</option>
-                    <option value="auto">Auto — Run safe commands, ask for risky</option>
-                    <option value="autopilot">Autopilot — Run all without asking</option>
-                    <option value="accept-changes">Accept Changes — Auto-apply file edits</option>
-                  </select>
                 </div>
                 <div>
                   <label className="block text-xs text-gray-400 mb-1">
