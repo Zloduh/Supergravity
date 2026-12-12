@@ -11,7 +11,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tauri::Emitter;
-use tokio::sync::{oneshot, watch, Mutex, RwLock};
+use tokio::sync::{broadcast, oneshot, watch, Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::config::ConfigManager;
@@ -201,6 +201,39 @@ pub enum TerminalStateResponse {
     },
 }
 
+/// A debounced "the rendered screen changed" signal emitted by the frontend
+/// xterm bridge. Signal-only by design: it carries identity and a
+/// fingerprint, never the screen content, so the consumer fetches the
+/// current screen itself with `request_terminal_screen` when it cares.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalScreenChangeEvent {
+    pub terminal_id: String,
+    pub conversation_id: String,
+    pub fingerprint: String,
+    pub changed_at_ms: u64,
+}
+
+/// Outcome of `wait_for_terminal_change`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalScreenChangeStatus {
+    Changed,
+    Timeout,
+    Missing,
+    Ambiguous,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalScreenChangeWaitResult {
+    pub terminal_id: Option<String>,
+    pub status: TerminalScreenChangeStatus,
+    pub resolution: TerminalTargetResolution,
+    pub candidates: Vec<String>,
+    pub reason: Option<String>,
+    pub fingerprint: Option<String>,
+    pub changed_at_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TerminalScreenSnapshot {
     pub status: TerminalScreenStatus,
@@ -387,6 +420,7 @@ const MAX_OUTPUT_HISTORY_BYTES: usize = 250_000;
 const MAX_CLOSED_TERMINAL_IDS: usize = 512;
 const MAX_TERMINAL_INPUT_BYTES: usize = 16_000;
 const MAX_PENDING_TERMINAL_ECHOES: usize = 8;
+const MAX_SCREEN_CHANGE_CHANNEL_CAPACITY: usize = 64;
 
 fn decode_terminal_escapes(data: &str) -> std::result::Result<String, String> {
     let mut chars = data.chars().peekable();
@@ -704,6 +738,8 @@ pub struct TerminalManager {
     sessions: Arc<RwLock<HashMap<String, TerminalSessionControl>>>,
     output_history: Arc<RwLock<HashMap<String, OutputHistory>>>,
     output_updates: Arc<RwLock<HashMap<String, watch::Sender<u64>>>>,
+    screen_changes: Arc<RwLock<HashMap<String, broadcast::Sender<TerminalScreenChangeEvent>>>>,
+    latest_screen_changes: Arc<RwLock<HashMap<String, TerminalScreenChangeEvent>>>,
     terminal_owners: Arc<RwLock<HashMap<String, String>>>,
     ui_focused_terminal: Arc<RwLock<Option<(String, String)>>>,
     read_cursors: Arc<Mutex<HashMap<(String, String), u64>>>,
@@ -722,6 +758,8 @@ impl TerminalManager {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             output_history: Arc::new(RwLock::new(HashMap::new())),
             output_updates: Arc::new(RwLock::new(HashMap::new())),
+            screen_changes: Arc::new(RwLock::new(HashMap::new())),
+            latest_screen_changes: Arc::new(RwLock::new(HashMap::new())),
             terminal_owners: Arc::new(RwLock::new(HashMap::new())),
             ui_focused_terminal: Arc::new(RwLock::new(None)),
             read_cursors: Arc::new(Mutex::new(HashMap::new())),
@@ -806,6 +844,11 @@ impl TerminalManager {
             .write()
             .await
             .insert(id.clone(), output_tx);
+        let (screen_change_tx, _) = broadcast::channel(MAX_SCREEN_CHANGE_CHANNEL_CAPACITY);
+        self.screen_changes
+            .write()
+            .await
+            .insert(id.clone(), screen_change_tx);
 
         let inner = self.clone_inner();
         inner.emit_terminal_status(&id, TerminalStatus::Running).await;
@@ -1311,6 +1354,8 @@ impl TerminalManager {
         if let Some(sender) = self.output_updates.write().await.remove(terminal_id) {
             sender.send_modify(|revision| *revision = revision.wrapping_add(1));
         }
+        self.screen_changes.write().await.remove(terminal_id);
+        self.latest_screen_changes.write().await.remove(terminal_id);
 
         Ok(())
     }
@@ -2113,6 +2158,120 @@ impl TerminalManager {
                     &target.candidates,
                 )
             }
+        }
+    }
+
+    /// Record a debounced screen-change event reported by the frontend xterm
+    /// bridge. The event becomes the terminal's latest change (so a late
+    /// subscriber can still see it) and is broadcast to current subscribers.
+    /// Returns `false` when the terminal is unknown. The frontend is the
+    /// source of screen changes, so nothing is emitted back to it.
+    pub async fn report_terminal_screen_change(&self, event: TerminalScreenChangeEvent) -> bool {
+        if !self.terminals.read().await.contains_key(&event.terminal_id) {
+            return false;
+        }
+        self.latest_screen_changes
+            .write()
+            .await
+            .insert(event.terminal_id.clone(), event.clone());
+        if let Some(sender) = self.screen_changes.read().await.get(&event.terminal_id) {
+            let _ = sender.send(event);
+        }
+        true
+    }
+
+    /// Wait for the next debounced screen-change event on a terminal owned by
+    /// `conversation_id`. Mirrors `read_terminal`'s target resolution and
+    /// ownership filtering: an unowned or missing terminal reports
+    /// `Missing`, several candidates without focus report `Ambiguous`. Returns
+    /// as soon as a change event arrives after subscription, or an honest
+    /// `Timeout` once `timeout_ms` (capped at 10 s) elapses. The result is a
+    /// signal only — fetch the screen with `request_terminal_screen`.
+    pub async fn wait_for_terminal_change(
+        &self,
+        conversation_id: &str,
+        terminal_id: Option<&str>,
+        timeout_ms: u64,
+    ) -> TerminalScreenChangeWaitResult {
+        let target = self
+            .resolve_terminal_target(conversation_id, terminal_id)
+            .await;
+        if target.resolution == TerminalTargetResolution::Ambiguous {
+            return TerminalScreenChangeWaitResult {
+                terminal_id: None,
+                status: TerminalScreenChangeStatus::Ambiguous,
+                resolution: target.resolution,
+                candidates: target.candidates,
+                reason: target.reason,
+                fingerprint: None,
+                changed_at_ms: None,
+            };
+        }
+        let Some(terminal_id) = target.terminal_id.clone() else {
+            return TerminalScreenChangeWaitResult {
+                terminal_id: None,
+                status: TerminalScreenChangeStatus::Missing,
+                resolution: target.resolution,
+                candidates: target.candidates,
+                reason: target.reason,
+                fingerprint: None,
+                changed_at_ms: None,
+            };
+        };
+
+        let wait_duration = std::time::Duration::from_millis(timeout_ms.min(10_000));
+        let mut receiver = match self
+            .screen_changes
+            .read()
+            .await
+            .get(&terminal_id)
+            .map(|sender| sender.subscribe())
+        {
+            Some(receiver) => receiver,
+            None => {
+                return TerminalScreenChangeWaitResult {
+                    terminal_id: Some(terminal_id),
+                    status: TerminalScreenChangeStatus::Missing,
+                    resolution: target.resolution,
+                    candidates: target.candidates,
+                    reason: Some("Terminal has no screen-change channel".to_string()),
+                    fingerprint: None,
+                    changed_at_ms: None,
+                }
+            }
+        };
+
+        match tokio::time::timeout(wait_duration, receiver.recv()).await {
+            Ok(Ok(event)) => TerminalScreenChangeWaitResult {
+                terminal_id: Some(terminal_id),
+                status: TerminalScreenChangeStatus::Changed,
+                resolution: target.resolution,
+                candidates: target.candidates,
+                reason: None,
+                fingerprint: Some(event.fingerprint),
+                changed_at_ms: Some(event.changed_at_ms),
+            },
+            Ok(Err(_)) => TerminalScreenChangeWaitResult {
+                terminal_id: Some(terminal_id),
+                status: TerminalScreenChangeStatus::Missing,
+                resolution: target.resolution,
+                candidates: target.candidates,
+                reason: Some("Terminal screen-change channel closed".to_string()),
+                fingerprint: None,
+                changed_at_ms: None,
+            },
+            Err(_) => TerminalScreenChangeWaitResult {
+                terminal_id: Some(terminal_id),
+                status: TerminalScreenChangeStatus::Timeout,
+                resolution: target.resolution,
+                candidates: target.candidates,
+                reason: Some(format!(
+                    "No screen change within {} ms",
+                    wait_duration.as_millis()
+                )),
+                fingerprint: None,
+                changed_at_ms: None,
+            },
         }
     }
 
@@ -2931,5 +3090,146 @@ mod tests {
         );
         assert_eq!(sole_candidate.terminal_id.as_deref(), Some(first.id.as_str()));
         manager.kill_terminal(&first.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn screen_change_channel_lives_with_the_terminal_and_dies_with_it() {
+        let (manager, temp) = test_manager().await;
+        let terminal = manager
+            .spawn_terminal(SpawnTerminalRequest {
+                shell: Some("/bin/sh".to_string()),
+                args: Some(vec!["-c".to_string(), "sleep 60".to_string()]),
+                cwd: Some(temp.path().to_string_lossy().to_string()),
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+
+        assert!(manager
+            .screen_changes
+            .read()
+            .await
+            .contains_key(&terminal.id));
+
+        manager.kill_terminal(&terminal.id).await.unwrap();
+
+        assert!(!manager
+            .screen_changes
+            .read()
+            .await
+            .contains_key(&terminal.id));
+        assert!(!manager
+            .latest_screen_changes
+            .read()
+            .await
+            .contains_key(&terminal.id));
+    }
+
+    #[tokio::test]
+    async fn report_terminal_screen_change_stores_latest_and_broadcasts() {
+        let (manager, temp) = test_manager().await;
+        let terminal = manager
+            .spawn_terminal(SpawnTerminalRequest {
+                shell: Some("/bin/sh".to_string()),
+                args: Some(vec!["-c".to_string(), "sleep 60".to_string()]),
+                cwd: Some(temp.path().to_string_lossy().to_string()),
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+        let mut receiver = manager
+            .screen_changes
+            .read()
+            .await
+            .get(&terminal.id)
+            .unwrap()
+            .subscribe();
+
+        let event = TerminalScreenChangeEvent {
+            terminal_id: terminal.id.clone(),
+            conversation_id: "conversation-a".to_string(),
+            fingerprint: "fp-1".to_string(),
+            changed_at_ms: 1234,
+        };
+        assert!(manager.report_terminal_screen_change(event.clone()).await);
+
+        let received = tokio::time::timeout(std::time::Duration::from_millis(500), receiver.recv())
+            .await
+            .expect("event arrives")
+            .expect("channel open");
+        assert_eq!(received.fingerprint, "fp-1");
+        assert_eq!(received.changed_at_ms, 1234);
+
+        assert!(!manager
+            .report_terminal_screen_change(TerminalScreenChangeEvent {
+                terminal_id: "terminal-missing".to_string(),
+                conversation_id: "conversation-a".to_string(),
+                fingerprint: "fp-2".to_string(),
+                changed_at_ms: 5678,
+            })
+            .await);
+
+        let latest = manager.latest_screen_changes.read().await.get(&terminal.id).cloned();
+        assert_eq!(latest.map(|event| event.fingerprint), Some("fp-1".to_string()));
+
+        manager.kill_terminal(&terminal.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_for_terminal_change_returns_the_first_event_or_times_out() {
+        let (manager, temp) = test_manager().await;
+        let terminal = manager
+            .spawn_terminal(SpawnTerminalRequest {
+                shell: Some("/bin/sh".to_string()),
+                args: Some(vec!["-c".to_string(), "sleep 60".to_string()]),
+                cwd: Some(temp.path().to_string_lossy().to_string()),
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+        manager
+            .assign_terminal_to_conversation(&terminal.id, "conversation-a")
+            .await
+            .unwrap();
+
+        let waiter = {
+            let manager = manager.clone();
+            let terminal_id = terminal.id.clone();
+            tokio::spawn(async move {
+                manager
+                    .wait_for_terminal_change("conversation-a", Some(&terminal_id), 2_000)
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(manager
+            .report_terminal_screen_change(TerminalScreenChangeEvent {
+                terminal_id: terminal.id.clone(),
+                conversation_id: "conversation-a".to_string(),
+                fingerprint: "fp-wait".to_string(),
+                changed_at_ms: 99,
+            })
+            .await);
+
+        let result = waiter.await.unwrap();
+        assert_eq!(result.status, TerminalScreenChangeStatus::Changed);
+        assert_eq!(result.fingerprint.as_deref(), Some("fp-wait"));
+        assert_eq!(result.changed_at_ms, Some(99));
+
+        let timeout = manager
+            .wait_for_terminal_change("conversation-a", Some(&terminal.id), 100)
+            .await;
+        assert_eq!(timeout.status, TerminalScreenChangeStatus::Timeout);
+        assert_eq!(timeout.fingerprint, None);
+
+        let unowned = manager
+            .wait_for_terminal_change("conversation-b", Some(&terminal.id), 100)
+            .await;
+        assert_eq!(unowned.status, TerminalScreenChangeStatus::Missing);
+
+        manager.kill_terminal(&terminal.id).await.unwrap();
     }
 }

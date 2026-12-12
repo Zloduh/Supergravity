@@ -232,6 +232,17 @@ pub mod terminal {
             .resolve_terminal_state_request(&request_id, response)
             .await)
     }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn report_terminal_screen_change(
+        state: State<'_, AppState>,
+        event: crate::terminal::TerminalScreenChangeEvent,
+    ) -> Result<bool, String> {
+        Ok(state
+            .terminal_manager
+            .report_terminal_screen_change(event)
+            .await)
+    }
 }
 
 pub mod llm {

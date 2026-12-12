@@ -228,6 +228,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::focus_terminal_for_conversation,
             commands::terminal::clear_ui_focused_terminal,
             commands::terminal::respond_terminal_state,
+            commands::terminal::report_terminal_screen_change,
             // LLM operations
             commands::llm::list_providers,
             commands::llm::add_provider,
