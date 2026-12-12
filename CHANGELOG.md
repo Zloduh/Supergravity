@@ -5,6 +5,33 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [Unreleased]
+
+### Added
+
+- The agent can see, interpret, and act on what is rendered inside the
+  integrated terminal. A compiled-in registry of known TUI applications
+  (vim, k9s, htop, lazygit) carries detection patterns, input modes,
+  keybindings, and named screen regions, exposed through the new
+  `identify_terminal_app`, `detect_terminal_mode`, and
+  `extract_terminal_regions` tools.
+- The xterm bridge reports debounced screen-change events, and the agent can
+  wait for them with `wait_for_terminal_change` instead of polling the
+  screen on a timer.
+- Screen snapshots, selection retrieval, and draft write-back are available
+  through the terminal-state bridge, so the agent reads the live rendered
+  buffer rather than raw byte output.
+
+### Fixed
+
+- TUI app detection no longer misfires on weak substring hits. A vim buffer
+  whose comment mentioned "k9s" was reported as k9s, and the word "status" in
+  vim source was reported as lazygit; both patterns are now anchored to real
+  screen structure, and vim's status-line position token is a first-class
+  detection signal.
+- k9s search and filter modes no longer trigger on ordinary comment lines;
+  they require the lone-slash and `f/` prompts.
+
 ## [0.1.17] - 2026-12-11
 
 ### Summary
