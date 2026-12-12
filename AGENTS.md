@@ -31,6 +31,22 @@ writing a bug report or preparing a release:
   impact, environment, evidence, and acceptance criteria. Follow the template;
   do not include credentials or unredacted secrets.
 
+## Real infrastructure is off limits
+
+- Never drive interactive sessions, terminals, or CLIs against real
+  infrastructure — Kubernetes contexts, cloud CLIs (aws/gcloud/az), prod or
+  staging credentials, or anything reachable from the user's real config —
+  without explicit per-step approval from the user. "Read-only" is not
+  sufficient: keystrokes are not gated by intent (a mistyped key, a modal
+  Enter, or a context switch can mutate or destroy).
+- TUI detection or behavior testing must use isolated fixtures only: mock
+  servers, throwaway kubeconfigs, or a local fake cluster that cannot reach
+  real infrastructure. Never test against the user's existing kubeconfig or
+  cloud profiles.
+- When an agent session lands near real infrastructure by accident, stop,
+  report exactly what was sent and what the system accepted or denied, and
+  wait for the user before any further input.
+
 ## Releases
 
 - Every release must have a dated, user-facing entry in `CHANGELOG.md` before

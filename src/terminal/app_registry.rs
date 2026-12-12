@@ -112,6 +112,11 @@ pub const APPS: &[AppDef] = &[
             },
         ],
         modes: &[
+            // Insert/visual/replace detection all rely on vim's mode status
+            // line, which default vim renders (verified on macOS system vim
+            // 9.1, 2026-06-30) but minimal configs (`vim -u NONE`) suppress.
+            // The workaround for such configs is `:set showmode`; there is no
+            // on-screen fallback signal, and guessing is not allowed here.
             ModeDef {
                 name: "insert",
                 detect: r"--\s*INSERT\s*--",
