@@ -5,6 +5,53 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.20] - 2026-12-13
+
+### Summary
+
+Long conversations stay usable: agent tool results are now size-capped so a
+single large file read or search can no longer crowd out the conversation,
+vision models behind local providers are detected correctly, and background
+tasks stop stealing the side pane.
+
+### Added
+
+- `read_file` accepts a `MaxChars` limit and caps unbounded reads (default
+  16,000 characters, hard cap 50,000); `search_files` accepts `MaxResults`
+  (default 100). Oversized results always carry an explicit truncation
+  marker with a hint for retrieving the rest.
+- Detected model vision capability is persisted per provider, so vision
+  models keep working across restarts before the next model-list refresh.
+
+### Fixed
+
+- Vision capability detection now recognizes the flat model payloads reported
+  by local servers such as Splash 1.8 (`vision` / `input_modalities` as
+  top-level fields), which previously caused image turns to fail or be
+  misrouted to non-vision models.
+- Large `run_command` output is capped at roughly 30,000 characters, keeping
+  the beginning and the end (where errors appear) and reporting what was
+  omitted, instead of flooding the conversation.
+- Background tasks no longer force-switch the Aux Pane to the Tasks tab when
+  they start; the pane stays on whatever the user had open.
+
+### Changed
+
+- Repository safety policy documented for agents: interactive testing must
+  never touch real infrastructure (Kubernetes contexts, cloud profiles,
+  production credentials) without explicit per-step approval.
+
+### Upgrade and compatibility notes
+
+- Provider configs gain an optional `model_vision` map; existing configs load
+  unchanged and the map fills in on the next model refresh.
+
+### Known issues
+
+- Capped tool results require a follow-up read (line range, narrower search,
+  or redirected command output) to see content beyond the cap; the marker in
+  the result states exactly how.
+
 ## [0.1.19] - 2026-12-12
 
 ### Summary

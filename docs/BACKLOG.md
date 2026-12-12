@@ -3,6 +3,11 @@
 Agreed work that is not yet implemented. Verified work waiting for release is
 tracked in [COMPLETED_BACKLOG.md](COMPLETED_BACKLOG.md).
 
+Entries whose behavior depends on the machine (terminal rendering, OS
+services, installed tools) must carry an **Environment:** line recording the
+OS, tool versions, and where the observation was made. One machine's
+observation is not a universal claim; see entry 10 for why.
+
 ## Prioritized bugs
 
 1. **B4 — Triage the unresolved AI vision regression.** The top-level
@@ -14,11 +19,44 @@ tracked in [COMPLETED_BACKLOG.md](COMPLETED_BACKLOG.md).
      actual result, and repeatable steps.
    - **Target:** unscheduled, blocked on a reproducible report.
 
+2. **B5 — Vision capability detection misses flat model payloads (Splash).**
+   Implemented 2026-06-30; tracked in
+   [COMPLETED_BACKLOG.md](COMPLETED_BACKLOG.md) pending release.
+
 ## Prioritized feature requests
 
-No unimplemented feature requests remain from the reviewed queue. The six
-features from this sprint are implemented and verified in the working tree;
-they are waiting for user testing and release sign-off in
+### 12. TUI registry: from a glued shelf to a living notebook (big story)
+
+- **Environment:** the registry is `src/terminal/app_registry.rs`, a
+  hardcoded list baked into the app. Observed 2026-12-12: k9s 0.51.0 and
+  btop both returned "unknown" on real screens; htop/lazygit are listed but
+  unused.
+- **What:** refactor the TUI registry so it is no longer a fixed list glued
+  into the program. Three pieces, to be elaborated as their own story:
+  1. **Living notebook:** the registry becomes data the agent can add to,
+     change, and remove from on the fly — not code only a release can touch.
+  2. **Self-taught entries:** when the user opens a program the notebook has
+     no page for and names it, the agent fetches info about it online, writes
+     a new page (how to spot it, what the keys do, where things sit on screen),
+     and is ready. Unknown becomes known, once.
+  3. **Eyes:** when the user can't name what's on screen, the agent looks at
+     it and recognizes it, the way a person would — no page required. This
+     depends on the screen-capture color gap below being fixed first.
+- **Why:** today a program missing from the list is a dead end — the agent
+  just says "unknown" and can't help. The list also rots (k9s patterns no
+  longer match) and can't be fixed or extended without a release. The user
+  doesn't use htop or lazygit, so half the list is dead weight.
+- **Decision:** agreed direction 2026-12-12; recorded as a big story to be
+  broken down and elaborated later, not scheduled. The existing hardcoded
+  entries stay working until the replacement exists.
+- **Related:** entry 9 (live-testing the registry apps) folds into this once
+  the refactor lands; the screen-capture color gap is a prerequisite for the
+  "eyes" piece.
+- **Target:** unscheduled, big story — elaborate before committing to scope.
+
+No other unimplemented feature requests remain from the reviewed queue. The
+six features from this sprint are implemented and verified in the working
+tree; they are waiting for user testing and release sign-off in
 [COMPLETED_BACKLOG.md](COMPLETED_BACKLOG.md).
 
 ## Deferred work from the TUI co-presence sprint
@@ -26,29 +64,6 @@ they are waiting for user testing and release sign-off in
 These entries were agreed during the co-presence sprint and are not yet
 implemented. The six sprint features themselves are verified and queued in
 [COMPLETED_BACKLOG.md](COMPLETED_BACKLOG.md).
-
----
-
-### 8. Headless daemon mode for the terminal bridge
-
-- **What:** a persistent headless process mode where the app stays alive
-  without a window, so the terminal-state bridge (screen snapshots, change
-  events, selection) can serve agents from a background process.
-- **Why:** today `supergravity run <prompt>` is one-shot and the Aux Pane
-  terminal bridge needs the Tauri frontend. A headless daemon would let the
-  co-presence tools work against long-lived terminal sessions without a
-  visible window, and would make the detached-launch workflow (which the
-  sprint used) a supported mode instead of a `setsid` workaround.
-- **Decision:** deferred. Raised during the sprint's detached-restart
-  workflow; the one-shot `run` mode was accepted as sufficient for now.
-  Rejected for now: building it before the 0.1.19 merge lands, since the
-  merge already touches the same terminal plumbing.
-- **Done when:**
-  - A documented flag starts the app headless and keeps it alive.
-  - Terminal-state requests (screen, selection, change-wait) succeed against
-    a headless process with live terminals.
-  - A test covers the headless lifecycle.
-- **Target:** unscheduled.
 
 ---
 
