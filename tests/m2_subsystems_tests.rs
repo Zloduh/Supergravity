@@ -451,6 +451,7 @@ async fn agent_engine_synchronous_user_message_scoped_provider_and_brain_isolati
         models: vec!["mock-model".to_string()],
         enabled: true,
         headers: None,
+        model_vision: std::collections::HashMap::new(),
     })
     .await
     .unwrap();

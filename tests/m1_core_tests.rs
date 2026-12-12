@@ -116,6 +116,7 @@ async fn concurrent_short_timeout_discovery_does_not_stall_on_unreachable_provid
             models: vec![],
             enabled: true,
             headers: None,
+            model_vision: std::collections::HashMap::new(),
         });
         c.llm.providers.push(LLMProviderConfig {
             id: "blackhole-custom".to_string(),
@@ -126,6 +127,7 @@ async fn concurrent_short_timeout_discovery_does_not_stall_on_unreachable_provid
             models: vec![],
             enabled: true,
             headers: None,
+            model_vision: std::collections::HashMap::new(),
         });
         c.llm.providers.push(LLMProviderConfig {
             id: "dead-custom".to_string(),
@@ -136,6 +138,7 @@ async fn concurrent_short_timeout_discovery_does_not_stall_on_unreachable_provid
             models: vec![],
             enabled: true,
             headers: None,
+            model_vision: std::collections::HashMap::new(),
         });
     })
     .await

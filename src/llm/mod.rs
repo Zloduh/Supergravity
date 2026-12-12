@@ -64,10 +64,61 @@ pub struct LLMModel {
     /// llama-swap): { input_modalities: ["text", "image", ...], output_modalities: [...] }.
     #[serde(default)]
     pub architecture: Option<serde_json::Value>,
+    /// The full raw model object from the provider's /v1/models payload,
+    /// kept so capability detection can read fields (e.g. flat `vision` /
+    /// `input_modalities`) that have no dedicated struct field. Empty when
+    /// the model was reconstructed from local config.
+    #[serde(default, skip_deserializing)]
+    pub raw: serde_json::Map<String, serde_json::Value>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// Detect vision capability from provider-reported model metadata using a
+/// generic chain of known payload shapes, instead of per-server matching:
+///
+/// 1. Flat `vision` boolean (e.g. Splash: `"vision": true` at top level).
+/// 2. `capabilities.vision` boolean (e.g. NIM bridge).
+/// 3. `input_modalities` array at the top level (e.g. Splash).
+/// 4. Top-level `architecture.input_modalities` (e.g. basalt / llama-swap).
+/// 5. `meta.architecture.input_modalities` (older nesting).
+///
+/// Returns `None` when the payload carries no vision signal at all, so
+/// callers can keep a previously detected value instead of blanking it.
+fn detect_supports_vision(model: &LLMModel) -> Option<bool> {
+    if let Some(v) = model.raw.get("vision").and_then(|v| v.as_bool()) {
+        return Some(v);
+    }
+    if let Some(caps) = model.capabilities.as_ref().and_then(|c| c.as_object()) {
+        if let Some(v) = caps.get("vision").and_then(|v| v.as_bool()) {
+            return Some(v);
+        }
+    }
+    let modalities = model
+        .raw
+        .get("input_modalities")
+        .and_then(|v| v.as_array())
+        .or_else(|| {
+            model
+                .architecture
+                .as_ref()
+                .and_then(|arch| arch.get("input_modalities"))
+                .and_then(|v| v.as_array())
+        })
+        .or_else(|| {
+            model
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("architecture"))
+                .and_then(|arch| arch.get("input_modalities"))
+                .and_then(|v| v.as_array())
+        });
+    if let Some(modalities) = modalities {
+        return Some(modalities.iter().any(|v| v.as_str() == Some("image")));
+    }
+    None
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -323,7 +374,31 @@ pub struct ToolFunctionDelta {
 pub struct ModelsResponse {
     #[serde(default)]
     pub object: String,
+    #[serde(deserialize_with = "deserialize_models_with_raw")]
     pub data: Vec<LLMModel>,
+}
+
+/// Deserialize each model object twice: once into the typed `LLMModel` and
+/// once as the raw JSON, so capability detection can consult provider fields
+/// that have no dedicated struct field (e.g. Splash's flat `vision` flag).
+fn deserialize_models_with_raw<'de, D>(
+    deserializer: D,
+) -> Result<Vec<LLMModel>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    values
+        .into_iter()
+        .map(|value| {
+            let mut model =
+                serde_json::from_value::<LLMModel>(value.clone()).map_err(serde::de::Error::custom)?;
+            if let Some(obj) = value.as_object() {
+                model.raw = obj.clone();
+            }
+            Ok(model)
+        })
+        .collect()
 }
 
 struct ProviderContextInfo {
@@ -491,11 +566,15 @@ impl LLMProviderManager {
             context_length: None,
             supports_streaming: true,
             supports_tools: true,
-            supports_vision: false,
+            // Restore the vision capability detected on a previous refresh;
+            // models absent from the map are genuinely unknown (false) until
+            // the next refresh can detect them from the provider payload.
+            supports_vision: config.model_vision.get(m).copied().unwrap_or(false),
             capabilities: None,
             owned_by: Some(config.provider_type.to_string()),
             meta: None,
             architecture: None,
+            raw: serde_json::Map::new(),
         }).collect();
 
         LLMProvider {
@@ -761,33 +840,13 @@ impl LLMProviderManager {
                     m.name = m.id.clone();
                 }
             }
-            // Read vision capability from provider-reported capabilities (e.g. NIM bridge).
-            if let Some(caps) = m.capabilities.as_ref().and_then(|c| c.as_object()) {
-                if let Some(v) = caps.get("vision").and_then(|v| v.as_bool()) {
-                    m.supports_vision = v;
-                }
-            }
-            // Fall back to architecture.input_modalities (e.g. llama-swap / basalt
-            // servers report ["text", "image", "video"] instead of a capabilities
-            // flag). Some servers put `architecture` at the top level of the model
-            // object (sibling of `meta`), others nest it inside `meta`.
-            if !m.supports_vision {
-                let modalities = m
-                    .architecture
-                    .as_ref()
-                    .and_then(|arch| arch.get("input_modalities"))
-                    .or_else(|| {
-                        m.meta
-                            .as_ref()
-                            .and_then(|meta| meta.get("architecture"))
-                            .and_then(|arch| arch.get("input_modalities"))
-                    })
-                    .and_then(|v| v.as_array());
-                if let Some(modalities) = modalities {
-                    if modalities.iter().any(|v| v.as_str() == Some("image")) {
-                        m.supports_vision = true;
-                    }
-                }
+            // Detect vision capability with the generic chain of known
+            // payload shapes (flat `vision`, `capabilities.vision`,
+            // top-level or nested `input_modalities`). When the payload
+            // carries no signal, keep any value reconstructed from local
+            // config instead of blanking it.
+            if let Some(vision) = detect_supports_vision(&m) {
+                m.supports_vision = vision;
             }
         }
         provider.models = models_resp.data;
@@ -1167,6 +1226,12 @@ impl LLMProviderManager {
             models: provider.models.iter().map(|m| m.id.clone()).collect(),
             enabled: provider.enabled,
             headers: Some(provider.headers.clone()),
+            model_vision: provider
+                .models
+                .iter()
+                .filter(|m| m.supports_vision)
+                .map(|m| (m.id.clone(), true))
+                .collect(),
         }
     }
 }
@@ -1356,6 +1421,7 @@ mod tests {
                 models: vec![],
                 enabled: true,
                 headers: None,
+                model_vision: HashMap::new(),
             })
             .await
             .unwrap();
@@ -1430,6 +1496,7 @@ mod tests {
             models: vec![],
             enabled: true,
             headers: None,
+            model_vision: HashMap::new(),
         })
         .await
         .unwrap();
@@ -1439,6 +1506,78 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert!(models[0].supports_vision);
         assert_eq!(models[0].context_length, Some(98304));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_provider_models_detects_vision_from_flat_splash_payload() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1. test_provider during add_provider + 2. refresh_provider_models
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut sock).await;
+                assert!(req.contains("GET /v1/models"));
+                // Real Splash 1.8 payload shape: flat top-level `vision` bool
+                // and `input_modalities`, with no capabilities or architecture
+                // wrapper.
+                let body = r#"{"object":"list","data":[{"id":"unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M","object":"model","created":0,"owned_by":"splash","max_model_len":1048576,"context_length":1048576,"vision":true,"input_modalities":["text","image","pdf"],"limits":{"images":64},"reasoning":{"thinks":true}}],"models":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("cfg.toml");
+        let cfg = ConfigManager::new_with_path(cfg_path.clone()).await.unwrap();
+        let mgr = LLMProviderManager::new_offline(cfg.clone()).await.unwrap();
+
+        mgr.add_provider(LLMProviderConfig {
+            id: "splash".to_string(),
+            name: "Splash".to_string(),
+            provider_type: LLMProviderType::Custom,
+            base_url: format!("http://{}/v1", addr),
+            api_key: None,
+            models: vec![],
+            enabled: true,
+            headers: None,
+            model_vision: HashMap::new(),
+        })
+        .await
+        .unwrap();
+
+        mgr.refresh_provider_models("splash").await.unwrap();
+        let models = mgr.list_models(Some("splash")).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert!(models[0].supports_vision);
+        assert_eq!(models[0].context_length, Some(1048576));
+
+        // The detected capability is persisted, and a fresh manager loaded
+        // from the same config file (simulating an app restart before any
+        // refresh runs) restores it instead of blanking to false.
+        let saved = cfg.get_llm_config().await;
+        let provider_cfg = saved
+            .providers
+            .iter()
+            .find(|p| p.id == "splash")
+            .expect("splash provider saved to config");
+        assert_eq!(
+            provider_cfg.model_vision.get("unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"),
+            Some(&true)
+        );
+
+        let cfg2 = ConfigManager::new_with_path(cfg_path).await.unwrap();
+        let mgr2 = LLMProviderManager::new_offline(cfg2).await.unwrap();
+        let models2 = mgr2.list_models(Some("splash")).await.unwrap();
+        assert_eq!(models2.len(), 1);
+        assert!(models2[0].supports_vision);
 
         server.await.unwrap();
     }
@@ -1481,6 +1620,7 @@ mod tests {
                 models: vec![],
                 enabled: true,
                 headers: None,
+                model_vision: HashMap::new(),
             }];
             config.llm.active_provider = Some("local".to_string());
             config.llm.default_model = Some("qwen-model".to_string());
@@ -1548,6 +1688,7 @@ mod tests {
                 models: vec![],
                 enabled: true,
                 headers: None,
+                model_vision: HashMap::new(),
             }];
             c.llm.active_provider = Some("mock".to_string());
             c.llm.default_model = Some("custom-default".to_string());
@@ -1641,6 +1782,7 @@ mod tests {
                 models: vec!["m1".to_string()],
                 enabled: true,
                 headers: None,
+                model_vision: HashMap::new(),
             }];
             c.llm.active_provider = Some("mock".to_string());
         })

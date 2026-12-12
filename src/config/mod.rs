@@ -61,6 +61,11 @@ pub struct LLMProviderConfig {
     pub models: Vec<String>,
     pub enabled: bool,
     pub headers: Option<HashMap<String, String>>,
+    /// Vision capability detected from the provider's /v1/models payload,
+    /// keyed by model id. Persisted so detection survives restarts even
+    /// before the next refresh runs.
+    #[serde(default)]
+    pub model_vision: HashMap<String, bool>,
 }
 
 impl Default for LLMProviderConfig {
@@ -74,6 +79,7 @@ impl Default for LLMProviderConfig {
             models: vec![],
             enabled: true,
             headers: None,
+            model_vision: HashMap::new(),
         }
     }
 }
@@ -1395,6 +1401,7 @@ enabled = true
                 models: vec![],
                 enabled: true,
                 headers: None,
+                model_vision: HashMap::new(),
             });
             if let Some(p) = c.llm.providers.first_mut() {
                 let mut h = HashMap::new();
