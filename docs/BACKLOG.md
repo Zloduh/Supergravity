@@ -29,31 +29,6 @@ implemented. The six sprint features themselves are verified and queued in
 
 ---
 
-### 7. Merge the 0.1.18 release line onto the co-presence sprint
-
-- **What:** merge `origin/main` (which carries the 0.1.18 release commits
-  `d494135` and `f546c52`) into the local sprint branch, resolve the five
-  overlapping files (`docs/BACKLOG.md`, `src/agent/mod.rs`, `src/main.rs`,
-  `src/terminal/mod.rs`, `tests/terminal_utf8_tests.rs`), bump the version to
-  0.1.19 across Cargo/Tauri/npm, and add the dated CHANGELOG entry.
-- **Why:** the mac side already pushed 0.1.18 while this sprint built the TUI
-  co-presence arc on top of 0.1.17. Both lines must converge before the next
-  release, and the merge base is `1ab9bdd` so the divergence is small: 13
-  local commits vs 2 remote commits, with only five shared files.
-- **Decision:** merge via a dedicated branch (`merge/0.1.18`) rather than
-  rebasing, to preserve both histories. Rejected for now: rebasing the 13
-  sprint commits onto 0.1.18 (rewrites history that the mac side may already
-  reference).
-- **Done when:**
-  - The merge branch builds clean and the registry, terminal, and frontend
-    test suites all pass.
-  - Version strings agree across Cargo.toml, tauri.conf.json, and
-    package.json at 0.1.19.
-  - CHANGELOG.md carries a dated 0.1.19 entry before any tag is pushed.
-- **Target:** 0.1.19.
-
----
-
 ### 8. Headless daemon mode for the terminal bridge
 
 - **What:** a persistent headless process mode where the app stays alive
