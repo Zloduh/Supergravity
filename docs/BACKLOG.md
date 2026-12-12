@@ -228,6 +228,14 @@ six entries close is that structure.
 - **What:** the xterm bridge emits an event when the rendered screen changes,
   so the agent reacts to "the screen just changed" instead of polling
   `get_terminal_screen` on a timer.
+- **Status:** PLAN complete (research, elaboration, and tasks staged in
+  the sprint handoff, brain dir). Awaiting user approval before CODE.
+  Proposal: debounced fingerprint check in the xterm bridge (150 ms
+  window), new IPC command `report_terminal_screen_change`, per-terminal
+  broadcast channel in Rust, and a new agent wait primitive
+  `wait_for_terminal_change`. Eight ordered tasks (T1–T8) are written;
+  Rust tasks T1–T4+T6 land as one unit, frontend T5 separately, e2e T7,
+  docs T8.
 - **Why:** the bug report `docs/bugs/2026-12-10-aux-pane-terminal-not-opened.md`
   shows the cost of no event channel: the agent probed `/dev/ttysNNN` and
   `/dev/ptmx` seven times because nothing told it its terminal was alive. A
