@@ -44,6 +44,8 @@ const MAX_PANE_RATIO = 0.5;
 const DEFAULT_PANE_WIDTH = 420;
 /** Fallback ceiling when no window is available (SSR / first paint). */
 const MAX_PANE_WIDTH_FALLBACK = 980;
+const FILE_NAVIGATOR_WIDTH = 160;
+const MIN_FILE_NAVIGATOR_WIDTH = 120;
 
 function TerminalTabDot({
   status,
@@ -220,8 +222,14 @@ export function ArtifactPane() {
   const setActiveSurface = useTerminalStore((s) => s.setActiveSurface);
   const spawnTerminal = useTerminalStore((s) => s.spawnTerminal);
   const visibleTerminals = useMemo(
-    () => filterTerminalsForConversation(terminals, terminalOwners, activeConversationId),
-    [terminals, terminalOwners, activeConversationId]
+    () =>
+      filterTerminalsForConversation(
+        terminals,
+        terminalOwners,
+        activeConversationId,
+        activeTerminalId
+      ),
+    [terminals, terminalOwners, activeConversationId, activeTerminalId]
   );
 
   const projects = config.workspace?.projects || [];
@@ -313,10 +321,14 @@ export function ArtifactPane() {
     const terminalId = visibleTerminals.some((terminal) => terminal.id === activeTerminalId)
       ? activeTerminalId
       : visibleTerminals[0]?.id ?? null;
-    setActiveTerminal(terminalId);
+    setActiveTerminal(
+      terminalId,
+      (terminalId && terminalOwners.get(terminalId)) || activeConversationId
+    );
   }, [
     artifactPaneOpen,
     tab,
+    activeConversationId,
     visibleTerminals,
     activeTerminalId,
     setActiveTerminal,
@@ -450,6 +462,7 @@ export function ArtifactPane() {
     activeArtifact?.title.toLowerCase().endsWith('.html') ||
     activeArtifact?.language === 'html-widget';
 
+  const showWorkspaceNavigator = tab === 'files' || tab === 'artifacts';
   const effectiveWidth = clampPaneWidth(paneWidth);
 
   return (
@@ -666,89 +679,72 @@ export function ArtifactPane() {
         </div>
       )}
 
-      {/* Horizontal pill list for quick switching in Artifacts tab */}
-      {tab === 'artifacts' && artifacts.length > 0 && (
-        <div className="px-3 py-2 border-b border-gray-800/80 flex gap-1.5 overflow-x-auto bg-gray-950/30 flex-shrink-0 animate-fade-in">
-          {artifacts.map((a, idx) => (
-            <button
-              key={a.path}
-              type="button"
-              onClick={() => openFile(a.path, a.name)}
-              className={cn(
-                'px-2.5 py-1 rounded-md text-xs whitespace-nowrap transition-colors animate-fade-in',
-                activeArtifact?.path === a.path
-                  ? 'bg-blue-600 text-white font-medium'
-                  : 'bg-gray-800/80 text-gray-300 hover:bg-gray-700'
+      <div className="flex flex-1 min-h-0 min-w-0">
+        {showWorkspaceNavigator && (
+          <nav
+            aria-label="Workspace file navigator"
+            style={{ width: FILE_NAVIGATOR_WIDTH, minWidth: MIN_FILE_NAVIGATOR_WIDTH }}
+            className="min-h-0 overflow-y-auto border-r border-gray-800/80 bg-gray-950/30 p-2 space-y-0.5 animate-fade-in"
+          >
+            <div className="flex items-center justify-between px-2 py-0.5 text-[10px] text-gray-500">
+              <span
+                className="truncate font-mono"
+                title={browsingDir || effectiveWorkspace || 'Standalone brain'}
+              >
+                {browsingDir || effectiveWorkspace || 'Standalone conversation (no project folder)'}
+              </span>
+              {browsingDir && (
+                <button
+                  type="button"
+                  onClick={() => setBrowsingDir(null)}
+                  className="text-blue-400 hover:text-blue-300 ml-2 flex-shrink-0"
+                >
+                  Root
+                </button>
               )}
-              style={{ animationDelay: `${idx * 30}ms` }}
-            >
-              {a.name}
-            </button>
-          ))}
-        </div>
-      )}
-
-      {tab === 'files' && (
-        <div className="max-h-44 overflow-y-auto border-b border-gray-800/80 bg-gray-950/30 p-2 space-y-0.5 flex-shrink-0 animate-fade-in">
-          <div className="flex items-center justify-between px-2 py-0.5 text-[10px] text-gray-500">
-            <span
-              className="truncate font-mono"
-              title={browsingDir || effectiveWorkspace || 'Standalone brain'}
-            >
-              {browsingDir || effectiveWorkspace || 'Standalone conversation (no project folder)'}
-            </span>
-            {browsingDir && (
-              <button
-                type="button"
-                onClick={() => setBrowsingDir(null)}
-                className="text-blue-400 hover:text-blue-300 ml-2 flex-shrink-0"
-              >
-                Root
-              </button>
+            </div>
+            {workspaceFilesLoading ? (
+              <p className="text-xs text-gray-500 px-2 py-1 animate-fade-in">Loading workspace files…</p>
+            ) : workspaceFiles.length === 0 ? (
+              <p className="text-xs text-gray-500 px-2 py-1 animate-fade-in">
+                {browsingDir || effectiveWorkspace
+                  ? `No files listed in ${browsingDir || effectiveWorkspace}`
+                  : 'No workspace folder attached. Move this conversation into a project to browse project files.'}
+              </p>
+            ) : (
+              workspaceFiles.map((entry, idx) => (
+                <button
+                  key={entry.path}
+                  type="button"
+                  onClick={() => {
+                    if (entry.is_dir) {
+                      setBrowsingDir(entry.path);
+                    } else {
+                      openFile(entry.path, entry.name);
+                    }
+                  }}
+                  className={cn(
+                    'w-full flex items-center gap-2 px-2 py-1 rounded text-xs text-left transition-colors animate-fade-in',
+                    activeArtifact?.path === entry.path
+                      ? 'bg-blue-600/20 text-blue-300'
+                      : 'text-gray-300 hover:bg-gray-800/70'
+                  )}
+                  style={{ animationDelay: `${idx * 20}ms` }}
+                >
+                  {entry.is_dir ? (
+                    <Folder className="w-3.5 h-3.5 text-amber-400 flex-shrink-0 animate-pulse-subtle" />
+                  ) : (
+                    <FileText className="w-3.5 h-3.5 text-gray-400 flex-shrink-0" />
+                  )}
+                  <span className="truncate flex-1">{entry.name}</span>
+                </button>
+              ))
             )}
-          </div>
-          {workspaceFilesLoading ? (
-            <p className="text-xs text-gray-500 px-2 py-1 animate-fade-in">Loading workspace files…</p>
-          ) : workspaceFiles.length === 0 ? (
-            <p className="text-xs text-gray-500 px-2 py-1 animate-fade-in">
-              {browsingDir || effectiveWorkspace
-                ? `No files listed in ${browsingDir || effectiveWorkspace}`
-                : 'No workspace folder attached. Move this conversation into a project to browse project files.'}
-            </p>
-          ) : (
-            workspaceFiles.map((entry, idx) => (
-              <button
-                key={entry.path}
-                type="button"
-                onClick={() => {
-                  if (entry.is_dir) {
-                    setBrowsingDir(entry.path);
-                  } else {
-                    openFile(entry.path, entry.name);
-                  }
-                }}
-                className={cn(
-                  'w-full flex items-center gap-2 px-2 py-1 rounded text-xs text-left transition-colors animate-fade-in',
-                  activeArtifact?.path === entry.path
-                    ? 'bg-blue-600/20 text-blue-300'
-                    : 'text-gray-300 hover:bg-gray-800/70'
-                )}
-                style={{ animationDelay: `${idx * 20}ms` }}
-              >
-                {entry.is_dir ? (
-                  <Folder className="w-3.5 h-3.5 text-amber-400 flex-shrink-0 animate-pulse-subtle" />
-                ) : (
-                  <FileText className="w-3.5 h-3.5 text-gray-400 flex-shrink-0" />
-                )}
-                <span className="truncate flex-1">{entry.name}</span>
-              </button>
-            ))
-          )}
-        </div>
-      )}
+          </nav>
+        )}
 
       {/* Main Content Area by Tab */}
-      <div className="flex-1 overflow-y-auto p-3.5 min-h-0 select-text space-y-3">
+      <div className="flex-1 min-w-0 overflow-y-auto p-3.5 min-h-0 select-text space-y-3">
         {tab === 'changes' &&
           (filesChanged.length === 0 ? (
             <div className="flex flex-col items-center justify-center h-full text-center text-gray-500 px-4 animate-fade-in">
@@ -899,7 +895,10 @@ export function ArtifactPane() {
                         key={terminal.id}
                         onClick={() => {
                           setActiveSurface('artifact');
-                          setActiveTerminal(terminal.id);
+                          setActiveTerminal(
+                            terminal.id,
+                            terminalOwners.get(terminal.id) || activeConversationId
+                          );
                         }}
                         className={cn(
                           'flex items-center gap-2 px-2.5 py-1 rounded-md text-xs transition-colors cursor-pointer flex-shrink-0',
@@ -1008,6 +1007,7 @@ export function ArtifactPane() {
               </p>
             </div>
           ))}
+      </div>
       </div>
     </aside>
   );

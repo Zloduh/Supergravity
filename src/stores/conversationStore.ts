@@ -12,6 +12,11 @@ import * as agentIpc from '../ipc/agent';
 import { formatTauriError, isTauri } from '../utils/tauri';
 import { useAppStore } from './appStore';
 import { useTerminalStore } from './terminalStore';
+import {
+  appendThinkingBubble,
+  dismissThinkingBubble as removeThinkingBubble,
+  type ThinkingBubble,
+} from '../utils/thinkingBubbles';
 
 const DEFAULT_CONTEXT_LIMIT = 262144;
 const STREAM_DELTA_BATCH_MS = 50;
@@ -40,6 +45,7 @@ interface ConversationState {
   pendingQuestions: PendingQuestion[];
   pendingApprovals: PendingApproval[];
   pendingPlanReviews: PendingPlanReview[];
+  thinkingBubbles: ThinkingBubble[];
   telemetry: {
     modelState: 'ready' | 'thinking' | 'generating' | 'tooling' | string;
     tokensGenerated: number;
@@ -100,6 +106,8 @@ interface ConversationState {
   approveCommand: (approvalId: string, approved: boolean) => Promise<void>;
   submitPlanReview: (reviewId: string, approved: boolean, feedback?: string) => Promise<void>;
   clearError: () => void;
+  dismissThinkingBubble: (id: string) => void;
+  clearThinkingBubbles: () => void;
 }
 
 const DEMO_CONVERSATION: Conversation = {
@@ -134,8 +142,20 @@ function isTerminalTaskStatus(status: AgentTask['status']): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled';
 }
 
+export function filterPendingForConversation<T extends { conversation_id: string }>(
+  pending: readonly T[],
+  conversationId: string | null
+): T[] {
+  return conversationId
+    ? pending.filter((item) => item.conversation_id === conversationId)
+    : [];
+}
+
 export const useConversationStore = create<ConversationState>((set, get) => {
   let creatingConversation = false;
+  let listenerRefCount = 0;
+  let listenerInitPromise: Promise<void> | null = null;
+  let activeListenerCleanup: (() => void) | null = null;
 
   return {
     conversations: isTauri() ? [] : [DEMO_CONVERSATION],
@@ -151,6 +171,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
     pendingQuestions: [],
     pendingApprovals: [],
     pendingPlanReviews: [],
+    thinkingBubbles: [],
     telemetry: {
       modelState: 'ready',
       tokensGenerated: 0,
@@ -164,6 +185,9 @@ export const useConversationStore = create<ConversationState>((set, get) => {
 
     initListeners: async () => {
       if (!isTauri()) return () => {};
+      listenerRefCount += 1;
+      if (!listenerInitPromise) {
+        listenerInitPromise = (async () => {
 
       let pendingStreamDelta: {
         conversationId: string;
@@ -187,6 +211,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         const reasoningDelta = pending.reasoning.join('');
         set((state) => {
           const incomingId = pending.messageId;
+          const bubbleId = incomingId ?? state.streamingMessageId ?? 'streaming-reasoning';
           const isNewMessage = Boolean(
             incomingId && state.streamingMessageId && state.streamingMessageId !== incomingId
           );
@@ -197,10 +222,20 @@ export const useConversationStore = create<ConversationState>((set, get) => {
               (isNewMessage ? '' : state.streamingContent) + contentDelta,
             streamingReasoning:
               (isNewMessage ? '' : state.streamingReasoning) + reasoningDelta,
+            thinkingBubbles: reasoningDelta
+              ? appendThinkingBubble(
+                  state.thinkingBubbles,
+                  bubbleId,
+                  pending.conversationId,
+                  reasoningDelta
+                )
+              : state.thinkingBubbles,
           };
         });
       };
 
+      const unlisteners: Array<() => void> = [];
+      try {
       const un1 = await agentIpc.onAgentConversationUpdate((conv) => {
         if (conv.id === get().activeConversationId) {
           flushStreamDeltas();
@@ -216,6 +251,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
           };
         });
       });
+      unlisteners.push(un1);
 
       const un2 = await agentIpc.onAgentStreamDelta((delta) => {
         if (delta.conversation_id !== get().activeConversationId) return;
@@ -243,6 +279,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
           streamFlushTimer = setTimeout(flushStreamDeltas, STREAM_DELTA_BATCH_MS);
         }
       });
+      unlisteners.push(un2);
 
       const un3 = await agentIpc.onAgentTaskUpdate((task) => {
         const finished = isTerminalTaskStatus(task.status);
@@ -306,24 +343,55 @@ export const useConversationStore = create<ConversationState>((set, get) => {
             .catch(() => {});
         }
       });
+      unlisteners.push(un3);
 
       const un4 = await agentIpc.onAgentAskQuestion((q) => {
-        set((state) => ({
-          pendingQuestions: [...state.pendingQuestions, q],
-        }));
+        set((state) => {
+          const exists = state.pendingQuestions.some(
+            (pending) => pending.question_id === q.question_id
+          );
+          return {
+            pendingQuestions: exists
+              ? state.pendingQuestions.map((pending) =>
+                  pending.question_id === q.question_id ? q : pending
+                )
+              : [...state.pendingQuestions, q],
+          };
+        });
       });
+      unlisteners.push(un4);
 
       const un5 = await agentIpc.onAgentCommandApproval((a) => {
-        set((state) => ({
-          pendingApprovals: [...state.pendingApprovals, a],
-        }));
+        set((state) => {
+          const exists = state.pendingApprovals.some(
+            (pending) => pending.approval_id === a.approval_id
+          );
+          return {
+            pendingApprovals: exists
+              ? state.pendingApprovals.map((pending) =>
+                  pending.approval_id === a.approval_id ? a : pending
+                )
+              : [...state.pendingApprovals, a],
+          };
+        });
       });
+      unlisteners.push(un5);
 
       const un6 = await agentIpc.onAgentPlanReview((pr) => {
-        set((state) => ({
-          pendingPlanReviews: [...state.pendingPlanReviews, pr],
-        }));
+        set((state) => {
+          const exists = state.pendingPlanReviews.some(
+            (pending) => pending.review_id === pr.review_id
+          );
+          return {
+            pendingPlanReviews: exists
+              ? state.pendingPlanReviews.map((pending) =>
+                  pending.review_id === pr.review_id ? pr : pending
+                )
+              : [...state.pendingPlanReviews, pr],
+          };
+        });
       });
+      unlisteners.push(un6);
 
       const un7 = await agentIpc.onAgentTelemetry((t) => {
         set((state) => {
@@ -342,6 +410,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
           };
         });
       });
+      unlisteners.push(un7);
 
       const un8 = await agentIpc.onAgentBgTask((ev) => {
         set((state) => {
@@ -384,35 +453,53 @@ export const useConversationStore = create<ConversationState>((set, get) => {
           app.setArtifactPaneOpen(true);
         }
       });
+      unlisteners.push(un8);
 
       const un9 = await agentIpc.onAgentOpenTerminal((ev) => {
-        const isActiveConversation = ev.conversation_id === get().activeConversationId;
-        if (isActiveConversation) {
-          useTerminalStore.getState().setActiveSurface('artifact');
-        }
         if (ev.terminal) {
           useTerminalStore
             .getState()
-            .registerTerminal(ev.terminal, ev.conversation_id, isActiveConversation);
+            .registerTerminal(ev.terminal, ev.conversation_id, true);
         }
-        if (isActiveConversation) {
-          const app = useAppStore.getState();
-          app.setArtifactPaneTab('terminal');
-          app.setArtifactPaneOpen(true);
-        }
+        useTerminalStore.getState().setActiveSurface('artifact');
+        const app = useAppStore.getState();
+        app.setArtifactPaneTab('terminal');
+        app.setArtifactPaneOpen(true);
       });
+      unlisteners.push(un9);
 
-      return () => {
+      activeListenerCleanup = () => {
         flushStreamDeltas();
-        un1();
-        un2();
-        un3();
-        un4();
-        un5();
-        un6();
-        un7();
-        un8();
-        un9();
+        for (const unlisten of unlisteners) unlisten();
+      };
+      } catch (error) {
+        for (const unlisten of unlisteners) unlisten();
+        throw error;
+      }
+        })().catch((error) => {
+          listenerInitPromise = null;
+          throw error;
+        });
+      }
+
+      try {
+        await listenerInitPromise;
+      } catch (error) {
+        listenerRefCount = Math.max(0, listenerRefCount - 1);
+        throw error;
+      }
+
+      let cleaned = false;
+      return () => {
+        if (cleaned) return;
+        cleaned = true;
+        listenerRefCount = Math.max(0, listenerRefCount - 1);
+        if (listenerRefCount === 0) {
+          const cleanup = activeListenerCleanup;
+          activeListenerCleanup = null;
+          listenerInitPromise = null;
+          cleanup?.();
+        }
       };
     },
 
@@ -437,6 +524,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
                     contextTokens: 0,
                     contextLimit: DEFAULT_CONTEXT_LIMIT,
                   },
+                  thinkingBubbles: [],
                 }
               : {}),
             loading: false,
@@ -589,6 +677,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
                     contextTokens: 0,
                     contextLimit: DEFAULT_CONTEXT_LIMIT,
                   },
+                  thinkingBubbles: [],
                 }
               : {}),
           };
@@ -613,6 +702,8 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         streamingReasoning: '',
         streamingMessageId: null,
         isStreaming: false,
+        thinkingBubbles:
+          conversationId === state.activeConversationId ? state.thinkingBubbles : [],
       }));
     },
 
@@ -821,6 +912,9 @@ export const useConversationStore = create<ConversationState>((set, get) => {
     },
 
     answerQuestion: async (questionId, answers) => {
+      if (!get().pendingQuestions.some((question) => question.question_id === questionId)) {
+        return;
+      }
       set((state) => ({
         pendingQuestions: state.pendingQuestions.filter((q) => q.question_id !== questionId),
       }));
@@ -834,6 +928,9 @@ export const useConversationStore = create<ConversationState>((set, get) => {
     },
 
     approveCommand: async (approvalId, approved) => {
+      if (!get().pendingApprovals.some((approval) => approval.approval_id === approvalId)) {
+        return;
+      }
       set((state) => ({
         pendingApprovals: state.pendingApprovals.filter((a) => a.approval_id !== approvalId),
       }));
@@ -847,6 +944,9 @@ export const useConversationStore = create<ConversationState>((set, get) => {
     },
 
     submitPlanReview: async (reviewId, approved, feedback) => {
+      if (!get().pendingPlanReviews.some((review) => review.review_id === reviewId)) {
+        return;
+      }
       set((state) => ({
         pendingPlanReviews: state.pendingPlanReviews.filter((r) => r.review_id !== reviewId),
       }));
@@ -863,5 +963,10 @@ export const useConversationStore = create<ConversationState>((set, get) => {
     },
 
     clearError: () => set({ error: null }),
+    dismissThinkingBubble: (id) =>
+      set((state) => ({
+        thinkingBubbles: removeThinkingBubble(state.thinkingBubbles, id),
+      })),
+    clearThinkingBubbles: () => set({ thinkingBubbles: [] }),
   };
 });

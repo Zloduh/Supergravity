@@ -34,7 +34,7 @@ Keep frontmatter names unique across bundled skills. When consolidating skills,
 preserve their operational details in references and explicitly state any
 loading rules that separate skills previously enforced.
 
-The current bundle contains 18 skill directories. `find-skills` is discovered
+The current bundle contains 19 skill directories. `find-skills` is discovered
 from `~/.agents/skills/` and is not part of the bundled catalog.
 
 ## Adding, renaming, or removing a shipped skill

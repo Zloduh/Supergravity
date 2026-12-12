@@ -1181,6 +1181,29 @@ mod tests {
 
     static ENV_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    #[test]
+    fn chat_messages_serialize_image_data_urls_as_vision_content_blocks() {
+        let image_url = "data:image/png;base64,AAAA";
+        let message = ChatMessage {
+            role: MessageRole::User,
+            content: "What is in this picture?".to_string(),
+            images: vec![image_url.to_string()],
+            reasoning_content: None,
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        };
+
+        let serialized = serde_json::to_value(message).unwrap();
+        let content = serialized["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "What is in this picture?");
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], image_url);
+        assert!(serialized.get("images").is_none());
+    }
+
     async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];

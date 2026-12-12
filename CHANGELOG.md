@@ -32,6 +32,75 @@ published.
 - k9s search and filter modes no longer trigger on ordinary comment lines;
   they require the lone-slash and `f/` prompts.
 
+## [0.1.18] - 2026-12-11
+
+### Summary
+
+Adds live configuration reload, a split workspace navigator, configurable
+approval keys, optional reasoning bubbles, and more reliable long-running agent
+tasks. Agent-opened terminals no longer switch the user's active conversation.
+
+### Added
+
+- Reasoning can appear in dismissible live bubbles, inline, or both. Bubble
+  display is optional and defaults to the existing inline behavior.
+- Settings can capture approve/deny keybinds for pending shell approvals.
+  Defaults are `y` and `n`; keys are ignored in text inputs and while Settings
+  is open.
+- The auxiliary Files and Artifacts tabs now show a full-height workspace
+  navigator beside the selected preview.
+- The agent receives a built-in `internal-tools` skill documenting tool names,
+  parameter casing, required arguments, and availability gates.
+
+### Fixed
+
+- Long conversations now auto-compact before the inherited provider context
+  limit: the agent works within 80% of the reported window or 262,144-token
+  fallback, reserving the remainder for responses, pending tool output, and
+  estimate drift.
+- Agent-opened terminals activate the returned terminal in the Aux Pane without
+  switching the active chat. Terminal tabs stay with their owning
+  conversations, exited sessions leave active lists, and optional commands wait
+  for viewport and shell readiness before being sent.
+- Questions, command approvals, and plan reviews are deduplicated and scoped to
+  their conversation. Submitting an already-resolved prompt is a no-op.
+- Assistant narration accompanying tool calls now appears as a visible
+  transcript card even when the tool activity group is collapsed.
+- External edits to `config.toml` now reload while the app runs. Settings
+  refuses a stale save and asks the user to reload rather than overwrite an
+  external edit.
+
+### Changed
+
+- The context gauge and Settings now show the 80% working cap used by
+  auto-compaction, not the raw inherited provider limit. Explicit Context Length
+  remains unchanged.
+- Max Iterations now supports 1–1000, honors the configured value in goal mode,
+  and defaults consistently to 50. Three consecutive empty responses with no
+  tool calls stop with a clear stall message.
+- Project and application settings retain their existing defaults when new
+  fields are absent. New approval keys default to `y`/`n`; reasoning display
+  defaults to inline.
+
+### Upgrade and compatibility notes
+
+- Existing configuration files remain readable. The new UI preferences receive
+  defaults when absent; Max Iterations is clamped to 1–1000.
+- Inherited context continues to use an 80% working cap, with the remaining
+  20% reserved. This is a fixed fraction rather than a Max Tokens-aware reserve,
+  so a very high output limit can consume some of it.
+
+### Known issues
+
+- A separate AI vision regression is still untriaged because no current
+  provider/model-specific reproduction is available. The previously fixed
+  top-level `architecture.input_modalities` detection issue is included in
+  v0.1.17.
+- Approval keybinds were covered by automated tests but were not manually
+  exercised because no command approval prompt arose during the retest.
+- The context-headroom change was verified by tests and builds; a long run
+  against a real provider was not exercised for this change.
+
 ## [0.1.17] - 2026-12-11
 
 ### Summary

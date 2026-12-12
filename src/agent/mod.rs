@@ -31,6 +31,22 @@ use crate::fs as fs_mod;
 
 pub mod html_convert;
 
+const EMPTY_RESPONSE_RETRY_LIMIT: u32 = 2;
+
+fn should_retry_unproductive_response(
+    content: &str,
+    tool_call_count: usize,
+    retry_count: u32,
+) -> bool {
+    content.trim().is_empty()
+        && tool_call_count == 0
+        && retry_count < EMPTY_RESPONSE_RETRY_LIMIT
+}
+
+fn effective_max_iterations(configured_limit: u32) -> u32 {
+    configured_limit.clamp(1, crate::config::MAX_AGENT_ITERATIONS)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentTask {
     pub id: String,
@@ -2206,7 +2222,6 @@ impl AgentEngineInner {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Conversation not found"))?;
 
-        let is_goal_mode = prompt.starts_with("Autonomous Goal Mode:");
         let is_compact_cmd = prompt.trim() == "/compact"
             || prompt.starts_with("Summarize our conversation so far into key decisions, current state, and next steps.");
         if append_user_msg && !is_compact_cmd {
@@ -2275,12 +2290,7 @@ impl AgentEngineInner {
         let effective_provider_id = provider_id.or_else(|| conversation.provider_id.clone());
         let mut edits_since_plan_update: usize = 0;
         let mut empty_response_retries: u32 = 0;
-
-        let effective_max_iterations = if is_goal_mode {
-            agent_config.max_iterations.max(200)
-        } else {
-            agent_config.max_iterations
-        };
+        let effective_max_iterations = effective_max_iterations(agent_config.max_iterations);
 
         if is_compact_cmd {
             let provider = self
@@ -2751,10 +2761,16 @@ impl AgentEngineInner {
             let _ = self.persist_conversation(&conversation).await;
             self.emit_conversation(&conversation).await;
 
-            // If no tool calls, check whether the model actually produced a response or got cut off mid-thought
+            // Treat repeated empty, tool-free responses as a stalled turn. The
+            // existing bounded retry is the stall guard; keep its final fallback
+            // distinct from a run that merely reaches the configured iteration cap.
             if tool_calls.is_empty() {
                 if full_content.trim().is_empty() {
-                    if empty_response_retries < 2 {
+                    if should_retry_unproductive_response(
+                        &full_content,
+                        tool_calls.len(),
+                        empty_response_retries,
+                    ) {
                         empty_response_retries += 1;
                         conversation.messages.push(ConversationMessage {
                             id: Uuid::new_v4().to_string(),
@@ -2776,7 +2792,10 @@ impl AgentEngineInner {
                         self.emit_conversation(&conversation).await;
                         continue;
                     }
-                    let fallback = "⚠️ Model stopped mid-thought with no output or tool call (likely hit token/context limit). Reply `continue` or compact context.".to_string();
+                    let fallback = format!(
+                        "⚠️ Agent stalled after {} consecutive empty responses with no text or tool calls. The task was stopped to avoid wasting iterations. Reply `continue` or compact context.",
+                        EMPTY_RESPONSE_RETRY_LIMIT + 1
+                    );
                     if let Some(m) = conversation.messages.iter_mut().find(|m| m.id == assistant_msg_id) {
                         m.content = fallback.clone();
                     }
@@ -3350,6 +3369,7 @@ impl AgentEngineInner {
                 } else {
                     None
                 };
+                let created_terminal = existing_terminal.is_none();
 
                 let terminal = match existing_terminal {
                     Some(t) => {
@@ -3379,8 +3399,8 @@ impl AgentEngineInner {
                                 shell: None,
                                 args: None,
                                 cwd,
-                                cols: Some(100),
-                                rows: Some(28),
+                                cols: None,
+                                rows: None,
                             })
                             .await
                         {
@@ -3399,32 +3419,107 @@ impl AgentEngineInner {
                     }
                 };
 
+                let app_handle = self.app_handle.read().await.clone();
+                let Some(app_handle) = app_handle else {
+                    if created_terminal {
+                        if let Err(cleanup_error) =
+                            self.terminal_manager.kill_terminal(&terminal.id).await
+                        {
+                            return format!(
+                                "Failed to open terminal in the Aux Pane: application window is unavailable; terminal cleanup failed: {cleanup_error}"
+                            );
+                        }
+                    }
+                    return "Failed to open terminal in the Aux Pane: application window is unavailable.".to_string();
+                };
+                if let Err(error) = app_handle.emit(
+                    "agent-open-terminal",
+                    serde_json::json!({
+                        "conversation_id": conversation_id,
+                        "terminal": terminal,
+                    }),
+                ) {
+                    if created_terminal {
+                        if let Err(cleanup_error) =
+                            self.terminal_manager.kill_terminal(&terminal.id).await
+                        {
+                            return format!(
+                                "Failed to show terminal {} in the Aux Pane: {error}; terminal cleanup failed: {cleanup_error}",
+                                terminal.id
+                            );
+                        }
+                    }
+                    return format!(
+                        "Failed to show terminal {} in the Aux Pane: {error}",
+                        terminal.id
+                    );
+                }
+
                 if let Some(cmd_str) = cmd {
                     if !cmd_str.trim().is_empty() {
-                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        match self
+                            .terminal_manager
+                            .wait_for_ui_ready(
+                                &terminal.id,
+                                std::time::Duration::from_secs(10),
+                            )
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                return format!(
+                                    "Terminal {} opened, but its viewport did not become ready; command was not run.",
+                                    terminal.id
+                                )
+                            }
+                            Err(error) => {
+                                return format!(
+                                    "Terminal {} opened, but viewport readiness failed: {error}",
+                                    terminal.id
+                                )
+                            }
+                        }
+                        match self
+                            .terminal_manager
+                            .wait_for_initial_output(
+                                &terminal.id,
+                                std::time::Duration::from_secs(10),
+                            )
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                return format!(
+                                    "Terminal {} opened, but the shell produced no startup output; command was not run.",
+                                    terminal.id
+                                )
+                            }
+                            Err(error) => {
+                                return format!(
+                                    "Terminal {} opened, but shell readiness failed: {error}",
+                                    terminal.id
+                                )
+                            }
+                        }
                         let payload = if cmd_str.ends_with('\n') {
                             cmd_str.to_string()
                         } else {
                             format!("{}\n", cmd_str)
                         };
-                        let _ = self
+                        if let Err(error) = self
                             .terminal_manager
                             .write_terminal(crate::terminal::WriteTerminalRequest {
                                 terminal_id: terminal.id.clone(),
                                 data: payload,
                             })
-                            .await;
+                            .await
+                        {
+                            return format!(
+                                "Terminal {} opened, but the initial command could not be written: {error}",
+                                terminal.id
+                            );
+                        }
                     }
-                }
-
-                if let Some(handle) = self.app_handle.read().await.as_ref() {
-                    let _ = handle.emit(
-                        "agent-open-terminal",
-                        serde_json::json!({
-                            "conversation_id": conversation_id,
-                            "terminal": terminal,
-                        }),
-                    );
                 }
 
                 match cmd {
@@ -4468,7 +4563,7 @@ impl AgentEngineInner {
         provider_context_length: Option<u32>,
         llm_config: &crate::config::LLMConfig,
     ) -> u32 {
-        if llm_config.inherit_model_settings {
+        let window = if llm_config.inherit_model_settings {
             provider_context_length
                 .filter(|context_length| *context_length > 0)
                 .unwrap_or(crate::config::INHERITED_CONTEXT_FALLBACK)
@@ -4477,6 +4572,27 @@ impl AgentEngineInner {
                 .context_length
                 .filter(|context_length| *context_length > 0)
                 .unwrap_or(crate::config::INHERITED_CONTEXT_FALLBACK)
+        };
+        Self::apply_context_headroom(window, llm_config.inherit_model_settings)
+    }
+
+    /// Reserve headroom inside the working window.
+    ///
+    /// The inherited branch and the fallback branch are both scaled, so a
+    /// provider that reports no window does not keep the old overflow
+    /// behaviour. The explicit (non-inheriting) branch is left literal: there
+    /// the user typed the number themselves and means it as the cap.
+    /// A window too small to survive the reservation is returned unchanged
+    /// rather than collapsing to zero, which would disable compaction entirely.
+    fn apply_context_headroom(window: u32, inherit: bool) -> u32 {
+        if !inherit {
+            return window;
+        }
+        let headroom = crate::config::INHERITED_CONTEXT_HEADROOM_PERCENT;
+        let reserved = (window as u64 * headroom as u64) / 100;
+        match u32::try_from(reserved) {
+            Ok(scaled) if scaled > 0 => scaled,
+            _ => window,
         }
     }
 
@@ -4637,7 +4753,7 @@ impl AgentEngineInner {
             id: Uuid::new_v4().to_string(),
             role: "user".to_string(),
             content: format!(
-                "[Auto-Compacted Context at ~{} / {} tokens (80% threshold, 20% remaining)]\n\n{}{}",
+                "[Auto-Compacted Context at ~{} / {} tokens (80% of the working window, 20% remaining)]\n\n{}{}",
                 estimated, effective_ctx, summary_body, files_note
             ),
             images: vec![],
@@ -4705,24 +4821,74 @@ mod tests {
     }
 
     #[test]
-    fn inherited_context_uses_provider_window_or_large_fallback() {
+    fn iteration_limit_honors_configured_values_without_a_goal_mode_floor() {
+        assert_eq!(effective_max_iterations(50), 50);
+        assert_eq!(effective_max_iterations(201), 201);
+        assert_eq!(
+            effective_max_iterations(crate::config::MAX_AGENT_ITERATIONS),
+            1000
+        );
+    }
+
+    #[test]
+    fn repeated_empty_tool_free_responses_trip_the_stall_guard() {
+        assert!(should_retry_unproductive_response("", 0, 0));
+        assert!(should_retry_unproductive_response("  ", 0, 1));
+        assert!(!should_retry_unproductive_response(
+            "",
+            0,
+            EMPTY_RESPONSE_RETRY_LIMIT
+        ));
+
+        assert!(!should_retry_unproductive_response("", 1, 0));
+        assert!(!should_retry_unproductive_response("I found it.", 0, 0));
+    }
+
+    #[test]
+    fn inherited_context_reserves_headroom_below_provider_window() {
         let mut config = crate::config::LLMConfig::default();
         config.context_length = Some(32768);
+
+        // Inheriting with a reported window: the agent works in 80% of it.
         assert_eq!(
+            AgentEngineInner::effective_context_length(Some(262144), &config),
+            262144 * 80 / 100
+        );
+        // Inheriting with no reported window: the fallback is reserved too,
+        // otherwise the no-report case keeps overflowing.
+        assert_eq!(
+            AgentEngineInner::effective_context_length(None, &config),
+            crate::config::INHERITED_CONTEXT_FALLBACK * 80 / 100
+        );
+        assert_ne!(
             AgentEngineInner::effective_context_length(None, &config),
             crate::config::INHERITED_CONTEXT_FALLBACK
         );
-        assert_eq!(
-            AgentEngineInner::effective_context_length(Some(262144), &config),
-            262144
-        );
 
+        // Explicit window: the user typed the number, so it stays literal.
         config.inherit_model_settings = false;
         config.context_length = Some(8192);
         assert_eq!(
             AgentEngineInner::effective_context_length(Some(262144), &config),
             8192
         );
+    }
+
+    #[test]
+    fn context_headroom_never_collapses_a_tiny_window_to_zero() {
+        // A window below the reservation granularity must not become 0,
+        // because effective_ctx == 0 disables compaction altogether.
+        let mut config = crate::config::LLMConfig::default();
+        config.inherit_model_settings = false;
+        config.context_length = Some(1);
+        assert_eq!(
+            AgentEngineInner::effective_context_length(Some(1), &config),
+            1
+        );
+        assert_eq!(AgentEngineInner::apply_context_headroom(1, true), 1);
+        assert_eq!(AgentEngineInner::apply_context_headroom(1000, true), 800);
+        // Inheriting is what triggers the reservation.
+        assert_eq!(AgentEngineInner::apply_context_headroom(1000, false), 1000);
     }
 
     #[test]
@@ -5259,6 +5425,10 @@ mod tests {
         assert!(compacted, "Expected auto-compaction at >= 80% of context_length");
         assert_eq!(conv.messages[0].role, "user");
         assert!(conv.messages[0].content.contains("[Auto-Compacted Context"));
+        assert!(
+            conv.messages[0].content.contains("80% of the working window"),
+            "Compaction marker should describe the reserved headroom"
+        );
         assert!(conv.messages.len() < 12);
         assert_eq!(conv.archived_messages.len(), 24);
         // Must not start the preserved tail with an orphaned tool result

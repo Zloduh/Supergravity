@@ -1,5 +1,6 @@
 import { useState, useRef, useMemo, useEffect } from 'react';
 import {
+  filterPendingForConversation,
   useConversationStore,
   type ConversationMessage,
   type PendingQuestion,
@@ -10,6 +11,7 @@ import { useAppStore } from '../stores/appStore';
 import { useAutoScroll } from '../hooks/useAutoScroll';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { TokenSpeedHistory } from './TokenSpeedHistory';
+import { ThinkingBubbleStack } from './ThinkingBubbleStack';
 import {
   MessageSquare,
   Send,
@@ -44,29 +46,17 @@ import {
   formatMessageDayLabel,
   formatMessageTimestamp,
   getActivitySpeaker,
-  getMessageDayKey,
 } from '../utils/messagePresentation';
-
-function extractThinkBlocks(
-  content: string,
-  reasoningContent?: string
-): { thinking: string; body: string } {
-  let thinking = reasoningContent || '';
-  let body = content || '';
-  const regex = /<think>([\s\S]*?)<\/think>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(content)) !== null) {
-    thinking += (thinking ? '\n\n' : '') + match[1].trim();
-  }
-  body = body.replace(regex, '').trim();
-  // Handle unclosed <think> during streaming
-  const openIdx = body.toLowerCase().indexOf('<think>');
-  if (openIdx !== -1) {
-    thinking += (thinking ? '\n\n' : '') + body.slice(openIdx + 7).trim();
-    body = body.slice(0, openIdx).trim();
-  }
-  return { thinking: thinking.trim(), body };
-}
+import {
+  buildTranscriptItems,
+  extractThinkBlocks,
+} from '../utils/transcriptItems';
+import {
+  listenForWindowBlur,
+  shouldShowInlineThinking,
+  shouldShowThinkingBubbles,
+} from '../utils/thinkingBubbles';
+import { shouldBlurComposerForApprovalEscape } from '../utils/approvalShortcuts';
 
 function summarizeToolCall(toolName: string, argsText?: string): string {
   if (!argsText) return toolName;
@@ -281,6 +271,7 @@ function AssistantActivityGroup({
   createdAt,
   elapsedSec = 0,
   liveThinking = '',
+  showInlineThinking = true,
   onPreviewArtifact,
 }: {
   steps: ConversationMessage[];
@@ -289,6 +280,7 @@ function AssistantActivityGroup({
   createdAt?: string;
   elapsedSec?: number;
   liveThinking?: string;
+  showInlineThinking?: boolean;
   onPreviewArtifact: (title: string, content: string, language?: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -349,7 +341,7 @@ function AssistantActivityGroup({
             );
             return (
               <div key={msg.id} className="space-y-1">
-                {thinking && <ThinkingBlock content={thinking} />}
+                {thinking && showInlineThinking && <ThinkingBlock content={thinking} />}
                 {body && (
                   <div className="text-xs text-gray-400 leading-relaxed">
                     <MarkdownRenderer content={body} />
@@ -382,7 +374,7 @@ function AssistantActivityGroup({
               </div>
             );
           })}
-          {isLive && liveThinking && (
+          {isLive && liveThinking && showInlineThinking && (
             <ThinkingBlock content={liveThinking} defaultOpen isLive />
           )}
         </div>
@@ -480,15 +472,20 @@ function AskQuestionWidget({
 function CommandApprovalWidget({
   item,
   onDecision,
+  position,
 }: {
   item: PendingApproval;
   onDecision: (approved: boolean) => void;
+  position: string;
 }) {
   return (
     <div className="my-3 p-4 rounded-xl border border-amber-500/40 bg-amber-950/20 space-y-2 animate-fade-in">
-      <div className="flex items-center gap-2 text-sm font-medium text-amber-300">
-        <ShieldAlert className="w-4 h-4 animate-pulse-subtle" />
-        <span>Approve Command Execution?</span>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-sm font-medium text-amber-300">
+          <ShieldAlert className="w-4 h-4 animate-pulse-subtle" />
+          <span>Approve Command Execution?</span>
+        </div>
+        <span className="text-[11px] text-gray-500 tabular-nums">{position}</span>
       </div>
       <p className="text-xs text-gray-300">{item.summary}</p>
       <pre className="p-2 rounded bg-gray-950 border border-gray-800 text-xs font-mono text-amber-200 overflow-x-auto select-text">
@@ -585,6 +582,10 @@ const SLASH_COMMANDS = [
   { cmd: '/browser', desc: 'Delegate web navigation and UI testing to the browser subagent' },
 ];
 const INHERITED_CONTEXT_FALLBACK = 262144;
+// Mirrors INHERITED_CONTEXT_HEADROOM_PERCENT in the Rust core: when inheriting,
+// the agent works in 80% of the provider window and reserves the rest as
+// headroom for the reply, unpersisted tool results, and estimate drift.
+const INHERITED_CONTEXT_HEADROOM_PERCENT = 80;
 
 export function MainContent() {
   const {
@@ -601,6 +602,7 @@ export function MainContent() {
     pendingQuestions,
     pendingApprovals,
     pendingPlanReviews,
+    thinkingBubbles,
     telemetry,
     tokenSpeedHistoryByConversation,
     sendMessage,
@@ -611,6 +613,8 @@ export function MainContent() {
     approveCommand,
     submitPlanReview,
     clearError,
+    dismissThinkingBubble,
+    clearThinkingBubbles,
     loading,
     error,
   } = useConversationStore();
@@ -642,6 +646,21 @@ export function MainContent() {
   } = useAppStore();
 
   const projects = config.workspace.projects || [];
+  const thinkingDisplay = config.ui.thinking_display ?? 'inline';
+  const showInlineThinking = shouldShowInlineThinking(thinkingDisplay);
+  const showThinkingBubbles = shouldShowThinkingBubbles(thinkingDisplay);
+  const visiblePendingQuestions = filterPendingForConversation(
+    pendingQuestions,
+    activeConversationId
+  );
+  const visiblePendingApprovals = filterPendingForConversation(
+    pendingApprovals,
+    activeConversationId
+  );
+  const visiblePendingPlanReviews = filterPendingForConversation(
+    pendingPlanReviews,
+    activeConversationId
+  );
   const activeProjectId =
     activeConversation?.project_id || config.workspace.active_project_id || null;
   const activeProject = projects.find((p) => p.id === activeProjectId) || null;
@@ -668,6 +687,10 @@ export function MainContent() {
   const [showSideGauges, setShowSideGauges] = useState(true);
 
   useEffect(() => {
+    return listenForWindowBlur(clearThinkingBubbles);
+  }, [clearThinkingBubbles]);
+
+  useEffect(() => {
     const el = composerRowRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const update = () => setShowSideGauges(el.getBoundingClientRect().width >= 740);
@@ -687,8 +710,8 @@ export function MainContent() {
       activeConversation?.archived_messages?.length,
       streamingContent,
       streamingReasoning,
-      pendingQuestions.length,
-      pendingApprovals.length,
+      visiblePendingQuestions.length,
+      visiblePendingApprovals.length,
     ]);
 
   const activeProvider =
@@ -1066,97 +1089,10 @@ export function MainContent() {
     return () => clearInterval(id);
   }, [isStreaming]);
 
-  type RenderItem =
-    | { kind: 'day-separator'; id: string; createdAt: string }
-    | { kind: 'user'; message: ConversationMessage }
-    | {
-        kind: 'activity';
-        id: string;
-        steps: ConversationMessage[];
-        isLive: boolean;
-      }
-    | {
-        kind: 'assistant';
-        message: ConversationMessage;
-        isLastAssistant: boolean;
-        thinking: string;
-        body: string;
-      };
-
-  const renderItems = useMemo<RenderItem[]>(() => {
-    const items: RenderItem[] = [];
-    let activitySteps: ConversationMessage[] = [];
-    let previousDayKey: string | null = null;
-
-    const flushActivity = (isLive: boolean) => {
-      if (activitySteps.length === 0) return;
-      items.push({
-        kind: 'activity',
-        id: `activity-${activitySteps[0].id}`,
-        steps: activitySteps,
-        isLive,
-      });
-      activitySteps = [];
-    };
-
-    for (let i = 0; i < visibleMessages.length; i++) {
-      const msg = visibleMessages[i];
-      const dayKey = getMessageDayKey(msg.created_at);
-      if (dayKey && dayKey !== previousDayKey) {
-        flushActivity(false);
-        items.push({
-          kind: 'day-separator',
-          id: `day-${dayKey}-${msg.id}`,
-          createdAt: msg.created_at,
-        });
-        previousDayKey = dayKey;
-      }
-
-      if (msg.role === 'user') {
-        flushActivity(false);
-        items.push({ kind: 'user', message: msg });
-        continue;
-      }
-
-      const { thinking, body } = extractThinkBlocks(
-        msg.content,
-        msg.reasoning_content
-      );
-      const hasTools = Boolean(msg.tool_calls && msg.tool_calls.length > 0);
-      const nextIsAssistant =
-        i + 1 < visibleMessages.length && visibleMessages[i + 1].role === 'assistant';
-      const isLastMsg = i === visibleMessages.length - 1;
-
-      // Group intermediate steps (tool calls, thinking-only turns, or multi-turn assistant steps)
-      if (hasTools || !body.trim() || nextIsAssistant) {
-        activitySteps.push(msg);
-        // If this is the final message, has body, and has no tools, flush activity and show body
-        if (isLastMsg && body.trim() && !hasTools) {
-          activitySteps.pop();
-          flushActivity(false);
-          items.push({
-            kind: 'assistant',
-            message: msg,
-            isLastAssistant: true,
-            thinking,
-            body,
-          });
-        }
-      } else {
-        flushActivity(false);
-        items.push({
-          kind: 'assistant',
-          message: msg,
-          isLastAssistant: isLastMsg,
-          thinking,
-          body,
-        });
-      }
-    }
-
-    flushActivity(isStreaming);
-    return items;
-  }, [visibleMessages, isStreaming]);
+  const renderItems = useMemo(
+    () => buildTranscriptItems(visibleMessages, isStreaming),
+    [visibleMessages, isStreaming]
+  );
 
   return (
     <main className="flex flex-1 h-full flex-col bg-[#0b0f17] relative min-w-0">
@@ -1286,6 +1222,13 @@ export function MainContent() {
         </div>
       </header>
 
+      {showThinkingBubbles && (
+        <ThinkingBubbleStack
+          bubbles={thinkingBubbles}
+          onDismiss={dismissThinkingBubble}
+        />
+      )}
+
       {/* Inline Provider / Task Error Banners */}
       {(error || providerError) && (
         <div
@@ -1398,6 +1341,7 @@ export function MainContent() {
                 createdAt={item.isLive ? streamStartedAt ?? undefined : undefined}
                 elapsedSec={item.isLive ? streamElapsedSec : 0}
                 liveThinking={item.isLive ? streamingReasoning : ''}
+                showInlineThinking={showInlineThinking}
                 onPreviewArtifact={(title, content, language) =>
                   setActiveArtifact({ title, content, language })
                 }
@@ -1459,7 +1403,7 @@ export function MainContent() {
               className="max-w-4xl mx-auto group animate-fade-in"
             >
               <MessageMeta speaker="Assistant" createdAt={message.created_at} />
-              {thinking && <ThinkingBlock content={thinking} />}
+              {thinking && showInlineThinking && <ThinkingBlock content={thinking} />}
               {body && (
                 <div className="text-[14px] leading-relaxed text-gray-200 select-text">
                   <MarkdownRenderer content={body} />
@@ -1551,6 +1495,7 @@ export function MainContent() {
                     createdAt={streamStartedAt ?? undefined}
                     elapsedSec={!body ? streamElapsedSec : 0}
                     liveThinking={thinking}
+                    showInlineThinking={showInlineThinking}
                     onPreviewArtifact={(title, content, language) =>
                       setActiveArtifact({ title, content, language })
                     }
@@ -1558,7 +1503,7 @@ export function MainContent() {
                 )}
                 {body && (
                   <>
-                    {(!thinking || hasLiveActivity) && (
+                    {(!showInlineThinking || !thinking || hasLiveActivity) && (
                       <MessageMeta speaker="Assistant" createdAt={streamStartedAt ?? undefined} />
                     )}
                     <div className="text-[14px] leading-relaxed text-gray-200 select-text">
@@ -1571,7 +1516,7 @@ export function MainContent() {
           })()}
 
         {/* Pending Interactive Questions */}
-        {pendingQuestions.map((q) => (
+        {visiblePendingQuestions.map((q) => (
           <div key={q.question_id} className="max-w-4xl mx-auto animate-fade-in">
             <AskQuestionWidget
               item={q}
@@ -1581,17 +1526,18 @@ export function MainContent() {
         ))}
 
         {/* Pending Command Approvals */}
-        {pendingApprovals.map((a) => (
+        {visiblePendingApprovals.map((a, index) => (
           <div key={a.approval_id} className="max-w-4xl mx-auto animate-fade-in">
             <CommandApprovalWidget
               item={a}
+              position={`${index + 1} of ${visiblePendingApprovals.length}`}
               onDecision={(ok) => approveCommand(a.approval_id, ok)}
             />
           </div>
         ))}
 
         {/* Pending Implementation Plan Reviews */}
-        {pendingPlanReviews.map((pr) => (
+        {visiblePendingPlanReviews.map((pr) => (
           <div key={pr.review_id} className="max-w-4xl mx-auto animate-fade-in">
             <PlanReviewWidget
               item={pr}
@@ -1644,8 +1590,18 @@ export function MainContent() {
             100,
             Math.round((ctxTokens / Math.max(1, configuredWindow)) * 100)
           );
-          const appWindow = (config.llm?.inherit_model_settings ?? true)
-            ? providerWindow || telemetry.contextLimit || INHERITED_CONTEXT_FALLBACK
+          const inheritsModelSettings = config.llm?.inherit_model_settings ?? true;
+          const inheritedWindow =
+            providerWindow || telemetry.contextLimit || INHERITED_CONTEXT_FALLBACK;
+          // The agent reserves headroom inside an inherited window, so the gauge
+          // must show the same reduced cap it actually compacts against.
+          const appWindow = inheritsModelSettings
+            ? Math.max(
+                1,
+                Math.floor(
+                  (inheritedWindow * INHERITED_CONTEXT_HEADROOM_PERCENT) / 100
+                )
+              )
             : configuredWindow;
           const appPct = Math.min(100, Math.round((ctxTokens / Math.max(1, appWindow)) * 100));
           const providerPct = providerWindow
@@ -1704,13 +1660,13 @@ export function MainContent() {
                     </span>
                     <span
                       className="text-gray-500"
-                      title={`Estimated/observed prompt usage: ${ctxTokens} tokens. Effective app window: ${appWindow} tokens. Configured window: ${configuredWindow} tokens. Provider-reported window: ${providerWindow ?? 'unavailable'} tokens.`}
+                      title={`Estimated/observed prompt usage: ${ctxTokens} tokens. Effective app window: ${appWindow} tokens (80% of the inherited window; the rest is reserved headroom). Configured window: ${configuredWindow} tokens. Provider-reported window: ${providerWindow ?? 'unavailable'} tokens.`}
                     >
                       {formatK(ctxTokens)} used · app {formatLimitK(appWindow)} ({appPct}%) ·
                       {' provider '}
                       {providerWindow
                         ? `${formatLimitK(providerWindow)} (${providerPct}%)`
-                        : `unreported (using ${formatLimitK(telemetry.contextLimit || INHERITED_CONTEXT_FALLBACK)} fallback)`}
+                        : `unreported (using ${formatLimitK(Math.floor((telemetry.contextLimit || INHERITED_CONTEXT_FALLBACK) * INHERITED_CONTEXT_HEADROOM_PERCENT / 100))} fallback)`}
                       {' · configured '}
                       {formatLimitK(configuredWindow)} ({configuredPct}%)
                     </span>
@@ -1913,6 +1869,17 @@ export function MainContent() {
                     setShowSlashPicker(false);
                     return;
                   }
+                }
+                if (
+                  shouldBlurComposerForApprovalEscape(
+                    e.key,
+                    showSlashPicker,
+                    visiblePendingApprovals.length
+                  )
+                ) {
+                  e.preventDefault();
+                  e.currentTarget.blur();
+                  return;
                 }
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();

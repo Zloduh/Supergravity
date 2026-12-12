@@ -8,10 +8,14 @@ import { ArtifactPane } from './components/ArtifactPane';
 import { SettingsModal } from './components/SettingsModal';
 import { ProjectModal } from './components/ProjectModal';
 import { useAppStore } from './stores/appStore';
-import { useConversationStore } from './stores/conversationStore';
+import {
+  filterPendingForConversation,
+  useConversationStore,
+} from './stores/conversationStore';
 import { useTerminalStore } from './stores/terminalStore';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { safeListen } from './utils/tauri';
+import { buildApprovalShortcuts } from './utils/approvalShortcuts';
 
 function App() {
   const [initialized, setInitialized] = useState(false);
@@ -21,6 +25,7 @@ function App() {
     commandPaletteOpen,
     theme,
     config,
+    settingsOpen,
     activeWorkspace,
     setSidebarOpen,
     setTerminalOpen,
@@ -36,7 +41,25 @@ function App() {
     fetchMCPServers,
   } = useAppStore();
 
-  const { initListeners, fetchConversations, createConversation } = useConversationStore();
+  const {
+    initListeners,
+    fetchConversations,
+    createConversation,
+    activeConversationId,
+    pendingApprovals,
+    approveCommand,
+  } = useConversationStore();
+  const visiblePendingApprovals = filterPendingForConversation(
+    pendingApprovals,
+    activeConversationId
+  );
+  const approvalShortcuts = buildApprovalShortcuts(
+    visiblePendingApprovals,
+    settingsOpen,
+    config.ui.approve_key,
+    config.ui.deny_key,
+    (approvalId, approved) => void approveCommand(approvalId, approved)
+  );
 
   useKeyboardShortcuts([
     {
@@ -96,16 +119,33 @@ function App() {
       allowInInput: true,
       handler: () => toggleArtifactPane(),
     },
+    ...approvalShortcuts,
   ]);
 
   useEffect(() => {
     let cleanupListeners: (() => void) | undefined;
     let cleanupTerminalListeners: (() => void) | undefined;
+    let cancelled = false;
 
     async function init() {
       try {
-        cleanupListeners = await initListeners();
-        cleanupTerminalListeners = await useTerminalStore.getState().initListeners();
+        const releaseConversationListeners = await initListeners();
+        if (cancelled) {
+          releaseConversationListeners();
+          return;
+        }
+        cleanupListeners = releaseConversationListeners;
+
+        const releaseTerminalListeners =
+          await useTerminalStore.getState().initListeners();
+        if (cancelled) {
+          releaseTerminalListeners();
+          cleanupListeners?.();
+          cleanupListeners = undefined;
+          return;
+        }
+        cleanupTerminalListeners = releaseTerminalListeners;
+
         await Promise.all([
           fetchConfig(),
           fetchConversations(),
@@ -113,11 +153,14 @@ function App() {
           fetchSkills(),
           fetchMCPServers(),
         ]);
+        if (cancelled) return;
         useAppStore.getState().checkForUpdates(false).catch(() => {});
       } catch (error) {
-        console.error('Failed to initialize app:', error);
+        if (!cancelled) {
+          console.error('Failed to initialize app:', error);
+        }
       } finally {
-        setInitialized(true);
+        if (!cancelled) setInitialized(true);
       }
     }
 
@@ -130,11 +173,29 @@ function App() {
         setTerminalOpen(!useAppStore.getState().terminalOpen);
       }
     });
+    const configUpdatedUnlistenPromise = safeListen<void>('config-updated', () => {
+      const store = useAppStore.getState();
+      if (store.settingsOpen) store.markConfigReloadRequired();
+      void store.fetchConfig();
+    });
+    const configErrorUnlistenPromise = safeListen<string>(
+      'config-reload-error',
+      (message) => {
+        const fullMessage = `Could not reload external config.toml changes: ${message}`;
+        useAppStore.setState({
+          lastError: fullMessage,
+          actionStatus: { type: 'error', message: fullMessage },
+        });
+      }
+    );
 
     return () => {
+      cancelled = true;
       cleanupListeners?.();
       cleanupTerminalListeners?.();
       unlistenPromise.then((fn) => fn());
+      configUpdatedUnlistenPromise.then((fn) => fn());
+      configErrorUnlistenPromise.then((fn) => fn());
     };
   }, [
     initListeners,

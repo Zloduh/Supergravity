@@ -69,11 +69,17 @@ let demoTerminalSeq = 0;
 export function filterTerminalsForConversation(
   terminals: Terminal[],
   terminalOwners: Map<string, string>,
-  conversationId: string | null
+  conversationId: string | null,
+  activeTerminalId?: string | null
 ): Terminal[] {
   return terminals.filter((terminal) => {
+    if (!isTerminalAlive(terminal.status)) return false;
     const owner = terminalOwners.get(terminal.id);
-    return owner === undefined || owner === conversationId;
+    return (
+      owner === undefined ||
+      owner === conversationId ||
+      terminal.id === activeTerminalId
+    );
   });
 }
 

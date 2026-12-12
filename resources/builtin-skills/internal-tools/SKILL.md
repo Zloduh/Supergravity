@@ -1,0 +1,72 @@
+---
+name: internal-tools
+description: >-
+  Reference for Supergravity's built-in agent tools, parameter casing, and
+  availability. Use when choosing or calling an agent tool.
+---
+
+# Internal agent tools
+
+This manifest covers the 26 static tools defined by
+`build_tool_definitions` in `src/agent/mod.rs`. Parameters preserve the exact
+schema casing. `[]` marks fields on each array item; a dot marks fields of a
+nested object. Required status applies to the object containing that field.
+
+## Always available (12)
+
+| Tool | Required parameters | Optional parameters | Available when |
+| --- | --- | --- | --- |
+| `read_file` | `Path` | `StartLine`, `EndLine`, `ByteOffset` | `always` |
+| `search_files` | `directory`, `pattern` | `file_pattern` | `always` |
+| `search_web` | `query` | `domain` | `always` |
+| `fetch_url` | `url` | `max_chars` | `always` |
+| `read_terminal` | — | `TerminalId`, `Since`, `WaitMs`, `Match`, `MaxChars` | `always` |
+| `wait_for_terminal_change` | — | `TerminalId`, `TimeoutMs` | `always` |
+| `terminal_selection` | — | `TerminalId` | `always` |
+| `get_terminal_screen` | — | `TerminalId`, `MaxChars` | `always` |
+| `identify_terminal_app` | — | `TerminalId`, `MaxChars` | `always` |
+| `detect_terminal_mode` | — | `TerminalId`, `MaxChars` | `always` |
+| `extract_terminal_regions` | — | `TerminalId`, `MaxChars` | `always` |
+| `ask_question` | `questions`, `questions[].question`, `questions[].options` | `questions[].is_multi_select` | `always` |
+
+## Available only when `enable_write` is true (14)
+
+| Tool | Required parameters | Optional parameters | Available when |
+| --- | --- | --- | --- |
+| `write_file` | `Path`, `Content` | `Overwrite`, `Append`, `ArtifactMetadata`, `ArtifactMetadata.Summary`, `ArtifactMetadata.UserFacing`, `ArtifactMetadata.RequestFeedback` | `enable_write` |
+| `edit_file` | `Path`, `Target`, `Replacement` | — | `enable_write` |
+| `run_command` | `CommandLine`, `WaitMsBeforeAsync`, `toolSummary` | `IsDaemon` | `enable_write` |
+| `manage_task` | `Action` | `TaskId`, `Input` | `enable_write` |
+| `write_terminal` | `Data` | `TerminalId` | `enable_write` |
+| `terminal_selection_writeback` | `Replacement`, `Mode` | `TerminalId` | `enable_write` |
+| `open_terminal` | — | `Command`, `Cwd`, `TerminalId` | `enable_write` |
+| `invoke_subagent` | `TypeName`, `Role`, `Prompt` | `Model`, `Workspace` | `enable_write` |
+| `define_subagent` | `Name`, `Description`, `SystemPrompt` | `EnableWriteTools`, `EnableMCPTools` | `enable_write` |
+| `send_message` | `Recipient`, `Message` | — | `enable_write` |
+| `manage_subagents` | `Action` | `ConversationIds` | `enable_write` |
+| `schedule` | `Prompt` | `DurationSeconds`, `CronExpression`, `IsDaemon` | `enable_write` |
+| `swarm` | `action` | `name`, `brief`, `workspace`, `title` | `enable_write` |
+| `manage_acceptance_criteria` | `action` | `id`, `description`, `completed` | `enable_write` |
+
+`run_command` requires all three of `CommandLine`, `WaitMsBeforeAsync`, and
+`toolSummary`; the final parameter is camelCase while the first two are
+PascalCase.
+
+## Dynamic MCP tools
+
+`mcp__<server>__<tool>` entries are added dynamically only when `enable_mcp` is
+true. Their names and parameter schemas come from the configured MCP servers,
+so they are not part of the 26 static tools above.
+
+## Subagent tool availability
+
+The built-in subagent presets use these tool gates:
+
+| Preset | `enable_write_tools` | `enable_mcp_tools` |
+| --- | --- | --- |
+| `self` | `true` | `true` |
+| `research` | `false` | `false` |
+| `browser` | `false` | `true` |
+
+`define_subagent` accepts optional `EnableWriteTools` and `EnableMCPTools`
+arguments; when omitted, both default to `true`.

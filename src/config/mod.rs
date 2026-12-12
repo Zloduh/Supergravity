@@ -4,13 +4,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use anyhow::Result;
 use directories::ProjectDirs;
 use config::{Config, Environment};
 
 pub const INHERITED_CONTEXT_FALLBACK: u32 = 262_144;
 pub const DEFAULT_MAX_TOKENS: u32 = 32_768;
+pub const DEFAULT_MAX_ITERATIONS: u32 = 50;
+pub const MAX_AGENT_ITERATIONS: u32 = 1_000;
+
+/// Fraction of the inherited window the agent is allowed to work in.
+///
+/// The inherited window is the provider's hard limit, not a budget: a reply,
+/// tool results that are not persisted yet, and estimate drift all land on top
+/// of the prompt the agent measures. Working in the full window means the
+/// provider rejects the request before auto-compaction can fire, so the agent
+/// reserves the remaining 20% as headroom.
+pub const INHERITED_CONTEXT_HEADROOM_PERCENT: u32 = 80;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -252,6 +263,49 @@ pub struct UIConfig {
     pub font_family: String,
     pub animations_enabled: bool,
     pub compact_mode: bool,
+    pub thinking_display: ThinkingDisplay,
+    pub approve_key: KeyboardShortcutBinding,
+    pub deny_key: KeyboardShortcutBinding,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingDisplay {
+    #[default]
+    Inline,
+    Bubbles,
+    Both,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct KeyboardShortcutBinding {
+    pub key: String,
+    #[serde(rename = "mod")]
+    pub modifier: bool,
+    pub ctrl: bool,
+    pub meta: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl KeyboardShortcutBinding {
+    fn with_key(key: &str) -> Self {
+        Self {
+            key: key.to_string(),
+            modifier: false,
+            ctrl: false,
+            meta: false,
+            shift: false,
+            alt: false,
+        }
+    }
+}
+
+impl Default for KeyboardShortcutBinding {
+    fn default() -> Self {
+        Self::with_key("")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -399,7 +453,7 @@ impl Default for MCPConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            max_iterations: 50,
+            max_iterations: DEFAULT_MAX_ITERATIONS,
             max_subagents: 10,
             tool_timeout_seconds: 60,
             enable_streaming: true,
@@ -450,6 +504,9 @@ impl Default for UIConfig {
             font_family: "Inter, system-ui, sans-serif".to_string(),
             animations_enabled: true,
             compact_mode: false,
+            thinking_display: ThinkingDisplay::Inline,
+            approve_key: KeyboardShortcutBinding::with_key("y"),
+            deny_key: KeyboardShortcutBinding::with_key("n"),
         }
     }
 }
@@ -553,6 +610,8 @@ impl ProjectFolder {
 pub struct ConfigManager {
     config: RwLock<AppConfig>,
     config_path: PathBuf,
+    disk_snapshot: RwLock<Option<String>>,
+    save_lock: Mutex<()>,
 }
 
 impl ConfigManager {
@@ -598,25 +657,7 @@ impl ConfigManager {
             let load_result: Result<AppConfig> = async {
                 let raw = tokio::fs::read_to_string(&config_path).await?;
                 let mut cfg: AppConfig = toml::from_str(&raw)?;
-
-                let has_supergravity_env = std::env::vars().any(|(k, _)| {
-                    k.len() > "SUPERGRAVITY__".len()
-                        && k[.."SUPERGRAVITY__".len()].eq_ignore_ascii_case("SUPERGRAVITY__")
-                });
-                if has_supergravity_env {
-                    let env_settings = Config::builder()
-                        .add_source(
-                            Environment::with_prefix("SUPERGRAVITY")
-                                .separator("__")
-                                .try_parsing(true),
-                        )
-                        .build()?;
-                    let env_val: serde_json::Value = env_settings.try_deserialize()?;
-                    let mut base_val = serde_json::to_value(&cfg)?;
-                    merge_json_values(&mut base_val, env_val);
-                    cfg = serde_json::from_value(base_val)?;
-                }
-
+                apply_environment_overrides(&mut cfg)?;
                 Ok(cfg)
             }
             .await;
@@ -661,6 +702,14 @@ impl ConfigManager {
                 migrated = true;
             }
         }
+        let bounded_max_iterations = config
+            .agent
+            .max_iterations
+            .clamp(1, MAX_AGENT_ITERATIONS);
+        if config.agent.max_iterations != bounded_max_iterations {
+            config.agent.max_iterations = bounded_max_iterations;
+            migrated = true;
+        }
         if config
             .skills
             .directories
@@ -671,9 +720,12 @@ impl ConfigManager {
             migrated = true;
         }
 
+        let disk_snapshot = tokio::fs::read_to_string(&config_path).await.ok();
         let manager = Arc::new(Self {
             config: RwLock::new(config),
             config_path,
+            disk_snapshot: RwLock::new(disk_snapshot),
+            save_lock: Mutex::new(()),
         });
 
         // Save config if it didn't exist, was migrated, or recovered from corruption
@@ -691,17 +743,80 @@ impl ConfigManager {
     }
 
     pub async fn set(&self, mut config: AppConfig) -> Result<()> {
+        let save_guard = self.save_lock.lock().await;
         assign_mcp_server_ids(&mut config.mcp);
-        *self.config.write().await = config;
-        self.save().await
+        normalize_config(&mut config);
+        let mut current = self.config.write().await;
+        match self.write_config_locked(&config).await {
+            Ok(()) => {
+                *current = config;
+                Ok(())
+            }
+            Err(error) => {
+                let external_change = error
+                    .to_string()
+                    .contains("config.toml changed outside Supergravity");
+                drop(current);
+                drop(save_guard);
+                if external_change {
+                    if let Err(reload_error) = self.reload_external_if_changed().await {
+                        return Err(anyhow::anyhow!(
+                            "{error}; reloading the external config also failed: {reload_error}"
+                        ));
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 
     pub async fn update<F>(&self, f: F) -> Result<()>
     where
         F: FnOnce(&mut AppConfig),
     {
-        f(&mut *self.config.write().await);
-        self.save().await
+        let save_guard = self.save_lock.lock().await;
+        let mut config = self.config.write().await;
+        let mut next = config.clone();
+        f(&mut next);
+        normalize_config(&mut next);
+        match self.write_config_locked(&next).await {
+            Ok(()) => {
+                *config = next;
+                Ok(())
+            }
+            Err(error) => {
+                let external_change = error
+                    .to_string()
+                    .contains("config.toml changed outside Supergravity");
+                drop(config);
+                drop(save_guard);
+                if external_change {
+                    if let Err(reload_error) = self.reload_external_if_changed().await {
+                        return Err(anyhow::anyhow!(
+                            "{error}; reloading the external config also failed: {reload_error}"
+                        ));
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn reload_external_if_changed(&self) -> Result<bool> {
+        let _save_guard = self.save_lock.lock().await;
+        let raw = tokio::fs::read_to_string(&self.config_path).await?;
+        if self.disk_snapshot.read().await.as_deref() == Some(raw.as_str()) {
+            return Ok(false);
+        }
+
+        let mut config: AppConfig = toml::from_str(&raw)
+            .map_err(|error| anyhow::anyhow!("external config.toml is invalid: {error}"))?;
+        apply_environment_overrides(&mut config)?;
+        normalize_config(&mut config);
+
+        *self.config.write().await = config;
+        *self.disk_snapshot.write().await = Some(raw);
+        Ok(true)
     }
 
     pub async fn get_llm_config(&self) -> LLMConfig {
@@ -762,18 +877,67 @@ impl ConfigManager {
     }
 
     async fn save(&self) -> Result<()> {
+        let _save_guard = self.save_lock.lock().await;
+        let config = self.config.read().await.clone();
+        self.write_config_locked(&config).await
+    }
+
+    async fn write_config_locked(&self, config: &AppConfig) -> Result<()> {
         if let Some(parent) = self.config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let config = self.config.read().await.clone();
-        let toml = toml::to_string_pretty(&config)?;
-        tokio::fs::write(&self.config_path, toml).await?;
+        let expected = self.disk_snapshot.read().await.clone();
+        let actual = match tokio::fs::read_to_string(&self.config_path).await {
+            Ok(contents) => Some(contents),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        if actual != expected {
+            anyhow::bail!(
+                "config.toml changed outside Supergravity; reload the external settings before saving to avoid overwriting them"
+            );
+        }
+
+        let toml = toml::to_string_pretty(config)?;
+        tokio::fs::write(&self.config_path, &toml).await?;
+        *self.disk_snapshot.write().await = Some(toml);
         Ok(())
     }
 
     pub fn config_path(&self) -> &Path {
         &self.config_path
     }
+}
+
+fn normalize_config(config: &mut AppConfig) {
+    assign_mcp_server_ids(&mut config.mcp);
+    config.agent.max_iterations = config
+        .agent
+        .max_iterations
+        .clamp(1, MAX_AGENT_ITERATIONS);
+}
+
+fn apply_environment_overrides(config: &mut AppConfig) -> Result<()> {
+    let has_supergravity_env = std::env::vars().any(|(key, _)| {
+        key.len() > "SUPERGRAVITY__".len()
+            && key[.."SUPERGRAVITY__".len()].eq_ignore_ascii_case("SUPERGRAVITY__")
+    });
+    if !has_supergravity_env {
+        return Ok(());
+    }
+
+    let env_settings = Config::builder()
+        .add_source(
+            Environment::with_prefix("SUPERGRAVITY")
+                .separator("__")
+                .try_parsing(true),
+        )
+        .build()?;
+    let env_value: serde_json::Value = env_settings.try_deserialize()?;
+    let mut config_value = serde_json::to_value(&*config)?;
+    merge_json_values(&mut config_value, env_value);
+    *config = serde_json::from_value(config_value)?;
+    Ok(())
 }
 
 fn assign_mcp_server_ids(config: &mut MCPConfig) {
@@ -821,6 +985,123 @@ mod tests {
 
         assert!(cfg.llm.providers.is_empty());
         assert_eq!(cfg.ui.display_name, "User");
+        assert_eq!(cfg.ui.thinking_display, ThinkingDisplay::Inline);
+        assert_eq!(cfg.ui.approve_key.key, "y");
+        assert_eq!(cfg.ui.deny_key.key, "n");
+    }
+
+    #[tokio::test]
+    async fn max_iterations_is_bounded_when_loading_and_saving_config() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        tokio::fs::write(&path, "[agent]\nmax_iterations = 5000\n")
+            .await
+            .unwrap();
+
+        let manager = ConfigManager::new_with_path(&path).await.unwrap();
+        assert_eq!(
+            manager.get_agent_config().await.max_iterations,
+            MAX_AGENT_ITERATIONS
+        );
+
+        let mut config = manager.get().await;
+        config.agent.max_iterations = 0;
+        manager.set(config).await.unwrap();
+        assert_eq!(manager.get_agent_config().await.max_iterations, 1);
+        assert!(tokio::fs::read_to_string(path)
+            .await
+            .unwrap()
+            .contains("max_iterations = 1"));
+    }
+
+    #[tokio::test]
+    async fn external_config_edits_reload_and_stale_saves_are_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        let manager = ConfigManager::new_with_path(&path).await.unwrap();
+        let stale_config = manager.get().await;
+        let mut external_config = stale_config.clone();
+        external_config.ui.display_name = "External edit".to_string();
+        tokio::fs::write(&path, toml::to_string_pretty(&external_config).unwrap())
+            .await
+            .unwrap();
+
+        let stale_save_error = manager.set(stale_config.clone()).await.unwrap_err();
+        assert!(stale_save_error.to_string().contains("changed outside Supergravity"));
+        assert_eq!(
+            toml::from_str::<AppConfig>(&tokio::fs::read_to_string(&path).await.unwrap())
+                .unwrap()
+                .ui
+                .display_name,
+            "External edit"
+        );
+
+        assert_eq!(
+            manager.get().await.ui.display_name,
+            "External edit"
+        );
+        assert!(!manager.reload_external_if_changed().await.unwrap());
+        assert!(!manager.reload_external_if_changed().await.unwrap());
+
+        let mut latest_config = manager.get().await;
+        latest_config.ui.font_size = 16.0;
+        manager.set(latest_config).await.unwrap();
+        let persisted = toml::from_str::<AppConfig>(&tokio::fs::read_to_string(&path).await.unwrap())
+            .unwrap();
+        assert_eq!(persisted.ui.display_name, "External edit");
+        assert_eq!(persisted.ui.font_size, 16.0);
+    }
+
+    #[tokio::test]
+    async fn file_watcher_reloads_config_edits_without_restarting() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        let manager = ConfigManager::new_with_path(&path).await.unwrap();
+        let watcher = crate::fs::FileWatcher::new().unwrap();
+        watcher.watch_path(&tmp.path().to_string_lossy()).unwrap();
+        let mut changes = watcher.subscribe();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let mut external_config = manager.get().await;
+        external_config.ui.display_name = "Edited outside app".to_string();
+        tokio::fs::write(&path, toml::to_string_pretty(&external_config).unwrap())
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut reloaded = false;
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, changes.recv()).await {
+                Ok(Ok(change)) if change.path.ends_with("config.toml") => {
+                    reloaded = manager.reload_external_if_changed().await.unwrap();
+                    if reloaded {
+                        break;
+                    }
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                _ => break,
+            }
+        }
+
+        assert!(reloaded, "expected the config file watcher to trigger a reload");
+        assert_eq!(manager.get().await.ui.display_name, "Edited outside app");
+    }
+
+    #[tokio::test]
+    async fn invalid_external_config_is_reported_without_replacing_current_config() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        let manager = ConfigManager::new_with_path(&path).await.unwrap();
+        let before = manager.get().await;
+        tokio::fs::write(&path, "[ui\ninvalid")
+            .await
+            .unwrap();
+
+        let error = manager.reload_external_if_changed().await.unwrap_err();
+        assert!(error.to_string().contains("external config.toml is invalid"));
+        assert_eq!(manager.get().await.ui.display_name, before.ui.display_name);
     }
 
     #[tokio::test]
@@ -859,6 +1140,9 @@ mod tests {
         let cfg = mgr.get().await;
         assert_eq!(cfg.ui.theme, UITheme::Light);
         assert_eq!(cfg.ui.sidebar_width, 280);
+        assert_eq!(cfg.ui.thinking_display, ThinkingDisplay::Inline);
+        assert_eq!(cfg.ui.approve_key.key, "y");
+        assert_eq!(cfg.ui.deny_key.key, "n");
         assert_eq!(cfg.llm.temperature, Some(0.2));
         assert_eq!(cfg.llm.context_length, Some(INHERITED_CONTEXT_FALLBACK));
         assert_eq!(cfg.llm.max_tokens, Some(DEFAULT_MAX_TOKENS));

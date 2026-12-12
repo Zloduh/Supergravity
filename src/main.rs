@@ -20,6 +20,55 @@ use supergravity::{
     terminal::TerminalManager,
 };
 
+fn start_config_file_watcher(
+    config: std::sync::Arc<ConfigManager>,
+    watcher: std::sync::Arc<FileWatcher>,
+    app_handle: tauri::AppHandle,
+) -> anyhow::Result<()> {
+    let config_path = config.config_path().to_path_buf();
+    let parent = config_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Config file has no parent directory"))?;
+    watcher.watch_path(&parent.to_string_lossy())?;
+    let mut changes = watcher.subscribe();
+
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let event = match changes.recv().await {
+                Ok(event) => event,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "Config watcher receiver lagged");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            };
+            if std::path::Path::new(&event.path) != config_path {
+                continue;
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            match config.reload_external_if_changed().await {
+                Ok(true) => {
+                    if let Err(error) = app_handle.emit("config-updated", ()) {
+                        tracing::warn!(%error, "Failed to notify the UI about external config changes");
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(%error, "Failed to reload external config.toml edit");
+                    if let Err(emit_error) =
+                        app_handle.emit("config-reload-error", error.to_string())
+                    {
+                        tracing::warn!(%emit_error, "Failed to report external config reload error");
+                    }
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
@@ -285,6 +334,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             state.terminal_manager.set_app_handle(handle.clone());
             state.agent_engine.set_app_handle(handle.clone());
             state.fs_watcher.set_app_handle(handle.clone());
+            if let Err(error) = start_config_file_watcher(
+                state.config.clone(),
+                state.fs_watcher.clone(),
+                handle.clone(),
+            ) {
+                tracing::error!(%error, "Failed to watch config.toml for external edits");
+            }
 
             // Set up global shortcuts (ignore errors if already registered or headless)
             #[cfg(desktop)]

@@ -122,8 +122,14 @@ export function TerminalDrawer({ isOpen, onClose }: TerminalDrawerProps) {
   const activeWorkspace = useAppStore((s) => s.activeWorkspace);
   const activeConversationId = useConversationStore((s) => s.activeConversationId);
   const visibleTerminals = useMemo(
-    () => filterTerminalsForConversation(terminals, terminalOwners, activeConversationId),
-    [terminals, terminalOwners, activeConversationId]
+    () =>
+      filterTerminalsForConversation(
+        terminals,
+        terminalOwners,
+        activeConversationId,
+        activeTerminalId
+      ),
+    [terminals, terminalOwners, activeConversationId, activeTerminalId]
   );
 
   const [drawerHeight, setDrawerHeight] = useState<number>(DEFAULT_HEIGHT);
@@ -155,8 +161,17 @@ export function TerminalDrawer({ isOpen, onClose }: TerminalDrawerProps) {
     const terminalId = visibleTerminals.some((terminal) => terminal.id === activeTerminalId)
       ? activeTerminalId
       : visibleTerminals[0]?.id ?? null;
-    setActiveTerminal(terminalId);
-  }, [isOpen, visibleTerminals, activeTerminalId, setActiveTerminal]);
+    setActiveTerminal(
+      terminalId,
+      (terminalId && terminalOwners.get(terminalId)) || activeConversationId
+    );
+  }, [
+    isOpen,
+    visibleTerminals,
+    activeTerminalId,
+    activeConversationId,
+    setActiveTerminal,
+  ]);
 
   useEffect(() => {
     if (isOpen) {
@@ -322,7 +337,10 @@ export function TerminalDrawer({ isOpen, onClose }: TerminalDrawerProps) {
               key={terminal.id}
               onClick={() => {
                 setActiveSurface('drawer');
-                setActiveTerminal(terminal.id);
+                setActiveTerminal(
+                  terminal.id,
+                  terminalOwners.get(terminal.id) || activeConversationId
+                );
               }}
               className={cn(
                 'flex items-center gap-2 px-2.5 py-1 rounded-md text-xs transition-colors cursor-pointer flex-shrink-0',
