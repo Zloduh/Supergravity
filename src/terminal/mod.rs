@@ -16,6 +16,8 @@ use uuid::Uuid;
 
 use crate::config::ConfigManager;
 
+pub mod app_registry;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Terminal {
     pub id: String,

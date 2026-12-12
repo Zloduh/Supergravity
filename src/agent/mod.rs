@@ -1843,6 +1843,17 @@ impl AgentEngineInner {
                 }),
             ),
             Self::tool_def(
+                "identify_terminal_app",
+                "Identify which registered TUI application is shown in a terminal owned by this conversation, and return its modes and keybindings. Fetches a live screen snapshot and matches it against the built-in TUI app registry (vim, k9s, htop, lazygit in the first pass). Returns the matched app with evidence, or an honest unknown listing the apps scanned; it never guesses.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the last terminal opened by this conversation." },
+                        "MaxChars": { "type": "integer", "minimum": 1, "maximum": 40000, "default": 16000 }
+                    }
+                }),
+            ),
+            Self::tool_def(
                 "ask_question",
                 "Ask the user an interactive multiple-choice question in the chat UI and wait for their selection.",
                 serde_json::json!({
@@ -3593,6 +3604,36 @@ impl AgentEngineInner {
                     Err(error) => format!("Error serializing terminal screen: {error}"),
                 }
             }
+            "identify_terminal_app" => {
+                let terminal_id = match args.get("TerminalId") {
+                    None => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return "Error: TerminalId must be a string.".to_string(),
+                };
+                let max_chars = match args.get("MaxChars") {
+                    None => 16_000,
+                    Some(value) => match value.as_u64() {
+                        Some(max_chars) if max_chars > 0 => max_chars.min(40_000) as usize,
+                        _ => return "Error: MaxChars must be a positive integer.".to_string(),
+                    },
+                };
+                let snapshot = self
+                    .terminal_manager
+                    .request_terminal_screen(conversation_id, terminal_id, max_chars)
+                    .await;
+                if snapshot.status != crate::terminal::TerminalScreenStatus::Available {
+                    return format!(
+                        "Error: terminal screen unavailable ({}).",
+                        snapshot.reason.unwrap_or_else(|| "unknown reason".to_string())
+                    );
+                }
+                let detection =
+                    crate::terminal::app_registry::detect_app(&snapshot.viewport_text);
+                match serde_json::to_string(&detection) {
+                    Ok(result) => result,
+                    Err(error) => format!("Error serializing app detection: {error}"),
+                }
+            }
             "define_subagent" => {
                 let name = args.get("Name").and_then(|v| v.as_str()).unwrap_or("custom").to_string();
                 let desc = args.get("Description").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -4874,6 +4915,7 @@ mod tests {
         assert!(names.contains(&"terminal_selection"));
         assert!(names.contains(&"read_terminal"));
         assert!(names.contains(&"get_terminal_screen"));
+        assert!(names.contains(&"identify_terminal_app"));
         assert!(!names.contains(&"open_terminal"));
         assert!(!names.contains(&"write_terminal"));
         assert!(!names.contains(&"terminal_selection_writeback"));

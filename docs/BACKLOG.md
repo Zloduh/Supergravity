@@ -16,6 +16,25 @@ Format per entry:
 - **Decision:** what was chosen and what was rejected, with the reason.
 - **Done when:** observable conditions that demonstrate completion.
 - **Target:** the release it is planned for, or `unscheduled`.
+- **Process:** the agreed workflow for this entry, following the pattern
+  below. CODE never starts before the PLAN is approved.
+
+Process per entry (PLAN → CODE):
+
+1. **PLAN** — done in conversation, in this order:
+   - **Research:** read the relevant implementation, tests, docs, and external
+     sources first. Report what was observed, with paths and line numbers.
+     Separate confirmed causes from hypotheses.
+   - **Elaborate:** propose the design and its tradeoffs. What changes, what
+     stays, what is rejected and why. Ask when in doubt; do not guess.
+   - **Tasks:** break the approved design into ordered, individually testable
+     steps. Each task names the files it touches and the check that proves it.
+2. **CODE** — only after the PLAN above is approved in conversation. Implement
+   the tasks in order, smallest relevant test first, then the release checks.
+   Report only what was directly observed in tool output.
+
+Standing rule for every entry: we talk first. Nothing mutates without explicit
+approval. If a step is unclear, the agent asks instead of assuming.
 
 ---
 
@@ -63,6 +82,220 @@ Format per entry:
   - A subsequent save from Settings does not silently discard the external edit,
     or the conflict is surfaced to the user.
   - A test covers both the reload and the clobbering case.
+- **Target:** unscheduled.
+
+---
+
+## TUI co-presence: make the agent a first-class participant in TUI apps
+
+The six entries below build one capability: the agent observing, interpreting,
+and acting inside a real TUI application (vim, k9s, htop, lazygit) step by
+step, together with the user, each step grounded in a real observation. They
+are ordered by dependency; each entry's PLAN block says what to research,
+elaborate, and task before any code is written.
+
+Research baseline (observed 2026-12-12): TerminalWorld Multimodal
+(arXiv:2612.00173) benchmarks 365 tasks across 60 TUI apps; the strongest
+model solves 45.5%, open-weight models 12%. Their agent observes raw pixels
+or a `script`-tee'd PTY log and acts through keystrokes, with no terminal
+ownership, no incremental reading, no selection bridge, no app registry, no
+mode detection. Supergravity already has richer observation (ownership,
+cursor-based incremental reads, wait-for-match, screen snapshots, selection
+retrieval, proposal staging) but no structure on top of it. The gap these
+six entries close is that structure.
+
+---
+
+### 1. TUI app registry — DONE (2026-12-13)
+
+- **What:** a registry of known TUI applications (vim, k9s, htop, lazygit,
+  and others) that the agent can consult to know which app it is looking at
+  and what its screen means.
+- **Status:** implemented. `src/terminal/app_registry.rs` holds the
+  compiled-in registry (vim, k9s, htop, lazygit) with detection patterns,
+  modes, and keybindings; `detect_app()` is a pure function returning the
+  matched app with evidence or an honest unknown. New agent tool
+  `identify_terminal_app` fetches a live snapshot and runs detection.
+  11 registry unit tests plus a tool-availability test, all passing
+  (full lib suite: 71 passed, 0 failed). Design doc:
+  docs/TUI_APP_REGISTRY.md.
+- **Why:** every later step (mode detection, region parsing, keystroke
+  prediction) needs to know which app is running. Without the registry the
+  agent sees a screen full of text and guesses.
+- **Decision:** a data-driven registry (app name, detection patterns,
+  keybindings, screen layout, status-line conventions, mode names) read at
+  runtime, not hardcoded per-app logic. Rejected for now: heuristic-only
+  detection with no registry (untestable, unauditable).
+- **PLAN:**
+  - **Research:** read `src/terminal/mod.rs` (screen snapshot struct,
+    `request_terminal_screen`), `src/agent/mod.rs` (tool dispatch around
+    line 1754), and the TerminalWorld task list for which 60 apps matter.
+    Decide the registry's data shape and where it lives (Rust module vs
+    config vs data file).
+  - **Elaborate:** propose the registry schema, the detection strategy
+    (status-line text, title bar, known prompts), and how the agent queries
+    it. Ask about which apps to cover first.
+  - **Tasks:** ordered, individually testable steps naming files and checks.
+- **Done when:**
+  - The agent can ask "which TUI app is in terminal X?" and get a named app
+    with its layout and keybindings, or an honest "unknown app".
+  - At least vim, k9s, htop, and lazygit are covered with real detection
+    patterns.
+  - A test feeds known screen snapshots and asserts the correct app is
+    identified.
+- **Target:** unscheduled.
+
+---
+
+### 2. Input-mode detection
+
+- **What:** the agent can determine what mode a TUI is in (vim
+  normal/insert/visual/command, k9s search/filter, etc.) from the current
+  screen snapshot.
+- **Why:** keystroke driving is only predictable if the agent knows what mode
+  it is in. Sending `i` without knowing the mode is a guess; sending `i` in
+  vim normal mode is a command.
+- **Decision:** mode is derived from the screen snapshot plus the app
+  registry (status line, cursor shape, prompt text), not from tracking every
+  keystroke sent. Rejected for now: pure keystroke-state tracking (drifts
+  when the user types directly, which they will).
+- **PLAN:**
+  - **Research:** read the registry from entry 1, the screen snapshot struct
+    (`cursor_x`, `cursor_y`, `viewport_text`, `active_buffer`), and how vim
+    and k9s render their mode indicators.
+  - **Elaborate:** propose the mode-detection function's inputs, outputs, and
+    confidence reporting. Decide what happens on unknown mode. Ask about
+    which modes must be distinguished per app.
+  - **Tasks:** ordered, individually testable steps naming files and checks.
+- **Done when:**
+  - Given a vim screen in normal mode, the agent reports "normal"; in insert
+    mode, "insert"; in command-line mode, "command".
+  - Given a k9s screen, the agent reports whether search/filter is active.
+  - Unknown mode is reported as unknown, never guessed.
+  - A test covers each mode for at least vim and k9s.
+- **Target:** unscheduled.
+
+---
+
+### 3. Screen-region parsing
+
+- **What:** structured extraction from a screen snapshot, keyed off the app
+  registry: named regions (pod list, log pane, status bar) with their row and
+  column bounds, and the text inside them.
+- **Why:** the agent should get `{pods: [...]}` from k9s, not a wall of text
+  it has to re-read every step. Regions make observation cheap and precise.
+- **Decision:** region bounds come from the registry (per app, per layout),
+  and extraction is a pure function of snapshot + registry. Rejected for now:
+  free-form LLM parsing of the whole screen every time (expensive,
+  non-deterministic, re-reads everything).
+- **PLAN:**
+  - **Research:** read the registry schema from entry 1, the snapshot struct,
+    and real screen layouts for k9s (pod list vs log pane vs description) and
+    htop (process list vs header).
+  - **Elaborate:** propose the region schema, the extraction function, and
+    how results are returned to the agent. Ask which regions matter most per
+    app.
+  - **Tasks:** ordered, individually testable steps naming files and checks.
+- **Done when:**
+  - A k9s snapshot yields a structured pod list with names, statuses, and
+    restart counts.
+  - An htop snapshot yields the process list with CPU and memory per process.
+  - Extraction is deterministic: the same snapshot yields the same structure.
+- **Target:** unscheduled.
+
+---
+
+### 4. Screen-change event channel
+
+- **What:** the xterm bridge emits an event when the rendered screen changes,
+  so the agent reacts to "the screen just changed" instead of polling
+  `get_terminal_screen` on a timer.
+- **Why:** the bug report `docs/bugs/2026-12-10-aux-pane-terminal-not-opened.md`
+  shows the cost of no event channel: the agent probed `/dev/ttysNNN` and
+  `/dev/ptmx` seven times because nothing told it its terminal was alive. A
+  screen-change event is the same fix as the config.toml watcher entry — give
+  the agent a channel so it reacts instead of probes.
+- **Decision:** the bridge emits a debounced screen-change event consumed by
+  the agent engine, which surfaces it as a turn for the agent. Rejected for
+  now: emitting on every byte (too noisy; a TUI redraws the whole screen per
+  keystroke). Debounce window to be agreed in elaboration.
+- **PLAN:**
+  - **Research:** read the xterm bridge in `src/components/` (where screen
+    state is requested and returned), `src/terminal/mod.rs`
+    (`request_terminal_state`, the state-request/response plumbing), and the
+    existing `FileWatcher` + `fs-change` event pattern in `src/fs/mod.rs` as
+    the precedent for a watcher-with-consumer.
+  - **Elaborate:** propose the event's shape, the debounce window, who
+    consumes it, and how the agent is given a turn. Ask about debounce length
+    and whether the event should carry a diff or just a signal.
+  - **Tasks:** ordered, individually testable steps naming files and checks.
+- **Done when:**
+  - When a TUI redraws the screen, the agent receives a screen-change event
+    without calling `get_terminal_screen` first.
+  - The event is debounced so a single keystroke produces one event, not
+    one per redraw pass.
+  - A test drives a TUI and asserts exactly one event per logical screen
+    change.
+- **Target:** unscheduled.
+
+---
+
+### 5. Keystroke history with semantic undo
+
+- **What:** a per-terminal record of keystrokes the agent sent, so it can
+  undo its own actions in a TUI that supports it (vim `u`, k9s `q`, pager
+  `q`) instead of blindly sending `u u u`.
+- **Why:** when the agent drives a TUI and makes a mess, blind undo is
+  unreliable. A history lets the agent undo exactly what it sent, and lets
+  the user see what the agent did.
+- **Decision:** history is per-terminal, records raw keystrokes with
+  timestamps, and exposes an "undo last N agent keystrokes" action that
+  re-sends the app's own undo keys. Rejected for now: semantic undo that
+  tries to interpret the TUI's state (too app-specific, fragile).
+- **PLAN:**
+  - **Research:** read `write_terminal` and `write_terminal_for_conversation`
+    in `src/terminal/mod.rs`, the terminal session control struct, and how
+    vim/k9s/htop/pagers accept undo or quit keys.
+  - **Elaborate:** propose the history record shape, the undo action's
+    semantics per app, and whether undo is exposed as a tool or folded into
+    `write_terminal`. Ask about how far back undo should reach.
+  - **Tasks:** ordered, individually testable steps naming files and checks.
+- **Done when:**
+  - After the agent sends keystrokes to vim, an undo action reverts exactly
+    those keystrokes using vim's own `u`.
+  - The history is visible to the user (what the agent sent, when).
+  - A test sends keystrokes, undoes, and asserts the screen returns to its
+    prior state.
+- **Target:** unscheduled.
+
+---
+
+### 6. Co-presence loop: observe → interpret → act → verify
+
+- **What:** wire the registry, mode detection, region parsing, event channel,
+  and keystroke history into one agent-facing loop so the agent can drive a
+  TUI step by step with the user watching, each step grounded in a real
+  observation.
+- **Why:** this is the capstone. The previous five entries are the senses;
+  this is the behaviour that uses them. It is what makes "the agent lives in
+  your terminal" true for TUI apps, not just shell commands.
+- **Decision:** the loop is exposed as agent tooling (read screen → interpret
+  via registry → send keystrokes → wait for screen-change → verify), not as
+  a single opaque "drive this app" command. Rejected for now: a high-level
+  per-app automation API (hides the observation, breaks the grounding rule).
+- **PLAN:**
+  - **Research:** read the tool dispatch in `src/agent/mod.rs` (around line
+    1754), the terminal tool implementations, and how the existing
+    `read_terminal` wait-for-match and `get_terminal_screen` compose today.
+  - **Elaborate:** propose the loop's tool surface, how each step is
+    reported to the user, and where the user can interject or approve. Ask
+    about how much autonomy the agent gets per step.
+  - **Tasks:** ordered, individually testable steps naming files and checks.
+- **Done when:**
+  - The agent can open k9s, find a pod, read its logs, and exit — each step
+    preceded by a real screen observation and followed by a real verification.
+  - The user can interject at any step without breaking the loop.
+  - A test drives the full loop on a real TUI and asserts the goal state.
 - **Target:** unscheduled.
 
 ---
