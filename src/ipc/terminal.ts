@@ -5,6 +5,7 @@ import type {
   Terminal,
   TerminalOutputEvent,
   TerminalResizeResult,
+  TerminalScreenChangeEvent,
   TerminalStateRequestEvent,
   TerminalStateResponse,
   TerminalStatusEvent,
@@ -77,4 +78,10 @@ export function respondTerminalState(
     request_id: requestId,
     response,
   });
+}
+
+export function reportTerminalScreenChange(
+  event: TerminalScreenChangeEvent
+): Promise<boolean> {
+  return safeInvoke<boolean>('report_terminal_screen_change', { event });
 }

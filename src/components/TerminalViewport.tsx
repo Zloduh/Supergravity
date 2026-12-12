@@ -11,6 +11,7 @@ import { useConversationStore } from '../stores/conversationStore';
 import {
   onTerminalStateRequest,
   respondTerminalState,
+  reportTerminalScreenChange,
 } from '../ipc/terminal';
 import type {
   TerminalStateRequestEvent,
@@ -53,12 +54,65 @@ interface ViewportEntry {
   lastResizeRequest: string | null;
   resizeInFlight: boolean;
   ready: Promise<void>;
+  screenChangeTimer: ReturnType<typeof setTimeout> | null;
+  lastScreenFingerprint: string | null;
 }
 
 const entries = new Map<string, ViewportEntry>();
 let selectedSurface: TerminalSurface | null = null;
 let selectedTerminalId: string | null = null;
 const MAX_FIT_RETRIES = 30;
+const SCREEN_CHANGE_DEBOUNCE_MS = 150;
+
+// FNV-1a over the UTF-16 code units of the active buffer text plus the
+// cursor position. Cheap and synchronous; it only has to distinguish
+// "screen content changed" from "screen content identical", not be
+// cryptographic.
+function computeScreenFingerprint(term: XTermApi): string {
+  const buffer = term.buffer.active;
+  const lines: string[] = [];
+  for (let row = 0; row < term.rows; row += 1) {
+    lines.push(buffer.getLine(buffer.viewportY + row)?.translateToString(false) ?? '');
+  }
+  const text = lines.join('\n');
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${hash.toString(16)}:${buffer.cursorX}:${buffer.cursorY}`;
+}
+
+function cancelScreenChangeTimer(entry: ViewportEntry) {
+  if (entry.screenChangeTimer !== null) {
+    clearTimeout(entry.screenChangeTimer);
+    entry.screenChangeTimer = null;
+  }
+}
+
+function scheduleScreenChangeReport(entry: ViewportEntry) {
+  if (entry.disposed) return;
+  cancelScreenChangeTimer(entry);
+  entry.screenChangeTimer = setTimeout(() => {
+    entry.screenChangeTimer = null;
+    if (entry.disposed || !entry.term) return;
+    const fingerprint = computeScreenFingerprint(entry.term);
+    if (fingerprint === entry.lastScreenFingerprint) return;
+    entry.lastScreenFingerprint = fingerprint;
+    const conversationId =
+      useTerminalStore.getState().terminalOwners.get(entry.terminalId) ?? '';
+    if (!conversationId) return;
+    void reportTerminalScreenChange({
+      terminal_id: entry.terminalId,
+      conversation_id: conversationId,
+      fingerprint,
+      changed_at_ms: Date.now(),
+    }).catch(() => {
+      // The bridge is best-effort; a failed report simply means the agent
+      // falls back to read_terminal or a screen poll.
+    });
+  }, SCREEN_CHANGE_DEBOUNCE_MS);
+}
 
 async function waitForEntryReady(
   entry: ViewportEntry,
@@ -243,6 +297,8 @@ function createEntry(terminalId: string): ViewportEntry {
     lastResizeRequest: null,
     resizeInFlight: false,
     ready: Promise.resolve(),
+    screenChangeTimer: null,
+    lastScreenFingerprint: null,
   };
   entries.set(terminalId, entry);
 
@@ -291,13 +347,16 @@ function createEntry(terminalId: string): ViewportEntry {
       .setTerminalSelection(terminalId, term.getSelection());
 
     const store = useTerminalStore.getState();
-    entry.outputUnsubscribe = store.subscribeOutput(terminalId, (chunk) =>
-      term.write(chunk)
-    );
+    entry.outputUnsubscribe = store.subscribeOutput(terminalId, (chunk) => {
+      term.write(chunk);
+      scheduleScreenChangeReport(entry);
+    });
     entry.clearUnsubscribe = store.subscribeClear(terminalId, () => {
       term.clear();
       useTerminalStore.getState().setTerminalSelection(terminalId, '');
       entry.initiallyTruncated = false;
+      cancelScreenChangeTimer(entry);
+      entry.lastScreenFingerprint = null;
       for (const host of entry.hosts.values()) {
         host.onTruncation(false);
       }
@@ -337,6 +396,7 @@ function disposeEntry(entry: ViewportEntry) {
   entry.disposed = true;
   entry.resizeObserver?.disconnect();
   cancelScheduledFit(entry);
+  cancelScreenChangeTimer(entry);
   entry.outputUnsubscribe?.();
   entry.clearUnsubscribe?.();
   entry.dataSubscription?.dispose();

@@ -76,6 +76,13 @@ export interface TerminalOutput {
   exit_code?: number | null;
 }
 
+export interface TerminalScreenChangeEvent {
+  terminal_id: string;
+  conversation_id: string;
+  fingerprint: string;
+  changed_at_ms: number;
+}
+
 export interface TerminalStateRequestEvent {
   request_id: string;
   conversation_id: string;
