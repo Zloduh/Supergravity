@@ -89,6 +89,12 @@ pub const APPS: &[AppDef] = &[
                 pattern: r"--\s*(INSERT|VISUAL|VISUAL BLOCK|REPLACE|COMMAND)\s*--",
                 weight: 4,
             },
+            // The status line's position/mode token ("2,1  Top", "1,1  All")
+            // is unique to vim and survives scrolling, unlike the mode line.
+            DetectionPattern {
+                pattern: r"\d+,\d+\s+(All|Top|Bot)\s*$",
+                weight: 4,
+            },
             // A lone colon on its own line is the command-line prompt.
             DetectionPattern {
                 pattern: r"^:$",
@@ -204,8 +210,10 @@ pub const APPS: &[AppDef] = &[
                 pattern: r"<ctx:[^>]*>\s*<cluster:[^>]*>",
                 weight: 3,
             },
+            // The bare app name only counts as a breadcrumb token, never as
+            // a substring of unrelated text (a comment mentioning "k9s").
             DetectionPattern {
-                pattern: r"k9s",
+                pattern: r"<k9s>|k9s>",
                 weight: 2,
             },
             DetectionPattern {
@@ -218,13 +226,15 @@ pub const APPS: &[AppDef] = &[
                 name: "normal",
                 detect: r"^$",
             },
+            // A lone slash is the search prompt; "f/" is the filter prompt.
+            // Bare "/" would match any comment line, so both are anchored.
             ModeDef {
                 name: "search",
-                detect: r"/",
+                detect: r"^/$",
             },
             ModeDef {
                 name: "filter",
-                detect: r"f/",
+                detect: r"^f/",
             },
         ],
         keybindings: &[
@@ -714,6 +724,35 @@ mod tests {
         let text = "<ctx:arkham> <cluster:arn-hel> <ns:default>\nNAME   READY  STATUS   RESTARTS\npod-a  1/1    Running  0\n";
         let d = screen(text);
         assert_eq!(d.app.as_ref().map(|a| a.name), Some("k9s"));
+    }
+
+    #[test]
+    fn detects_vim_status_line_position_token() {
+        // The vim status line's position/mode token is detected even with no
+        // mode line, tildes, or gutter numbers on screen.
+        let text = "pub fn main() {}\n\"src/main.rs\" [noeol] 940L, 30498B  1,1           Top";
+        let d = screen(text);
+        assert_eq!(d.app.as_ref().map(|a| a.name), Some("vim"));
+        assert!(d.evidence_line.unwrap().contains("Top"));
+    }
+
+    #[test]
+    fn vim_source_mentioning_k9s_is_not_detected_as_k9s() {
+        // Live-test regression: a vim buffer whose comment mentions "k9s"
+        // must not be misdetected as k9s. The bare app name is no longer a
+        // substring pattern, and the vim status line wins.
+        let text = "/// A named input mode within an app (vim normal/insert/visual, k9s\nuse serde::Serialize;\n\"src/terminal/app_registry.rs\" [noeol] 940L, 30498B  1,1           Top";
+        let d = screen(text);
+        assert_eq!(d.app.as_ref().map(|a| a.name), Some("vim"));
+    }
+
+    #[test]
+    fn k9s_search_mode_requires_lone_slash_prompt() {
+        // A comment line containing "/" must not trigger k9s search mode.
+        let text = "<ctx:arkham> <cluster:arn-hel>\n/// a comment with a / slash\npod-a  1/1  Running\n";
+        let d = detect_mode(text);
+        assert_eq!(d.app.as_deref(), Some("k9s"));
+        assert_ne!(d.mode.as_deref(), Some("search"));
     }
 
     #[test]
