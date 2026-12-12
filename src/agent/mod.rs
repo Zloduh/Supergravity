@@ -1822,6 +1822,17 @@ impl AgentEngineInner {
                 }),
             ),
             Self::tool_def(
+                "wait_for_terminal_change",
+                "Wait for the next debounced rendered-screen change on a terminal owned by this conversation. The frontend xterm bridge reports a signal when the screen content changes; this blocks until one arrives or the timeout elapses, then returns the fingerprint. It is a signal only — fetch the current screen with get_terminal_screen. Without TerminalId, resolves the UI-focused terminal and reports the resolution; if several candidates exist without focus, returns them instead of guessing. TimeoutMs defaults to 5000 and is capped at 10000.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the UI-focused terminal for this conversation." },
+                        "TimeoutMs": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 5000 }
+                    }
+                }),
+            ),
+            Self::tool_def(
                 "terminal_selection",
                 "Retrieve the current user-selected text from a terminal owned by this conversation. Without TerminalId, resolves the UI-focused terminal and reports the resolution; if several candidates exist without focus, returns them instead of guessing. Returns an empty selection when nothing is selected; it never returns cached selection text.",
                 serde_json::json!({
@@ -3555,6 +3566,28 @@ impl AgentEngineInner {
                     Err(error) => format!("Error serializing terminal output: {error}"),
                 }
             }
+            "wait_for_terminal_change" => {
+                let terminal_id = match args.get("TerminalId") {
+                    None => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return "Error: TerminalId must be a string.".to_string(),
+                };
+                let timeout_ms = match args.get("TimeoutMs") {
+                    None => 5_000,
+                    Some(value) => match value.as_u64() {
+                        Some(timeout_ms) => timeout_ms.min(10_000),
+                        None => return "Error: TimeoutMs must be a non-negative integer.".to_string(),
+                    },
+                };
+                let result = self
+                    .terminal_manager
+                    .wait_for_terminal_change(conversation_id, terminal_id, timeout_ms)
+                    .await;
+                match serde_json::to_string(&result) {
+                    Ok(result) => result,
+                    Err(error) => format!("Error serializing terminal screen-change wait: {error}"),
+                }
+            }
             "terminal_selection" => {
                 let terminal_id = match args.get("TerminalId") {
                     None => None,
@@ -4950,6 +4983,7 @@ mod tests {
         assert!(names.contains(&"terminal_selection"));
         assert!(names.contains(&"read_terminal"));
         assert!(names.contains(&"get_terminal_screen"));
+        assert!(names.contains(&"wait_for_terminal_change"));
         assert!(names.contains(&"identify_terminal_app"));
         assert!(names.contains(&"detect_terminal_mode"));
         assert!(names.contains(&"extract_terminal_regions"));
