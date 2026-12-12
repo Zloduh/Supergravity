@@ -598,7 +598,8 @@ async fn raw_terminal_writer_decodes_control_escapes_before_writing_to_the_pty()
             shell: Some("/bin/sh".to_string()),
             args: Some(vec![
                 "-c".to_string(),
-                "stty -icanon -echo -isig; printf READY; od -An -tx1 -v -N4; printf DONE\\n".to_string(),
+                "stty -icanon -echo -isig; printf READY; od -An -tx1 -v -N4; printf 'DONE\\n'"
+                    .to_string(),
             ]),
             cwd: Some(tmp.path().to_string_lossy().to_string()),
             cols: Some(80),
@@ -667,7 +668,16 @@ async fn raw_terminal_writer_decodes_control_escapes_before_writing_to_the_pty()
         "PTY output was {:?}",
         done.new_output
     );
-    assert!(done.new_output.contains("1b 5b 41 03"));
+    let output_without_whitespace: String = done
+        .new_output
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect();
+    assert!(
+        output_without_whitespace.contains("1b5b4103"),
+        "PTY output was {:?}",
+        done.new_output
+    );
     tm.kill_terminal(&term.id).await.unwrap();
 }
 
