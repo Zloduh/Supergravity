@@ -187,11 +187,19 @@ six entries close is that structure.
 
 ---
 
-### 3. Screen-region parsing
+### 3. Screen-region parsing — DONE (2026-12-13)
 
 - **What:** structured extraction from a screen snapshot, keyed off the app
   registry: named regions (pod list, log pane, status bar) with their row and
   column bounds, and the text inside them.
+- **Status:** implemented. Every registered app now carries named regions
+  with row/column bounds: vim (status_line, command_line), k9s
+  (breadcrumb, resource_table, command_bar), htop (header, process_list,
+  function_bar), lazygit (tab_bar, main_panel, bottom_bars).
+  `extract_regions()` slices each region out of a screen snapshot, scaling
+  the 24-row-defined bounds to the actual screen height. New agent tool
+  `extract_terminal_regions` exposes it. 6 region tests added; full lib
+  suite: 85 passed, 0 failed.
 - **Why:** the agent should get `{pods: [...]}` from k9s, not a wall of text
   it has to re-read every step. Regions make observation cheap and precise.
 - **Decision:** region bounds come from the registry (per app, per layout),
