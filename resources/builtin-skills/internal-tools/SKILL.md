@@ -16,8 +16,8 @@ nested object. Required status applies to the object containing that field.
 
 | Tool | Required parameters | Optional parameters | Available when |
 | --- | --- | --- | --- |
-| `read_file` | `Path` | `StartLine`, `EndLine`, `ByteOffset` | `always` |
-| `search_files` | `directory`, `pattern` | `file_pattern` | `always` |
+| `read_file` | `Path` | `MaxChars`, `StartLine`, `EndLine`, `ByteOffset` | `always` |
+| `search_files` | `directory`, `pattern` | `MaxResults`, `file_pattern` | `always` |
 | `search_web` | `query` | `domain` | `always` |
 | `fetch_url` | `url` | `max_chars` | `always` |
 | `read_terminal` | — | `TerminalId`, `Since`, `WaitMs`, `Match`, `MaxChars` | `always` |
@@ -51,6 +51,14 @@ nested object. Required status applies to the object containing that field.
 `run_command` requires all three of `CommandLine`, `WaitMsBeforeAsync`, and
 `toolSummary`; the final parameter is camelCase while the first two are
 PascalCase.
+
+Output caps: `read_file` without a line range returns at most `MaxChars`
+(default 16000, hard cap 50000) characters; `search_files` returns at most
+`MaxResults` (default 100) matches; `run_command` returns at most ~30000
+characters of output (head and tail kept, middle omitted). Oversized results
+carry an explicit truncation marker — treat the marker as authoritative and
+re-query with a narrower range, limit, or pattern instead of assuming the
+result was complete.
 
 ## Dynamic MCP tools
 

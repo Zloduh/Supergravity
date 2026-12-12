@@ -33,6 +33,47 @@ pub mod html_convert;
 
 const EMPTY_RESPONSE_RETRY_LIMIT: u32 = 2;
 
+/// Default cap for `read_file` results when no line range is given. Large
+/// reads used to flow into context unbounded; one careless read of a big
+/// file could crowd out or crash the conversation (backlog entry 13).
+const READ_FILE_DEFAULT_MAX_CHARS: usize = 16_000;
+/// Hard ceiling even if the caller asks for more via `MaxChars`.
+const READ_FILE_HARD_MAX_CHARS: usize = 50_000;
+/// Default cap for `search_files` result count.
+const SEARCH_FILES_DEFAULT_MAX_RESULTS: usize = 100;
+/// Cap for synchronous `run_command` output returned to the model. The tail
+/// is kept preferentially because command errors usually land at the end.
+const RUN_COMMAND_MAX_OUTPUT_CHARS: usize = 30_000;
+
+/// Truncate `content` to `max_chars` with an honest marker so the model
+/// always knows it received less than everything. Silent truncation turns a
+/// size problem into a correctness problem.
+fn truncate_with_marker(content: &str, max_chars: usize, hint: &str) -> String {
+    if content.chars().count() <= max_chars {
+        return content.to_string();
+    }
+    let total = content.chars().count();
+    let head: String = content.chars().take(max_chars).collect();
+    format!("{} ... [truncated: {} chars total — {}]", head, total, hint)
+}
+
+/// Cap command output for the model, keeping the head and the tail (errors
+/// usually land at the end) and reporting what was dropped.
+fn cap_command_output(out: &str, max_chars: usize) -> String {
+    let total = out.chars().count();
+    if total <= max_chars {
+        return out.to_string();
+    }
+    let head_chars = max_chars / 2;
+    let tail_chars = max_chars - head_chars;
+    let head: String = out.chars().take(head_chars).collect();
+    let tail: String = out.chars().skip(total - tail_chars).collect();
+    format!(
+        "{}\n... [truncated: {} chars total, {} chars omitted — re-run with output redirected to a file if you need the middle] ...\n{}",
+        head, total, total - max_chars, tail
+    )
+}
+
 fn should_retry_unproductive_response(
     content: &str,
     tool_call_count: usize,
@@ -1806,11 +1847,12 @@ impl AgentEngineInner {
         let mut tools = vec![
             Self::tool_def(
                 "read_file",
-                "Read the contents of a file on disk. Supports optional StartLine, EndLine, and ByteOffset.",
+                "Read the contents of a file on disk. Supports optional StartLine, EndLine, and ByteOffset. Without a line range, output is capped at MaxChars (default 16000, max 50000) with a truncation marker.",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
                         "Path": { "type": "string", "description": "Absolute path to the file" },
+                        "MaxChars": { "type": "integer", "description": "Max characters to return when no line range is given (default 16000, hard cap 50000)" },
                         "StartLine": { "type": "integer", "description": "1-based start line" },
                         "EndLine": { "type": "integer", "description": "1-based end line" },
                         "ByteOffset": { "type": "integer", "description": "Optional byte offset" }
@@ -1820,12 +1862,13 @@ impl AgentEngineInner {
             ),
             Self::tool_def(
                 "search_files",
-                "Search for text patterns or file names in a directory using ripgrep/ignore rules.",
+                "Search for text patterns or file names in a directory using ripgrep/ignore rules. At most MaxResults matches are returned (default 100); overflow is reported with a marker.",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
                         "directory": { "type": "string", "description": "Directory to search" },
                         "pattern": { "type": "string", "description": "Text or regex pattern to search for" },
+                        "MaxResults": { "type": "integer", "description": "Maximum number of matches to return (default 100)" },
                         "file_pattern": { "type": "string", "description": "Optional glob pattern for file names" }
                     },
                     "required": ["directory", "pattern"]
@@ -2003,7 +2046,7 @@ impl AgentEngineInner {
                 ),
                 Self::tool_def(
                     "run_command",
-                    "Execute a shell command in the workspace. Can run synchronously or background as a daemon/async task.",
+                    "Execute a shell command in the workspace. Can run synchronously or background as a daemon/async task. Returned output is capped at ~30000 chars (head and tail kept, middle omitted with a marker).",
                     serde_json::json!({
                         "type": "object",
                         "properties": {
@@ -3052,7 +3095,19 @@ impl AgentEngineInner {
                     }
                 } else {
                     match fs_mod::read_file(fs_mod::ReadFileRequest { path: path.to_string() }).await {
-                        Ok(r) => r.content,
+                        Ok(r) => {
+                            let max_chars = args
+                                .get("MaxChars")
+                                .or_else(|| args.get("max_chars"))
+                                .and_then(|v| v.as_u64())
+                                .map(|n| (n as usize).clamp(1, READ_FILE_HARD_MAX_CHARS))
+                                .unwrap_or(READ_FILE_DEFAULT_MAX_CHARS);
+                            truncate_with_marker(
+                                &r.content,
+                                max_chars,
+                                "use StartLine/EndLine to read a specific range",
+                            )
+                        }
                         Err(err) => format!("Error: {}", err),
                     }
                 }
@@ -3184,12 +3239,29 @@ impl AgentEngineInner {
             "search_files" => {
                 let dir = args.get("directory").and_then(|v| v.as_str()).or(workspace_path).unwrap_or(".");
                 let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+                let max_results = args
+                    .get("MaxResults")
+                    .or_else(|| args.get("max_results"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).max(1))
+                    .unwrap_or(SEARCH_FILES_DEFAULT_MAX_RESULTS);
                 match fs_mod::search_files(fs_mod::SearchFilesRequest {
                     path: dir.to_string(),
                     pattern: pattern.to_string(),
                     ignore_patterns: None,
                 }).await {
-                    Ok(results) => serde_json::to_string_pretty(&results).unwrap_or_default(),
+                    Ok(results) => {
+                        if results.len() > max_results {
+                            let kept = serde_json::to_string_pretty(&results[..max_results]).unwrap_or_default();
+                            format!(
+                                "{}\n... [{} more matches omitted — narrow the pattern or directory, or raise MaxResults]",
+                                kept,
+                                results.len() - max_results
+                            )
+                        } else {
+                            serde_json::to_string_pretty(&results).unwrap_or_default()
+                        }
+                    }
                     Err(e) => format!("Error: {}", e),
                 }
             }
@@ -4208,7 +4280,11 @@ impl AgentEngineInner {
                     }
                     // Prune the completed entry so the map does not grow unboundedly.
                     self.bg_commands.write().await.remove(task_id);
-                    return format!("Command exited with code {}.\nOutput:\n{}", code, out);
+                    return format!(
+                        "Command exited with code {}.\nOutput:\n{}",
+                        code,
+                        cap_command_output(&out, RUN_COMMAND_MAX_OUTPUT_CHARS)
+                    );
                 }
             }
             if !emitted_running && start.elapsed() >= std::time::Duration::from_millis(350) {
@@ -4239,7 +4315,8 @@ impl AgentEngineInner {
                 .await;
                 return format!(
                     "Command still running in background (TaskId: {}). Partial output:\n{}",
-                    task_id, out
+                    task_id,
+                    cap_command_output(&out, RUN_COMMAND_MAX_OUTPUT_CHARS)
                 );
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -5460,6 +5537,41 @@ mod tests {
             .cloned()
             .unwrap();
         assert_eq!(loaded.archived_messages.len(), 24);
+    }
+
+    #[test]
+    fn truncate_with_marker_passes_short_content_through() {
+        let out = truncate_with_marker("hello", 100, "hint");
+        assert_eq!(out, "hello");
+    }
+
+    #[test]
+    fn truncate_with_marker_reports_total_size_and_hint() {
+        let content = "a".repeat(500);
+        let out = truncate_with_marker(&content, 100, "use StartLine/EndLine");
+        assert!(out.starts_with(&"a".repeat(100)));
+        assert!(out.contains("[truncated: 500 chars total"));
+        assert!(out.contains("use StartLine/EndLine"));
+        // The marker itself must not carry the full payload.
+        assert!(out.chars().count() < 700);
+    }
+
+    #[test]
+    fn cap_command_output_keeps_head_and_tail() {
+        let out = format!("{}MIDDLE{}", "h".repeat(20_000), "t".repeat(20_000));
+        let total = 40_006; // 20k + "MIDDLE" (6) + 20k
+        let capped = cap_command_output(&out, 1_000);
+        assert!(capped.starts_with(&"h".repeat(500)));
+        assert!(capped.ends_with(&"t".repeat(500)));
+        assert!(capped.contains(&format!("{} chars total", total)));
+        assert!(capped.contains(&format!("{} chars omitted", total - 1_000)));
+        assert!(!capped.contains("MIDDLE"));
+    }
+
+    #[test]
+    fn cap_command_output_passes_short_output_through() {
+        let out = "small output";
+        assert_eq!(cap_command_output(out, RUN_COMMAND_MAX_OUTPUT_CHARS), out);
     }
 }
 
