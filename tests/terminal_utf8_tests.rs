@@ -598,7 +598,7 @@ async fn raw_terminal_writer_decodes_control_escapes_before_writing_to_the_pty()
             shell: Some("/bin/sh".to_string()),
             args: Some(vec![
                 "-c".to_string(),
-                "stty -icanon -echo -isig; printf READY; od -An -tx1 -N4".to_string(),
+                "stty -icanon -echo -isig; printf READY; od -An -tx1 -v -N4; printf DONE\\n".to_string(),
             ]),
             cwd: Some(tmp.path().to_string_lossy().to_string()),
             cols: Some(80),
@@ -614,10 +614,10 @@ async fn raw_terminal_writer_decodes_control_escapes_before_writing_to_the_pty()
         .read_terminal(
             "conversation-a",
             Some(&term.id),
-            TerminalReadSince::Last,
+            TerminalReadSince::Offset(0),
             1_000,
             Some("READY"),
-            100,
+            500,
         )
         .await;
     assert_eq!(ready.match_found, Some(true));
@@ -632,23 +632,42 @@ async fn raw_terminal_writer_decodes_control_escapes_before_writing_to_the_pty()
     assert_eq!(written.status, TerminalWriteStatus::Written);
     assert_eq!(written.bytes_written, 4);
 
-    let output = tm
+    // Poll from the full history until the shell finishes dumping the
+    // keystrokes. A single read can race the od output: the match text
+    // may arrive before the hex dump is appended, and the read returns
+    // as soon as the match is found.
+    let mut done = tm
         .read_terminal(
             "conversation-a",
             Some(&term.id),
-            TerminalReadSince::Last,
+            TerminalReadSince::Offset(0),
             1_000,
-            Some("1b  5b  41  03"),
-            100,
+            Some("DONE"),
+            500,
         )
         .await;
+    let mut attempts = 0;
+    while done.match_found != Some(true) && attempts < 20 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        done = tm
+            .read_terminal(
+                "conversation-a",
+                Some(&term.id),
+                TerminalReadSince::Offset(0),
+                100,
+                Some("DONE"),
+                500,
+            )
+            .await;
+        attempts += 1;
+    }
     assert_eq!(
-        output.match_found,
+        done.match_found,
         Some(true),
         "PTY output was {:?}",
-        output.new_output
+        done.new_output
     );
-    assert!(output.new_output.contains("1b  5b  41  03"));
+    assert!(done.new_output.contains("1b 5b 41 03"));
     tm.kill_terminal(&term.id).await.unwrap();
 }
 
