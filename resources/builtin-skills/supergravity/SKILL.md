@@ -20,6 +20,7 @@ is a Tauri v2 desktop app.
 - IDE usage: [references/ide.md](references/ide.md)
 - Desktop app usage: [references/app.md](references/app.md)
 - Python SDK: [references/sdk.md](references/sdk.md)
+- The agent's own tool set (what the in-app agent can do): [references/tools.md](references/tools.md)
 - Customizations include skills, rules, plugins, hooks, MCP, and sidecars. Use
   the dedicated `customizations` skill for detailed setup instructions.
 - For the latest public documentation, use the official sitemap and fetch the
@@ -72,6 +73,7 @@ starting points:
 - `run_agent_loop` — main agent execution, threads `m.images` into `ChatMessage` and `request_images`
 - `persist_conversation` / `load_saved_conversations` — saves to `~/.supergravity/brain/<conversation-id>/` (metadata.json + transcript.jsonl)
 - Tool calling, approval flow, subagent spawning
+- `build_system_prompt` injects a `<tool_inventory>` block generated from `build_tool_definitions`, so the agent's system prompt always names its own complete tool set; the drift-guard test `system_prompt_names_every_tool_the_model_receives` fails the build if a tool is not named. See [references/tools.md](references/tools.md) for the full map.
 
 #### Conversation Persistence
 - Directory: `~/.supergravity/brain/<conversation-id>/`

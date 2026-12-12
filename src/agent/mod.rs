@@ -1644,6 +1644,7 @@ impl AgentEngineInner {
             "\nInteractive terminals:\n\
             When terminal output is needed, use read_terminal to consume the PTY output incrementally. \
             When the current TUI screen is needed, use get_terminal_screen to inspect the live xterm active buffer. \
+            To react to the screen changing instead of polling it, call wait_for_terminal_change; it blocks until the next debounced rendered-screen change and returns a fingerprint, then fetch the screen with get_terminal_screen. \
             When asked about text the user highlighted, use terminal_selection to retrieve the current selection for the intended terminal. \
             If asked to revise that excerpt, terminal_selection_writeback stages the result in the unsent composer only; it never types into a PTY or sends the message. \
             Use write_terminal for exact raw keystrokes to a TUI; it does not append a newline. Keep open_terminal for shell commands. \
@@ -1741,7 +1742,44 @@ impl AgentEngineInner {
             prompt.push_str("\n\n");
             prompt.push_str(&skills_block);
         }
+        prompt.push_str(&self.build_tool_inventory_block().await);
         prompt
+    }
+
+    /// Build the `<tool_inventory>` block: the agent's own complete tool set,
+    /// generated from the same `build_tool_definitions` source of truth that
+    /// the model actually receives. This keeps the agent an expert about its
+    /// own surface area and prevents prompt/tool drift: a tool that exists but
+    /// is not named here is a bug the drift-guard test catches.
+    async fn build_tool_inventory_block(&self) -> String {
+        let read_only = self.build_tool_definitions(false, false).await;
+        let write_tools = self.build_tool_definitions(true, false).await;
+        let read_only_names: Vec<String> = read_only
+            .iter()
+            .map(|tool| tool.function.name.clone())
+            .collect();
+        let write_only_names: Vec<String> = write_tools
+            .iter()
+            .map(|tool| tool.function.name.clone())
+            .filter(|name| !read_only_names.contains(name))
+            .collect();
+
+        let mut out = String::from(
+            "\n\n<tool_inventory>\nYour own complete tool set, generated from the same definitions the model receives. Use this as your map of what you can do; the full description and parameter schema of each tool is in its definition.\n\n",
+        );
+        out.push_str("Always available:\n");
+        for name in &read_only_names {
+            out.push_str(&format!("- {name}\n"));
+        }
+        if !write_only_names.is_empty() {
+            out.push_str("\nAvailable when write tools are enabled:\n");
+            for name in &write_only_names {
+                out.push_str(&format!("- {name}\n"));
+            }
+        }
+        out.push_str("\nMCP tools, when present, are named mcp__<server>__<tool>.\n");
+        out.push_str("</tool_inventory>");
+        out
     }
 
     async fn build_tool_definitions(
@@ -4626,6 +4664,46 @@ impl AgentEngineInner {
 mod tests {
     use super::*;
 
+    /// Serializes tests that mutate process-global env vars (HOME, brain dir)
+    /// so they cannot race each other. Mirrors the pattern in
+    /// tests/m2_subsystems_tests.rs.
+    static TEST_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Restore guard for env vars mutated by a test.
+    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (key, value) in self.0.iter() {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// Point SUPERGRAVITY_HOME_DIR at a fresh temp dir and disable skill
+    /// discovery, so a test's SkillManager reconciles into its own home instead
+    /// of racing the shared real ~/.supergravity/builtin/skills directory.
+    /// Returns the guard (held for the test's lifetime) and the temp home path.
+    async fn isolate_home(tmp: &tempfile::TempDir) -> (EnvRestore, std::path::PathBuf) {
+        let home = tmp.path().join("isolated_home");
+        std::fs::create_dir_all(&home).unwrap();
+        let restore = EnvRestore(vec![
+            (
+                "SUPERGRAVITY_HOME_DIR",
+                std::env::var_os("SUPERGRAVITY_HOME_DIR"),
+            ),
+            (
+                "SUPERGRAVITY_OFFLINE_NO_DISCOVER",
+                std::env::var_os("SUPERGRAVITY_OFFLINE_NO_DISCOVER"),
+            ),
+        ]);
+        std::env::set_var("SUPERGRAVITY_HOME_DIR", &home);
+        std::env::set_var("SUPERGRAVITY_OFFLINE_NO_DISCOVER", "1");
+        (restore, home)
+    }
+
     #[test]
     fn inherited_context_uses_provider_window_or_large_fallback() {
         let mut config = crate::config::LLMConfig::default();
@@ -4955,7 +5033,9 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_selection_tool_is_available_without_write_tools() {
+        let _lock = TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&temp).await;
         let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
             .await
             .unwrap();
@@ -5001,7 +5081,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn system_prompt_names_every_tool_the_model_receives() {
+        let _lock = TEST_ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&temp).await;
+        let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone())
+            .await
+            .unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone())
+            .await
+            .unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone())
+            .await
+            .unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals)
+            .await
+            .unwrap();
+
+        let now = chrono::Utc::now();
+        let conversation = Conversation {
+            id: "drift-guard".to_string(),
+            title: "Drift guard".to_string(),
+            messages: Vec::new(),
+            archived_messages: Vec::new(),
+            created_at: now,
+            updated_at: now,
+            system_prompt: None,
+            provider_id: None,
+            model: None,
+            workspace_path: Some(temp.path().to_string_lossy().to_string()),
+            project_id: None,
+            worktree_mode: None,
+            worktree_paths: Vec::new(),
+            files_changed: Vec::new(),
+            subagents: Vec::new(),
+            background_tasks: Vec::new(),
+            acceptance_criteria: Vec::new(),
+        };
+
+        // The prompt must name every tool the model actually receives, so the
+        // agent cannot forget a tool it owns. This is the drift guard: adding a
+        // tool without teaching the prompt fails here.
+        for (enable_write, label) in [(false, "read-only"), (true, "write-enabled")] {
+            let tools = engine.inner.build_tool_definitions(enable_write, false).await;
+            let prompt = engine
+                .inner
+                .build_system_prompt(&conversation, None)
+                .await;
+            for tool in &tools {
+                assert!(
+                    prompt.contains(&tool.function.name),
+                    "tool `{}` is in the {label} tool list but not named in the system prompt",
+                    tool.function.name
+                );
+            }
+        }
+
+        // The generated inventory must itself be complete and consistent.
+        let inventory = engine.inner.build_tool_inventory_block().await;
+        let read_only = engine.inner.build_tool_definitions(false, false).await;
+        let write_enabled = engine.inner.build_tool_definitions(true, false).await;
+        for tool in read_only.iter().chain(write_enabled.iter()) {
+            assert!(
+                inventory.contains(&format!("- {}", tool.function.name)),
+                "tool `{}` is missing from the generated tool inventory",
+                tool.function.name
+            );
+        }
+        // A tool that is only in the write-enabled set must not be listed under
+        // "Always available".
+        let read_only_names: Vec<String> = read_only
+            .iter()
+            .map(|tool| tool.function.name.clone())
+            .collect();
+        assert!(inventory.contains("Always available:\n"));
+        assert!(!read_only_names.contains(&"write_file".to_string()));
+        assert!(inventory.contains("write_file"));
+    }
+
+    #[tokio::test]
     async fn auto_compaction_triggers_at_80_percent_and_preserves_recent_tool_pairs() {
+        let _lock = TEST_ENV_LOCK.lock().await;
         struct BrainDirRestore(Option<std::ffi::OsString>);
         impl Drop for BrainDirRestore {
             fn drop(&mut self) {
@@ -5016,6 +5182,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let _brain_dir_restore = BrainDirRestore(std::env::var_os("SUPERGRAVITY_BRAIN_DIR"));
         std::env::set_var("SUPERGRAVITY_BRAIN_DIR", tmp.path().join("brain"));
+        let (_home_restore, _home) = isolate_home(&tmp).await;
         let cfg_mgr = crate::config::ConfigManager::new_with_path(tmp.path().join("config.toml"))
             .await
             .unwrap();
@@ -5125,3 +5292,4 @@ mod tests {
         assert_eq!(loaded.archived_messages.len(), 24);
     }
 }
+
