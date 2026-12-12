@@ -1854,6 +1854,17 @@ impl AgentEngineInner {
                 }),
             ),
             Self::tool_def(
+                "detect_terminal_mode",
+                "Detect the input mode of the TUI application shown in a terminal owned by this conversation (vim normal/insert/visual/command, k9s search/filter, htop search/setup, lazygit menu/logging). Fetches a live screen snapshot, identifies the app via the built-in TUI app registry, then matches the screen against that app's mode patterns. Returns the mode with evidence, or an honest unknown listing the candidates considered; it never guesses.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the last terminal opened by this conversation." },
+                        "MaxChars": { "type": "integer", "minimum": 1, "maximum": 40000, "default": 16000 }
+                    }
+                }),
+            ),
+            Self::tool_def(
                 "ask_question",
                 "Ask the user an interactive multiple-choice question in the chat UI and wait for their selection.",
                 serde_json::json!({
@@ -3604,7 +3615,7 @@ impl AgentEngineInner {
                     Err(error) => format!("Error serializing terminal screen: {error}"),
                 }
             }
-            "identify_terminal_app" => {
+            "identify_terminal_app" | "detect_terminal_mode" => {
                 let terminal_id = match args.get("TerminalId") {
                     None => None,
                     Some(serde_json::Value::String(value)) => Some(value.as_str()),
@@ -3627,9 +3638,16 @@ impl AgentEngineInner {
                         snapshot.reason.unwrap_or_else(|| "unknown reason".to_string())
                     );
                 }
-                let detection =
-                    crate::terminal::app_registry::detect_app(&snapshot.viewport_text);
-                match serde_json::to_string(&detection) {
+                let serialized = if name == "detect_terminal_mode" {
+                    serde_json::to_string(&crate::terminal::app_registry::detect_mode(
+                        &snapshot.viewport_text,
+                    ))
+                } else {
+                    serde_json::to_string(&crate::terminal::app_registry::detect_app(
+                        &snapshot.viewport_text,
+                    ))
+                };
+                match serialized {
                     Ok(result) => result,
                     Err(error) => format!("Error serializing app detection: {error}"),
                 }
@@ -4916,6 +4934,7 @@ mod tests {
         assert!(names.contains(&"read_terminal"));
         assert!(names.contains(&"get_terminal_screen"));
         assert!(names.contains(&"identify_terminal_app"));
+        assert!(names.contains(&"detect_terminal_mode"));
         assert!(!names.contains(&"open_terminal"));
         assert!(!names.contains(&"write_terminal"));
         assert!(!names.contains(&"terminal_selection_writeback"));

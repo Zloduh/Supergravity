@@ -147,11 +147,21 @@ six entries close is that structure.
 
 ---
 
-### 2. Input-mode detection
+### 2. Input-mode detection — DONE (2026-12-13)
 
 - **What:** the agent can determine what mode a TUI is in (vim
   normal/insert/visual/command, k9s search/filter, etc.) from the current
   screen snapshot.
+- **Status:** implemented. `detect_mode()` in
+  `src/terminal/app_registry.rs` runs app detection first, then scans the
+  screen against that app's mode patterns; concrete modes are checked
+  before the catch-all "normal" mode. Unknown app or unknown mode is
+  reported as unknown with candidates listed — never guessed. New agent
+  tool `detect_terminal_mode` fetches a live snapshot and runs mode
+  detection. 8 mode-detection unit tests plus tool-availability test, all
+  passing (full lib suite: 79 passed, 0 failed). Note: the `regex` crate
+  does not support look-around, so vim's normal mode is a catch-all
+  pattern checked last rather than a negative lookahead.
 - **Why:** keystroke driving is only predictable if the agent knows what mode
   it is in. Sending `i` without knowing the mode is a guess; sending `i` in
   vim normal mode is a command.

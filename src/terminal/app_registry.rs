@@ -99,10 +99,6 @@ pub const APPS: &[AppDef] = &[
         ],
         modes: &[
             ModeDef {
-                name: "normal",
-                detect: r"^(?!.*--\s*(INSERT|VISUAL|REPLACE|COMMAND)\s*--).*$",
-            },
-            ModeDef {
                 name: "insert",
                 detect: r"--\s*INSERT\s*--",
             },
@@ -117,6 +113,12 @@ pub const APPS: &[AppDef] = &[
             ModeDef {
                 name: "command",
                 detect: r"^:",
+            },
+            // Catch-all: vim is in normal mode when no other mode's
+            // status line is present. Checked last by detect_mode.
+            ModeDef {
+                name: "normal",
+                detect: r"^",
             },
         ],
         keybindings: &[
