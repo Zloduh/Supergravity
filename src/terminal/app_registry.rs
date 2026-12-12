@@ -395,7 +395,7 @@ pub const APPS: &[AppDef] = &[
                 weight: 2,
             },
             DetectionPattern {
-                pattern: r"Press (enter|')?to view|status",
+                pattern: r"Press (enter|')?to view",
                 weight: 1,
             },
         ],
@@ -753,6 +753,16 @@ mod tests {
         let d = detect_mode(text);
         assert_eq!(d.app.as_deref(), Some("k9s"));
         assert_ne!(d.mode.as_deref(), Some("search"));
+    }
+
+    #[test]
+    fn vim_screen_without_status_line_is_not_detected_as_lazygit() {
+        // Live-test regression: the word "status" in vim source (e.g. a
+        // variable named status) must not trigger lazygit's weak pattern.
+        // Without a status-line token the screen is honestly unknown.
+        let text = "fn main() {\n    let status = check();\n    println!(\"{status}\");\n}\n";
+        let d = screen(text);
+        assert_eq!(d.app, None);
     }
 
     #[test]
