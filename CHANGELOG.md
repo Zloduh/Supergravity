@@ -5,32 +5,40 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
-## [Unreleased]
+## [0.1.19] - 2026-12-12
+
+### Summary
+
+The agent can now interpret recognized interactive terminal apps using their
+rendered screens, helping it make more grounded choices when working in the
+integrated terminal.
 
 ### Added
 
-- The agent can see, interpret, and act on what is rendered inside the
-  integrated terminal. A compiled-in registry of known TUI applications
-  (vim, k9s, htop, lazygit) carries detection patterns, input modes,
-  keybindings, and named screen regions, exposed through the new
-  `identify_terminal_app`, `detect_terminal_mode`, and
-  `extract_terminal_regions` tools.
-- The xterm bridge reports debounced screen-change events, and the agent can
-  wait for them with `wait_for_terminal_change` instead of polling the
-  screen on a timer.
-- Screen snapshots, selection retrieval, and draft write-back are available
-  through the terminal-state bridge, so the agent reads the live rendered
-  buffer rather than raw byte output.
+- The agent can identify Vim, k9s, htop, and lazygit, detect their input modes,
+  and extract named regions from their rendered screens.
+- The terminal bridge provides rendered-screen snapshots and selection
+  retrieval, and can insert selected text into the composer draft.
+- Debounced screen-change notifications let the agent wait for terminal
+  updates instead of repeatedly polling the screen.
 
 ### Fixed
 
-- TUI app detection no longer misfires on weak substring hits. A vim buffer
-  whose comment mentioned "k9s" was reported as k9s, and the word "status" in
-  vim source was reported as lazygit; both patterns are now anchored to real
-  screen structure, and vim's status-line position token is a first-class
-  detection signal.
-- k9s search and filter modes no longer trigger on ordinary comment lines;
-  they require the lone-slash and `f/` prompts.
+- TUI detection avoids false matches when Vim source mentions "k9s" or
+  "status"; k9s search and filter modes now require their expected prompts.
+
+### Upgrade and compatibility notes
+
+- Existing configuration files work unchanged; no migration is required.
+
+### Known issues
+
+- Vim insert-mode detection depends on Vim displaying its mode (for example,
+  with `showmode` enabled). Live end-to-end testing covered Vim; the htop, k9s,
+  and lazygit detection patterns have automated coverage but were not live
+  validated in this release.
+- The separate AI vision regression noted in v0.1.18 remains untriaged pending
+  a reproducible provider/model-specific report.
 
 ## [0.1.18] - 2026-12-11
 
