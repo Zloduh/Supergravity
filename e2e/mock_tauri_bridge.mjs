@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 
-export const ALL_56_COMMANDS = [
+export const ALL_57_COMMANDS = [
   // FS (12)
   'read_file',
   'write_file',
@@ -15,12 +15,13 @@ export const ALL_56_COMMANDS = [
   'read_file_range',
   'watch_path',
   'unwatch_path',
-  // Terminal (5)
+  // Terminal (6)
   'spawn_terminal',
   'write_terminal',
   'resize_terminal',
   'kill_terminal',
   'list_terminals',
+  'report_terminal_screen_change',
   // LLM (8)
   'list_providers',
   'add_provider',
@@ -507,6 +508,7 @@ export class MockTauriBackend {
     this._tasks = new Map();
     this._terminals = new Map();
     this._terminalInputs = new Map();
+    this._terminalScreenChanges = new Map();
     this._servers = new Map();
     this._skills = new Map(makeDefaultSkills().map((s) => [s.id, s]));
     this._artifacts = new Map(); // conversationId -> ArtifactInfo[]
@@ -580,6 +582,11 @@ export class MockTauriBackend {
 
   getEmittedEvents() {
     return clone(this._emittedEvents);
+  }
+
+  getTerminalScreenChanges(terminalId) {
+    const changes = this._terminalScreenChanges.get(terminalId);
+    return changes ? clone(changes) : [];
   }
 
   getState() {
@@ -1264,6 +1271,7 @@ export class MockTauriBackend {
         };
         this._terminals.set(id, term);
         this._terminalInputs.set(id, []);
+        this._terminalScreenChanges.set(id, []);
         await this.emitEvent('terminal-status', {
           terminal_id: id,
           status: 'running',
@@ -1305,10 +1313,21 @@ export class MockTauriBackend {
           status: 'closed',
         });
         this._terminals.delete(args.terminal_id);
+        this._terminalScreenChanges.delete(args.terminal_id);
         return null;
       }
       case 'list_terminals': {
         return clone([...this._terminals.values()]);
+      }
+      case 'report_terminal_screen_change': {
+        const event = args.event || args;
+        const term = this._terminals.get(event.terminal_id);
+        if (!term) return false;
+        const changes = this._terminalScreenChanges.get(term.id) || [];
+        changes.push(clone(event));
+        this._terminalScreenChanges.set(term.id, changes);
+        await this.emitEvent('terminal-screen-change', clone(event));
+        return true;
       }
 
       // --- LLM (8) ---
@@ -2185,6 +2204,9 @@ export function createTauriBridge(options = {}) {
     },
     getEmittedEvents() {
       return backend.getEmittedEvents();
+    },
+    getTerminalScreenChanges(terminalId) {
+      return backend.getTerminalScreenChanges(terminalId);
     },
     getState() {
       return backend.getState();

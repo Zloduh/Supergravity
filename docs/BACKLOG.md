@@ -228,14 +228,18 @@ six entries close is that structure.
 - **What:** the xterm bridge emits an event when the rendered screen changes,
   so the agent reacts to "the screen just changed" instead of polling
   `get_terminal_screen` on a timer.
-- **Status:** PLAN complete (research, elaboration, and tasks staged in
-  the sprint handoff, brain dir). Awaiting user approval before CODE.
-  Proposal: debounced fingerprint check in the xterm bridge (150 ms
-  window), new IPC command `report_terminal_screen_change`, per-terminal
-  broadcast channel in Rust, and a new agent wait primitive
-  `wait_for_terminal_change`. Eight ordered tasks (T1–T8) are written;
-  Rust tasks T1–T4+T6 land as one unit, frontend T5 separately, e2e T7,
-  docs T8.
+- **Status:** DONE. Implemented across commits e04c9e3 (Rust channel,
+  reporter, Tauri command, wait primitive), 9e54493 (`wait_for_terminal_change`
+  agent tool), ad1ad48 (debounced fingerprint reporting in the xterm bridge),
+  plus the e2e mock-bridge and self-test coverage for
+  `report_terminal_screen_change` (57th command). Evidence observed:
+  `cargo test --lib` 88 passed / 0 failed (incl.
+  `report_terminal_screen_change_stores_latest_and_broadcasts` and
+  `wait_for_terminal_change_returns_the_first_event_or_times_out`);
+  `node e2e/run_e2e.mjs --tier=self` SELF-04 passes with the new command;
+  `npx tsc --noEmit` clean; frontend tests 54/54. Known limitations as
+  planned: events require a live rendered viewport, and text-identical
+  redraws are not events.
 - **Why:** the bug report `docs/bugs/2026-12-10-aux-pane-terminal-not-opened.md`
   shows the cost of no event channel: the agent probed `/dev/ttysNNN` and
   `/dev/ptmx` seven times because nothing told it its terminal was alive. A

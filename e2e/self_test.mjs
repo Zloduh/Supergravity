@@ -5,7 +5,7 @@ import os from 'node:os';
 
 import { createMockLLMServer, RICH_MARKDOWN_SAMPLE } from './mock_llm_server.mjs';
 import {
-  ALL_56_COMMANDS,
+  ALL_57_COMMANDS,
   createTauriBridge,
 } from './mock_tauri_bridge.mjs';
 import {
@@ -322,9 +322,9 @@ export function getTests() {
       id: 'SELF-04',
       tier: 'self',
       feature: 'E1.2',
-      name: 'mock_tauri_bridge: all 56 IPC commands, Rust serde shapes & no default providers',
+      name: 'mock_tauri_bridge: all 57 IPC commands, Rust serde shapes & no default providers',
       async run({ llm, bridge, assert }) {
-        assert.equal(ALL_56_COMMANDS.length, 56);
+        assert.equal(ALL_57_COMMANDS.length, 57);
 
         // Config (3)
         const cfg = await bridge.invoke('get_config');
@@ -392,7 +392,7 @@ export function getTests() {
         });
         await bridge.invoke('unwatch_path', { path: '/workspace' });
 
-        // Terminal (5)
+        // Terminal (6)
         const term = await bridge.invoke('spawn_terminal', {
           request: { cwd: '/workspace', cols: 100, rows: 25 },
         });
@@ -407,6 +407,29 @@ export function getTests() {
         });
         const terms = await bridge.invoke('list_terminals');
         assert.equal(terms[0].cols, 132);
+        const screenChangeReported = await bridge.invoke('report_terminal_screen_change', {
+          event: {
+            terminal_id: term.id,
+            conversation_id: 'conv-e2e',
+            fingerprint: 'abc123:0:0',
+            changed_at_ms: Date.now(),
+          },
+        });
+        assert.equal(screenChangeReported, true);
+        const recordedChanges = bridge.getTerminalScreenChanges(term.id);
+        assert.equal(recordedChanges.length, 1);
+        assert.equal(recordedChanges[0].fingerprint, 'abc123:0:0');
+        assert.equal(
+          await bridge.invoke('report_terminal_screen_change', {
+            event: {
+              terminal_id: 'term-missing',
+              conversation_id: 'conv-e2e',
+              fingerprint: 'def456:0:0',
+              changed_at_ms: Date.now(),
+            },
+          }),
+          false
+        );
         await bridge.invoke('kill_terminal', { terminal_id: term.id });
         assert.equal((await bridge.invoke('list_terminals')).length, 0);
 
@@ -591,9 +614,9 @@ export function getTests() {
         await bridge.invoke('close_window', { label: 'inspector' });
         assert.deepEqual(await bridge.invoke('list_windows'), ['main']);
 
-        // Confirm every single one of the 56 commands was invoked & recorded
+        // Confirm every single one of the 57 commands was invoked & recorded
         const invokedNames = new Set(bridge.getInvocations().map((i) => i.cmd));
-        for (const name of ALL_56_COMMANDS) {
+        for (const name of ALL_57_COMMANDS) {
           assert.ok(
             invokedNames.has(name),
             `Expected command "${name}" to be exercised and recorded`
