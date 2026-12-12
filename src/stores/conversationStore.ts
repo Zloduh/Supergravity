@@ -443,15 +443,6 @@ export const useConversationStore = create<ConversationState>((set, get) => {
                 : state.activeConversation,
           };
         });
-
-        if (
-          ev.status === 'running' &&
-          ev.conversation_id === get().activeConversationId
-        ) {
-          const app = useAppStore.getState();
-          app.setArtifactPaneTab('tasks');
-          app.setArtifactPaneOpen(true);
-        }
       });
       unlisteners.push(un8);
 

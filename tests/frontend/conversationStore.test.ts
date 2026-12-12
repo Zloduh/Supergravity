@@ -221,6 +221,48 @@ describe('conversationStore', () => {
     assert.equal(env.invocations.length, 0);
   });
 
+  it('records background tasks without yanking the aux pane to the Tasks tab', async () => {
+    const conv = {
+      id: 'conv-bg',
+      title: 'Bg',
+      messages: [],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+      background_tasks: [],
+    };
+    useConversationStore.setState({
+      conversations: [conv],
+      activeConversationId: conv.id,
+      activeConversation: conv,
+    });
+    useAppStore.setState({
+      artifactPaneOpen: false,
+      artifactPaneTab: 'browser',
+    });
+
+    const cleanup = await useConversationStore.getState().initListeners();
+    env.emitEvent('agent-bg-task', {
+      task_id: 'bg-1',
+      conversation_id: conv.id,
+      command: 'npm run dev',
+      cwd: '/tmp',
+      status: 'running',
+      output_preview: 'listening on 3000',
+    });
+
+    // The task is recorded on the conversation...
+    const recorded = useConversationStore
+      .getState()
+      .conversations.find((c) => c.id === conv.id);
+    assert.equal(recorded?.background_tasks?.length, 1);
+    assert.equal(recorded?.background_tasks?.[0].status, 'running');
+    // ...but the aux pane stays exactly where the user left it.
+    assert.equal(useAppStore.getState().artifactPaneOpen, false);
+    assert.equal(useAppStore.getState().artifactPaneTab, 'browser');
+
+    cleanup();
+  });
+
   it('opens agent terminals without yanking the chat and hides exited tabs', async () => {
     const convA = {
       id: 'conv-a',
