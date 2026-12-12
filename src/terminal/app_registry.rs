@@ -35,8 +35,9 @@ pub struct KeybindingDef {
     pub keys: &'static str,
 }
 
-/// A named screen region with row/column bounds. Populated by the
-/// screen-region parsing entry; empty in the first pass.
+/// A named screen region with row/column bounds. Bounds are 0-based and
+/// inclusive on both ends. A region with `row_start: 0, row_end: u16::MAX`
+/// spans the full height; columns likewise.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RegionDef {
     pub name: &'static str,
@@ -44,6 +45,13 @@ pub struct RegionDef {
     pub row_end: u16,
     pub col_start: u16,
     pub col_end: u16,
+}
+
+/// The extracted text of one screen region.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RegionText {
+    pub region: String,
+    pub text: String,
 }
 
 /// A registered TUI application.
@@ -121,6 +129,27 @@ pub const APPS: &[AppDef] = &[
                 detect: r"^",
             },
         ],
+        regions: &[
+            // Vim's status line is the bottom row: position, mode, and
+            // filename live there.
+            RegionDef {
+                name: "status_line",
+                row_start: 23,
+                row_end: 23,
+                col_start: 0,
+                col_end: u16::MAX,
+            },
+            // The command line is the bottom row while a ":" prompt is
+            // active; same bounds as the status line, distinct name so
+            // callers can tell them apart by mode.
+            RegionDef {
+                name: "command_line",
+                row_start: 23,
+                row_end: 23,
+                col_start: 0,
+                col_end: u16::MAX,
+            },
+        ],
         keybindings: &[
             KeybindingDef {
                 action: "undo",
@@ -167,7 +196,6 @@ pub const APPS: &[AppDef] = &[
                 keys: "l",
             },
         ],
-        regions: &[],
     },
     AppDef {
         name: "k9s",
@@ -225,7 +253,33 @@ pub const APPS: &[AppDef] = &[
                 keys: "s",
             },
         ],
-        regions: &[],
+        regions: &[
+            // k9s breadcrumb: context, cluster, and namespace, top row.
+            RegionDef {
+                name: "breadcrumb",
+                row_start: 0,
+                row_end: 0,
+                col_start: 0,
+                col_end: u16::MAX,
+            },
+            // The resource table: header row plus all data rows below it,
+            // above the bottom command bar.
+            RegionDef {
+                name: "resource_table",
+                row_start: 1,
+                row_end: 21,
+                col_start: 0,
+                col_end: u16::MAX,
+            },
+            // The bottom command bar: key hints and status.
+            RegionDef {
+                name: "command_bar",
+                row_start: 22,
+                row_end: 23,
+                col_start: 0,
+                col_end: u16::MAX,
+            },
+        ],
     },
     AppDef {
         name: "htop",
@@ -291,7 +345,33 @@ pub const APPS: &[AppDef] = &[
                 keys: "h",
             },
         ],
-        regions: &[],
+        regions: &[
+            // htop header: CPU/mem bars and load, top rows.
+            RegionDef {
+                name: "header",
+                row_start: 0,
+                row_end: 4,
+                col_start: 0,
+                col_end: u16::MAX,
+            },
+            // The process list: column header plus all process rows,
+            // above the bottom function bar.
+            RegionDef {
+                name: "process_list",
+                row_start: 5,
+                row_end: 21,
+                col_start: 0,
+                col_end: u16::MAX,
+            },
+            // The bottom function bar: F-key hints.
+            RegionDef {
+                name: "function_bar",
+                row_start: 22,
+                row_end: 23,
+                col_start: 0,
+                col_end: u16::MAX,
+            },
+        ],
     },
     AppDef {
         name: "lazygit",
@@ -357,7 +437,34 @@ pub const APPS: &[AppDef] = &[
                 keys: "down",
             },
         ],
-        regions: &[],
+        regions: &[
+            // lazygit's panel header row: the tab bar (Status, Files,
+            // Branch, ...).
+            RegionDef {
+                name: "tab_bar",
+                row_start: 0,
+                row_end: 0,
+                col_start: 0,
+                col_end: u16::MAX,
+            },
+            // The main panel content: everything between the tab bar and
+            // the bottom bars.
+            RegionDef {
+                name: "main_panel",
+                row_start: 1,
+                row_end: 19,
+                col_start: 0,
+                col_end: u16::MAX,
+            },
+            // The bottom bars: keybinding hints and the command/log line.
+            RegionDef {
+                name: "bottom_bars",
+                row_start: 20,
+                row_end: 23,
+                col_start: 0,
+                col_end: u16::MAX,
+            },
+        ],
     },
 ];
 
@@ -500,6 +607,76 @@ pub fn detect_mode(viewport_text: &str) -> ModeDetection {
         evidence_pattern: None,
         candidates: app.modes.iter().map(|m| m.name.to_string()).collect(),
     }
+}
+
+/// Extract the text of every registered region of the app shown in a
+/// screen snapshot.
+///
+/// Runs app detection first; when the app is known, slices each of its
+/// regions out of the screen by row and column bounds. Regions whose
+/// bounds fall outside the screen are skipped. Returns the app name and
+/// the extracted region texts, or an empty result when the app is
+/// unknown — extraction never guesses.
+pub fn extract_regions(viewport_text: &str, _rows: u16, cols: u16) -> RegionExtraction {
+    let app_detection = detect_app(viewport_text);
+    let app = match &app_detection.app {
+        Some(app) => app,
+        None => {
+            return RegionExtraction {
+                app: None,
+                regions: Vec::new(),
+            }
+        }
+    };
+
+    let lines: Vec<&str> = viewport_text.lines().collect();
+    let row_count = lines.len();
+    let mut regions = Vec::new();
+    for region in app.regions {
+        // Regions are defined against a 24-row screen. Scale the bounds
+        // to the actual screen height so regions land on the right rows
+        // on smaller or larger terminals.
+        let scale = row_count as u32;
+        let row_start = ((region.row_start as u32 * scale) / 24) as usize;
+        let row_end = ((((region.row_end as u32 + 1) * scale) / 24)
+            .saturating_sub(1)
+            .min(row_count.saturating_sub(1) as u32)) as usize;
+        if row_start >= row_count || row_start > row_end {
+            continue;
+        }
+        let col_start = region.col_start as usize;
+        let col_end = (region.col_end as usize).min(cols as usize);
+        let mut text = String::new();
+        for row in row_start..=row_end {
+            let line = lines[row];
+            let chars: Vec<char> = line.chars().collect();
+            let start = col_start.min(chars.len());
+            let end = col_end.min(chars.len());
+            if start >= end {
+                continue;
+            }
+            text.extend(chars[start..end].iter());
+            text.push('\n');
+        }
+        regions.push(RegionText {
+            region: region.name.to_string(),
+            text: text.trim_end_matches('\n').to_string(),
+        });
+    }
+
+    RegionExtraction {
+        app: Some(app.name.to_string()),
+        regions,
+    }
+}
+
+/// The result of extracting named regions from a screen snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RegionExtraction {
+    /// The app whose regions were extracted, when detection ran.
+    pub app: Option<String>,
+    /// The extracted region texts, in registry order.
+    pub regions: Vec<RegionText>,
 }
 
 #[cfg(test)]
@@ -676,5 +853,88 @@ mod tests {
         assert_eq!(d.mode, None);
         assert!(d.candidates.contains(&"normal".to_string()));
         assert!(d.candidates.contains(&"search".to_string()));
+    }
+
+    #[test]
+    fn extracts_vim_status_line_region() {
+        // 24 rows; the status line is the bottom row. Include a tilde
+        // line so vim detection matches.
+        let mut text = String::new();
+        for i in 0..22 {
+            text.push_str(&format!("line {}\n", i));
+        }
+        text.push_str("~\n");
+        text.push_str("sample.rs  2,1  All");
+        let r = extract_regions(&text, 24, 80);
+        assert_eq!(r.app.as_deref(), Some("vim"));
+        let status = r.regions.iter().find(|r| r.region == "status_line").unwrap();
+        assert!(status.text.contains("sample.rs"));
+        assert!(status.text.contains("2,1"));
+    }
+
+    #[test]
+    fn extracts_k9s_breadcrumb_and_table() {
+        let mut text = String::new();
+        text.push_str("<ctx:arkham> <cluster:arn-hel> <ns:default>\n");
+        for i in 1..22 {
+            text.push_str(&format!("row {}\n", i));
+        }
+        text.push_str("command bar\n");
+        text.push_str("more bar");
+        let r = extract_regions(&text, 24, 80);
+        assert_eq!(r.app.as_deref(), Some("k9s"));
+        let breadcrumb = r.regions.iter().find(|r| r.region == "breadcrumb").unwrap();
+        assert!(breadcrumb.text.contains("<ctx:arkham>"));
+        let table = r.regions.iter().find(|r| r.region == "resource_table").unwrap();
+        assert!(table.text.contains("row 1"));
+        assert!(!table.text.contains("command bar"));
+    }
+
+    #[test]
+    fn extracts_htop_header_and_process_list() {
+        let mut text = String::new();
+        text.push_str("  1  [||||||50.0%]\n");
+        text.push_str("  2  [|      0.0%]\n");
+        text.push_str("  3  [|      0.0%]\n");
+        text.push_str("Mem[||||| 50.0%]\n");
+        text.push_str("Tasks: 213, 145 thr\n");
+        for i in 6..22 {
+            text.push_str(&format!("proc row {}\n", i));
+        }
+        text.push_str("F1Help F3Search\n");
+        text.push_str("F10Quit");
+        let r = extract_regions(&text, 24, 80);
+        assert_eq!(r.app.as_deref(), Some("htop"));
+        let header = r.regions.iter().find(|r| r.region == "header").unwrap();
+        assert!(header.text.contains("50.0%"));
+        let list = r.regions.iter().find(|r| r.region == "process_list").unwrap();
+        assert!(list.text.contains("proc row 6"));
+        assert!(!list.text.contains("F1Help"));
+    }
+
+    #[test]
+    fn region_extraction_unknown_app_returns_empty() {
+        let text = "totally unregistered output\nno known app here\n";
+        let r = extract_regions(text, 24, 80);
+        assert_eq!(r.app, None);
+        assert!(r.regions.is_empty());
+    }
+
+    #[test]
+    fn region_extraction_scales_regions_to_screen_height() {
+        // A 5-row screen: vim's row-23 status line scales to the bottom
+        // row of the actual screen, so the region is still extracted.
+        let text = "fn main() {}\n  1 | fn main() {}\n~\n~\nstatus 1,1";
+        let r = extract_regions(text, 5, 80);
+        assert_eq!(r.app.as_deref(), Some("vim"));
+        let status = r.regions.iter().find(|r| r.region == "status_line").unwrap();
+        assert!(status.text.contains("status"));
+    }
+
+    #[test]
+    fn every_app_has_regions() {
+        for app in APPS {
+            assert!(!app.regions.is_empty(), "{} has no regions", app.name);
+        }
     }
 }

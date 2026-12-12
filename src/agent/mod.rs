@@ -1865,6 +1865,17 @@ impl AgentEngineInner {
                 }),
             ),
             Self::tool_def(
+                "extract_terminal_regions",
+                "Extract the named regions of the TUI application shown in a terminal owned by this conversation (vim status line and command line, k9s breadcrumb, resource table, and command bar, htop header, process list, and function bar, lazygit tab bar, main panel, and bottom bars). Fetches a live screen snapshot, identifies the app via the built-in TUI app registry, then slices each registered region out of the screen by row and column bounds, scaling to the actual screen height. Returns the app name and the extracted region texts, or an empty result when the app is unknown; it never guesses.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the last terminal opened by this conversation." },
+                        "MaxChars": { "type": "integer", "minimum": 1, "maximum": 40000, "default": 16000 }
+                    }
+                }),
+            ),
+            Self::tool_def(
                 "ask_question",
                 "Ask the user an interactive multiple-choice question in the chat UI and wait for their selection.",
                 serde_json::json!({
@@ -3615,7 +3626,7 @@ impl AgentEngineInner {
                     Err(error) => format!("Error serializing terminal screen: {error}"),
                 }
             }
-            "identify_terminal_app" | "detect_terminal_mode" => {
+            "identify_terminal_app" | "detect_terminal_mode" | "extract_terminal_regions" => {
                 let terminal_id = match args.get("TerminalId") {
                     None => None,
                     Some(serde_json::Value::String(value)) => Some(value.as_str()),
@@ -3641,6 +3652,12 @@ impl AgentEngineInner {
                 let serialized = if name == "detect_terminal_mode" {
                     serde_json::to_string(&crate::terminal::app_registry::detect_mode(
                         &snapshot.viewport_text,
+                    ))
+                } else if name == "extract_terminal_regions" {
+                    serde_json::to_string(&crate::terminal::app_registry::extract_regions(
+                        &snapshot.viewport_text,
+                        snapshot.rows,
+                        snapshot.cols,
                     ))
                 } else {
                     serde_json::to_string(&crate::terminal::app_registry::detect_app(
@@ -4935,6 +4952,7 @@ mod tests {
         assert!(names.contains(&"get_terminal_screen"));
         assert!(names.contains(&"identify_terminal_app"));
         assert!(names.contains(&"detect_terminal_mode"));
+        assert!(names.contains(&"extract_terminal_regions"));
         assert!(!names.contains(&"open_terminal"));
         assert!(!names.contains(&"write_terminal"));
         assert!(!names.contains(&"terminal_selection_writeback"));
