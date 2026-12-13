@@ -1,4 +1,48 @@
+# Changelog
 
+Release entries are user-facing and kept in reverse chronological order. The
+release workflow publishes the matching version entry and appends download
+formats; a tag without a matching entry fails before a GitHub Release is
+published.
+
+## [0.1.21] - 2026-12-13
+
+### Summary
+
+Security hardening for the agent's file and command sandbox, plus the
+previously non-functional compact mode setting now works, and the end-to-end
+test suite is repaired and enforced in CI before any release can be published.
+
+### Fixed
+
+- File sandbox path traversal closed: paths using `..` segments (for example
+  `/workspace/project/../../etc/passwd`) or a sibling-directory prefix without
+  a separator (for example `/workspace/project_evil/secret.txt`) are now
+  correctly rejected when reading files or scoping commands.
+- Command denylist bypass fixed: dangerous-command patterns (such as `rm -rf`
+  or `sudo`) are matched against the full command line, so wrapping them in
+  another command (for example `bash -c 'rm -rf /'`) no longer evades the
+  block.
+- Approving a command no longer bypasses the sandbox scope check: an
+  out-of-scope command is blocked before any approval prompt is offered. The
+  command allowlist remains the deliberate way to permit out-of-scope commands.
+
+### Changed
+
+- The "compact mode" setting (Settings → Preferences) now works: when
+  enabled, agent tool activity renders as a minimal inline pill instead of a
+  collapsible card per group, keeping prose messages readable in long
+  conversations. Toggling takes effect immediately.
+
+### Upgrade and compatibility notes
+
+- None. No configuration format changes.
+
+### Known issues
+
+- None.
+
+## [0.1.20] - 2026-12-13
 
 ### Summary
 
