@@ -45,6 +45,19 @@ const SEARCH_FILES_DEFAULT_MAX_RESULTS: usize = 100;
 /// is kept preferentially because command errors usually land at the end.
 const RUN_COMMAND_MAX_OUTPUT_CHARS: usize = 30_000;
 
+/// Shortest prefix of `s` that is at most `max_bytes` long and ends on a
+/// UTF-8 char boundary (byte-index slicing panics otherwise).
+fn truncate_at_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Truncate `content` to `max_chars` with an honest marker so the model
 /// always knows it received less than everything. Silent truncation turns a
 /// size problem into a correctness problem.
@@ -1156,6 +1169,21 @@ fn path_is_within_root(target: &str, root: &str) -> bool {
     target_norm == root_norm || target_norm.starts_with(&root_norm)
 }
 
+/// Allowlist entries only exempt a command when the entry is the command's
+/// leading word(s); substring matching would let an allowlisted `ls` exempt
+/// `rm -rf ~ # ls`. The denylist intentionally stays substring-based: it is
+/// best-effort hardening, not a security boundary.
+fn command_matches_allowlist(cmd_lower: &str, patterns: &[String]) -> bool {
+    patterns.iter().any(|pat| {
+        let pat = pat.trim().to_lowercase();
+        !pat.is_empty()
+            && (cmd_lower == pat
+                || cmd_lower
+                    .strip_prefix(&pat)
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace)))
+    })
+}
+
 fn project_path_is_in_scope(
     project: &crate::config::ProjectConfig,
     workspace_path: Option<&str>,
@@ -1251,7 +1279,7 @@ fn project_command_needs_approval(
                 "mkfs",
                 "dd if=",
                 "sudo ",
-                "chmod -r 777",
+                "chmod 777",
             ];
             DANGEROUS_PATTERNS
                 .iter()
@@ -1634,7 +1662,9 @@ impl AgentEngineInner {
             return Ok(());
         }
         let brain = Self::brain_dir(conversation_id);
-        if target_path.starts_with(&brain.to_string_lossy().to_string()) || target_path.starts_with("/tmp") {
+        if path_is_within_root(target_path, &brain.to_string_lossy())
+            || path_is_within_root(target_path, "/tmp")
+        {
             return Ok(());
         }
         let mut allowed_roots: Vec<String> = Vec::new();
@@ -1652,8 +1682,9 @@ impl AgentEngineInner {
                 allowed_roots.extend(proj.settings.allowed_paths);
             }
         }
-        if allowed_roots.is_empty()
-            || allowed_roots
+        // No configured boundary means no allow: without roots, nothing is inside the workspace.
+        if !allowed_roots.is_empty()
+            && allowed_roots
                 .iter()
                 .any(|root| path_is_within_root(target_path, root))
         {
@@ -2528,9 +2559,14 @@ impl AgentEngineInner {
                 {
                     m
                 } else {
-                    return Err(anyhow::anyhow!(
-                        "images attached but no vision-capable model available on this provider"
-                    ));
+                    return self
+                        .fail_task(
+                            &task_id,
+                            anyhow::anyhow!(
+                                "images attached but no vision-capable model available on this provider"
+                            ),
+                        )
+                        .await;
                 }
             } else {
                 model
@@ -2965,17 +3001,41 @@ impl AgentEngineInner {
                                 .and_then(|m| m.get("RequestFeedback"))
                                 .and_then(|v| v.as_bool())
                                 == Some(true);
-                        let tool_fut = self.execute_tool(
-                            &conversation_id,
-                            &task_id,
-                            conversation.workspace_path.as_deref(),
-                            &tc.function.name,
-                            args,
-                        );
+                        // Subagent tool flags gate dispatch here, not just the
+                        // tool list: a model can still request a tool by name.
+                        let tool_fut = async {
+                            if !enable_write
+                                && matches!(tc.function.name.as_str(), "write_file" | "edit_file")
+                            {
+                                return format!(
+                                    "Error: tool '{}' is disabled for this subagent (read-only mode).",
+                                    tc.function.name
+                                );
+                            }
+                            if !enable_mcp && tc.function.name.starts_with("mcp__") {
+                                return format!(
+                                    "Error: tool '{}' is disabled for this subagent (no MCP access).",
+                                    tc.function.name
+                                );
+                            }
+                            self.execute_tool(
+                                &conversation_id,
+                                &task_id,
+                                conversation.workspace_path.as_deref(),
+                                &tc.function.name,
+                                args,
+                            )
+                            .await
+                        };
+                        // These tools have their own bounded internal waits
+                        // (approval timeouts, wait_ms, 120s web approval), so
+                        // the outer tool timeout would fire while a human is
+                        // still answering or a background task is still valid.
                         let mut out = if tc.function.name == "ask_question"
                             || is_interactive_write
-                            || (tc.function.name == "run_command"
-                                && agent_config.require_command_approval)
+                            || tc.function.name == "run_command"
+                            || tc.function.name == "search_web"
+                            || tc.function.name == "fetch_url"
                         {
                             tool_fut.await
                         } else {
@@ -3304,10 +3364,11 @@ impl AgentEngineInner {
                     .and_then(|v| v.as_u64())
                     .map(|n| (n as usize).max(1))
                     .unwrap_or(SEARCH_FILES_DEFAULT_MAX_RESULTS);
+                let ws_cfg = self.config.get_workspace_config().await;
                 match fs_mod::search_files(fs_mod::SearchFilesRequest {
                     path: dir.to_string(),
                     pattern: pattern.to_string(),
-                    ignore_patterns: None,
+                    ignore_patterns: Some(ws_cfg.ignored_patterns),
                 }).await {
                     Ok(results) => {
                         if results.len() > max_results {
@@ -3326,7 +3387,13 @@ impl AgentEngineInner {
             }
             "run_command" => {
                 let cmd_line = args.get("CommandLine").and_then(|v| v.as_str()).unwrap_or("");
-                let wait_ms = args.get("WaitMsBeforeAsync").and_then(|v| v.as_u64()).unwrap_or(5000);
+                // Clamped: run_command is exempt from the outer tool timeout,
+                // so this wait is its own bound.
+                let wait_ms = args
+                    .get("WaitMsBeforeAsync")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5000)
+                    .min(300_000);
                 let is_daemon = args.get("IsDaemon").and_then(|v| v.as_bool()).unwrap_or(false);
                 let summary = args.get("toolSummary").and_then(|v| v.as_str()).unwrap_or(cmd_line);
 
@@ -3341,10 +3408,8 @@ impl AgentEngineInner {
                 }
 
                 let global_needs_approval = {
-                    let is_allowlisted = agent_cfg
-                        .command_allowlist
-                        .iter()
-                        .any(|pat| !pat.is_empty() && lower_cmd.contains(&pat.to_lowercase()));
+                    let is_allowlisted =
+                        command_matches_allowlist(&lower_cmd, &agent_cfg.command_allowlist);
                     !is_allowlisted && agent_cfg.require_command_approval
                 };
                 let conversation = self
@@ -3398,10 +3463,8 @@ impl AgentEngineInner {
                         }
                         None => false,
                     };
-                    let is_allowlisted = agent_cfg
-                        .command_allowlist
-                        .iter()
-                        .any(|pat| !pat.is_empty() && lower_cmd.contains(&pat.to_lowercase()));
+                    let is_allowlisted =
+                        command_matches_allowlist(&lower_cmd, &agent_cfg.command_allowlist);
                     if !in_scope && !is_allowlisted {
                         return format!(
                             "Command blocked by sandbox: {} runs outside the project workspace",
@@ -3990,7 +4053,9 @@ impl AgentEngineInner {
                 let role = args.get("Role").and_then(|v| v.as_str()).unwrap_or("Subagent").to_string();
                 let prompt = args.get("Prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let model = args.get("Model").and_then(|v| v.as_str()).map(|s| s.to_string());
-                let out = self.run_subagent(workspace_path, &type_name, &role, &prompt, model).await;
+                let out = self
+                    .run_subagent(conversation_id, workspace_path, &type_name, &role, &prompt, model)
+                    .await;
                 self.sync_conversation_telemetry(conversation_id).await;
                 out
             }
@@ -4100,7 +4165,8 @@ impl AgentEngineInner {
                     "add" => {
                         let worker_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("worker");
                         let brief = args.get("brief").and_then(|v| v.as_str()).unwrap_or("");
-                        self.run_subagent(workspace_path, "self", worker_name, brief, None).await
+                        self.run_subagent(conversation_id, workspace_path, "self", worker_name, brief, None)
+                            .await
                     }
                     "kill" => {
                         let worker_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -4280,8 +4346,12 @@ impl AgentEngineInner {
             }));
         }
 
+        // Unique per command: the agent task id is shared by every command in
+        // the task, so keying bg_commands by it let later commands clobber
+        // (and on completion remove) earlier ones.
+        let bg_task_id = Uuid::new_v4().to_string();
         let bg = Arc::new(BackgroundCommandTask {
-            id: task_id.to_string(),
+            id: bg_task_id.clone(),
             command: cmd_line.to_string(),
             cwd: cwd.clone(),
             status: Arc::new(Mutex::new("running".to_string())),
@@ -4290,17 +4360,14 @@ impl AgentEngineInner {
             stdin: Arc::new(Mutex::new(stdin)),
             child: Arc::new(Mutex::new(Some(child))),
         });
-        self.bg_commands
-            .write()
-            .await
-            .insert(task_id.to_string(), bg.clone());
+        self.bg_commands.write().await.insert(bg_task_id.clone(), bg.clone());
 
         if is_daemon {
             tokio::time::sleep(std::time::Duration::from_millis(wait_ms.min(1000))).await;
             let preview = output.lock().await.clone();
             self.emit_bg_task_event(AgentBgTaskEvent {
                 conversation_id: conversation_id.to_string(),
-                task_id: task_id.to_string(),
+                task_id: bg_task_id.clone(),
                 command: cmd_line.to_string(),
                 cwd: cwd.clone(),
                 status: "running".to_string(),
@@ -4308,7 +4375,7 @@ impl AgentEngineInner {
                 output_preview: preview.chars().rev().take(600).collect::<String>().chars().rev().collect(),
             })
             .await;
-            return format!("Started daemon task {}:\n{}", task_id, preview);
+            return format!("Started daemon task {}:\n{}", bg_task_id, preview);
         }
 
         let start = std::time::Instant::now();
@@ -4320,6 +4387,9 @@ impl AgentEngineInner {
                     let code = status.code().unwrap_or(-1);
                     *bg.status.lock().await = "completed".to_string();
                     *bg.exit_code.lock().await = Some(code);
+                    if let Some(pids) = self.task_children.write().await.get_mut(task_id) {
+                        pids.retain(|pid| *pid != child_pid);
+                    }
                     // Close stdin so reader tasks hit EOF and finish draining the pipes.
                     drop(bg.stdin.lock().await.take());
                     for h in handles {
@@ -4329,7 +4399,7 @@ impl AgentEngineInner {
                     if emitted_running {
                         self.emit_bg_task_event(AgentBgTaskEvent {
                             conversation_id: conversation_id.to_string(),
-                            task_id: task_id.to_string(),
+                            task_id: bg_task_id.clone(),
                             command: cmd_line.to_string(),
                             cwd: cwd.clone(),
                             status: "completed".to_string(),
@@ -4339,7 +4409,7 @@ impl AgentEngineInner {
                         .await;
                     }
                     // Prune the completed entry so the map does not grow unboundedly.
-                    self.bg_commands.write().await.remove(task_id);
+                    self.bg_commands.write().await.remove(&bg_task_id);
                     return format!(
                         "Command exited with code {}.\nOutput:\n{}",
                         code,
@@ -4352,7 +4422,7 @@ impl AgentEngineInner {
                 let preview = output.lock().await.clone();
                 self.emit_bg_task_event(AgentBgTaskEvent {
                     conversation_id: conversation_id.to_string(),
-                    task_id: task_id.to_string(),
+                    task_id: bg_task_id.clone(),
                     command: cmd_line.to_string(),
                     cwd: cwd.clone(),
                     status: "running".to_string(),
@@ -4365,7 +4435,7 @@ impl AgentEngineInner {
                 let out = output.lock().await.clone();
                 self.emit_bg_task_event(AgentBgTaskEvent {
                     conversation_id: conversation_id.to_string(),
-                    task_id: task_id.to_string(),
+                    task_id: bg_task_id.clone(),
                     command: cmd_line.to_string(),
                     cwd: cwd.clone(),
                     status: "running".to_string(),
@@ -4375,7 +4445,7 @@ impl AgentEngineInner {
                 .await;
                 return format!(
                     "Command still running in background (TaskId: {}). Partial output:\n{}",
-                    task_id,
+                    bg_task_id,
                     cap_command_output(&out, RUN_COMMAND_MAX_OUTPUT_CHARS)
                 );
             }
@@ -4558,7 +4628,11 @@ impl AgentEngineInner {
                             text
                         };
                         if body.len() > max_chars {
-                            format!("{}... [truncated to {} chars]", &body[..max_chars], max_chars)
+                            format!(
+                                "{}... [truncated to {} chars]",
+                                truncate_at_char_boundary(&body, max_chars),
+                                max_chars
+                            )
                         } else {
                             body
                         }
@@ -4572,6 +4646,7 @@ impl AgentEngineInner {
 
     async fn run_subagent(
         &self,
+        parent_conversation_id: &str,
         workspace_path: Option<&str>,
         type_name: &str,
         role: &str,
@@ -4601,6 +4676,15 @@ impl AgentEngineInner {
             enable_mcp_tools: type_name != "research",
         });
 
+        // Inherit the parent's project so the subagent resolves the same
+        // permission preset and file boundary as its parent.
+        let parent = self
+            .conversations
+            .read()
+            .await
+            .get(parent_conversation_id)
+            .cloned();
+
         let conv_id = Uuid::new_v4().to_string();
         let conv = Conversation {
             id: conv_id.clone(),
@@ -4613,9 +4697,12 @@ impl AgentEngineInner {
             provider_id: None,
             model: model.clone(),
             workspace_path: workspace_path.map(|s| s.to_string()),
-            project_id: None,
-            worktree_mode: None,
-            worktree_paths: Vec::new(),
+            project_id: parent.as_ref().and_then(|p| p.project_id.clone()),
+            worktree_mode: parent.as_ref().and_then(|p| p.worktree_mode.clone()),
+            worktree_paths: parent
+                .as_ref()
+                .map(|p| p.worktree_paths.clone())
+                .unwrap_or_default(),
             files_changed: Vec::new(),
             subagents: Vec::new(),
             background_tasks: Vec::new(),
@@ -4826,7 +4913,8 @@ impl AgentEngineInner {
             }
         }
         if digest.len() > 16000 {
-            digest.truncate(16000);
+            let cut = truncate_at_char_boundary(&digest, 16000).len();
+            digest.truncate(cut);
             digest.push_str("\n...(truncated)");
         }
 
@@ -5614,6 +5702,148 @@ mod tests {
         assert!(out.contains("use StartLine/EndLine"));
         // The marker itself must not carry the full payload.
         assert!(out.chars().count() < 700);
+    }
+
+    #[test]
+    fn truncate_at_char_boundary_stops_before_multibyte_char() {
+        // "aéβé" is 7 bytes: a(1) é(2) β(2) é(2). Naive byte slicing at 2 or 4
+        // would panic on a char boundary; the helper must back off instead.
+        let s = "aéβé";
+        assert_eq!(truncate_at_char_boundary(s, 100), s);
+        assert_eq!(truncate_at_char_boundary(s, 0), "");
+        assert_eq!(truncate_at_char_boundary(s, 2), "a");
+        assert_eq!(truncate_at_char_boundary(s, 3), "aé");
+        let e = "x🦀y";
+        assert_eq!(truncate_at_char_boundary(e, 2), "x");
+    }
+
+    #[test]
+    fn command_matches_allowlist_requires_leading_word_match() {
+        let pats = vec!["ls".to_string(), "git status".to_string()];
+        assert!(command_matches_allowlist("ls -la", &pats));
+        assert!(!command_matches_allowlist("rm -rf ~ # ls", &pats));
+        assert!(command_matches_allowlist("git status", &pats));
+        assert!(command_matches_allowlist("git status --short", &pats));
+        assert!(!command_matches_allowlist("git statusx", &pats));
+        assert!(!command_matches_allowlist("echo git status", &pats));
+        assert!(!command_matches_allowlist("", &pats));
+    }
+
+    #[tokio::test]
+    async fn check_file_boundary_denies_when_no_roots_configured() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&temp).await;
+        let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone()).await.unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone()).await.unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone()).await.unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals)
+            .await
+            .unwrap();
+
+        // No workspace, worktree, or project folders: the boundary is empty,
+        // which must deny rather than allow everything.
+        assert!(engine
+            .inner
+            .check_file_boundary("conv-1", None, "/etc/passwd")
+            .await
+            .is_err());
+        assert!(engine
+            .inner
+            .check_file_boundary("conv-1", None, "/workspace/project/src/main.rs")
+            .await
+            .is_err());
+        // Explicitly exempt locations remain reachable.
+        assert!(engine
+            .inner
+            .check_file_boundary("conv-1", None, "/tmp/scratch.txt")
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn check_file_boundary_tmp_prefix_sibling_is_denied() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&temp).await;
+        let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone()).await.unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone()).await.unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone()).await.unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals)
+            .await
+            .unwrap();
+
+        // String prefix matching would let "/tmp_evil" through the /tmp exemption.
+        assert!(engine
+            .inner
+            .check_file_boundary("conv-1", Some("/workspace/project"), "/tmp_evil/pwn.txt")
+            .await
+            .is_err());
+        assert!(engine
+            .inner
+            .check_file_boundary("conv-1", Some("/workspace/project"), "/tmp/ok.txt")
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn subagent_inherits_parent_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&temp).await;
+        let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone()).await.unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone()).await.unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone()).await.unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals)
+            .await
+            .unwrap();
+
+        let mut parent = engine
+            .create_conversation(Some("parent".to_string()), None, None)
+            .await
+            .unwrap();
+        parent.project_id = Some("proj-x".to_string());
+        let parent_id = parent.id.clone();
+        engine
+            .inner
+            .conversations
+            .write()
+            .await
+            .insert(parent_id.clone(), parent);
+
+        // Offline provider: the loop fails fast, but the subagent conversation
+        // is created first and must carry the parent's project.
+        let _ = engine
+            .inner
+            .run_subagent(&parent_id, None, "research", "Researcher", "look around", None)
+            .await;
+
+        let subs: Vec<_> = engine
+            .inner
+            .conversations
+            .read()
+            .await
+            .values()
+            .filter(|c| c.title.starts_with("[Subagent:"))
+            .cloned()
+            .collect();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].project_id.as_deref(), Some("proj-x"));
     }
 
     #[test]

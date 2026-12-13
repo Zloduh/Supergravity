@@ -108,7 +108,6 @@ function makeDefaultConfig() {
       internet_access_policy: 'allow',
       command_allowlist: [],
       command_denylist: [],
-      browser_allowlist: [],
     },
     terminal: {
       shell: '/bin/bash',
@@ -118,18 +117,11 @@ function makeDefaultConfig() {
       cols: 120,
       rows: 30,
       scrollback: 10000,
-      font_size: 13.0,
-      font_family: 'JetBrains Mono, Fira Code, Consolas, monospace',
-      theme: 'system',
     },
     ui: {
       theme: 'system',
-      sidebar_width: 280,
-      terminal_height: 200,
-      artifact_panel_width: 400,
       font_size: 13.0,
       font_family: 'Inter, system-ui, sans-serif',
-      animations_enabled: true,
       compact_mode: false,
     },
     skills: {

@@ -3,7 +3,7 @@
 //! Discovers MCP servers from:
 //! - ~/.supergravity/plugins/*/.mcp.json
 //! - ~/.supergravity/mcp_config.json
-//! - ~/.claude/mcp.json
+//! - ~/.mcp.json
 //! - AppConfig MCP servers
 //!
 //! Implements real stdio and SSE JSON-RPC 2.0 transports.
@@ -19,6 +19,20 @@ use tokio::process::{Child, ChildStdin, Command};
 use anyhow::Result;
 
 use crate::config::{MCPServerConfig, MCPTransportConfig};
+
+// Tool invocations (browser automation, large fetches) legitimately run
+// longer than control requests like initialize/tools/list.
+const MCP_TOOL_CALL_TIMEOUT_SECS: u64 = 120;
+
+const MCP_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+fn request_timeout_secs(method: &str) -> u64 {
+    if method == "tools/call" {
+        MCP_TOOL_CALL_TIMEOUT_SECS
+    } else {
+        15
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MCPServer {
@@ -76,6 +90,7 @@ struct SseConnection {
     headers: HashMap<String, String>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<serde_json::Value>>>>,
     next_id: AtomicU64,
+    reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 enum ActiveTransport {
@@ -125,7 +140,6 @@ impl MCPClientManager {
         manager.discover_mcp_configs().await;
 
         let skip_auto = std::env::var("SUPERGRAVITY_OFFLINE_NO_DISCOVER")
-            .or_else(|_| std::env::var("SUPERGRAVITY_OFFLINE_NO_DISCOVER"))
             .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         for server in manager.list_servers().await {
@@ -300,16 +314,45 @@ impl MCPClientManager {
     pub async fn reload_servers(self: &Arc<Self>) -> Result<Vec<MCPServer>> {
         let mcp_config = self.config.get_mcp_config().await;
         for server_config in mcp_config.servers {
-            let server = MCPServer {
-                id: server_config.id.clone(),
-                name: server_config.name,
-                transport: server_config.transport,
-                enabled: server_config.enabled,
-                auto_start: server_config.auto_start,
-                status: MCPServerStatus::Disconnected,
-                tools: vec![],
+            let id = server_config.id.clone();
+            // A live connection speaks the old transport; drop it before the
+            // definition changes so tool calls never hit a stale connection.
+            let stale_connection = {
+                let servers = self.servers.read().await;
+                matches!(
+                    servers.get(&id),
+                    Some(existing)
+                        if format!("{:?}", existing.transport) != format!("{:?}", server_config.transport)
+                            && !matches!(existing.status, MCPServerStatus::Disconnected)
+                )
             };
-            self.servers.write().await.entry(server_config.id).or_insert(server);
+            if stale_connection {
+                let _ = self.disconnect_server(&id).await;
+            }
+
+            let mut servers = self.servers.write().await;
+            match servers.get_mut(&id) {
+                Some(existing) => {
+                    existing.name = server_config.name;
+                    existing.transport = server_config.transport;
+                    existing.enabled = server_config.enabled;
+                    existing.auto_start = server_config.auto_start;
+                }
+                None => {
+                    servers.insert(
+                        id,
+                        MCPServer {
+                            id: server_config.id,
+                            name: server_config.name,
+                            transport: server_config.transport,
+                            enabled: server_config.enabled,
+                            auto_start: server_config.auto_start,
+                            status: MCPServerStatus::Disconnected,
+                            tools: vec![],
+                        },
+                    );
+                }
+            }
         }
 
         self.discover_mcp_configs().await;
@@ -470,10 +513,18 @@ impl MCPClientManager {
 
     pub async fn disconnect_server(&self, id: &str) -> Result<MCPServer> {
         if let Some(conn) = self.connections.write().await.remove(id) {
-            if let ActiveTransport::Stdio(stdio) = conn {
-                stdio.closing.store(true, Ordering::SeqCst);
-                let mut child = stdio.child.lock().await;
-                let _ = child.kill().await;
+            match conn {
+                ActiveTransport::Stdio(stdio) => {
+                    stdio.closing.store(true, Ordering::SeqCst);
+                    let mut child = stdio.child.lock().await;
+                    let _ = child.kill().await;
+                }
+                ActiveTransport::Sse(sse) => {
+                    // Aborting the reader drops the stream and closes the TCP connection.
+                    if let Some(handle) = sse.reader.lock().await.take() {
+                        handle.abort();
+                    }
+                }
             }
         }
 
@@ -673,9 +724,12 @@ impl MCPClientManager {
             stdin.flush().await?;
         }
 
-        let resp = tokio::time::timeout(std::time::Duration::from_secs(15), rx)
-            .await
-            .map_err(|_| anyhow::anyhow!("MCP stdio request timed out: {}", method))??;
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(request_timeout_secs(method)),
+            rx,
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("MCP stdio request timed out: {}", method))??;
         Ok(resp)
     }
 
@@ -693,6 +747,7 @@ impl MCPClientManager {
         let hdrs = headers.cloned().unwrap_or_default();
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<serde_json::Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let mut sse_reader = None;
 
         // Probe GET on `url` to see if the server provides an MCP SSE `event: endpoint` stream
         let mut resolved_post_url = url.to_string();
@@ -715,7 +770,7 @@ impl MCPClientManager {
                 let pending_clone = pending.clone();
                 let base_url = url.to_string();
 
-                tokio::spawn(async move {
+                sse_reader = Some(tokio::spawn(async move {
                     let mut buf = String::new();
                     let mut current_event = String::new();
                     while let Some(Ok(chunk)) = stream.next().await {
@@ -753,7 +808,7 @@ impl MCPClientManager {
                         }
                     }
                     pending_clone.lock().await.clear();
-                });
+                }));
 
                 if let Ok(Ok(ep)) = tokio::time::timeout(std::time::Duration::from_secs(2), ep_rx).await {
                     resolved_post_url = ep;
@@ -767,7 +822,11 @@ impl MCPClientManager {
             headers: hdrs,
             pending,
             next_id: AtomicU64::new(1),
+            reader: Mutex::new(None),
         });
+        if let Some(handle) = sse_reader {
+            *conn.reader.lock().await = Some(handle);
+        }
 
         let init_params = serde_json::json!({
             "protocolVersion": "2024-11-05",
@@ -823,7 +882,10 @@ impl MCPClientManager {
         }
 
         // Wait for async response on the SSE stream (e.g. when POST returned 202 Accepted)
-        let streamed_val = tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+        let streamed_val = tokio::time::timeout(
+            std::time::Duration::from_secs(request_timeout_secs(method)),
+            rx,
+        )
             .await
             .map_err(|_| anyhow::anyhow!("MCP SSE response timed out for {}", method))??;
         Ok(streamed_val)
@@ -881,6 +943,12 @@ impl MCPClientManager {
         let write_result = async {
             if let Some(parent) = self.log_path.parent() {
                 tokio::fs::create_dir_all(parent).await?;
+            }
+            if let Ok(meta) = tokio::fs::metadata(&self.log_path).await {
+                if meta.len() > MCP_LOG_MAX_BYTES {
+                    let rotated = self.log_path.with_extension("log.1");
+                    let _ = tokio::fs::rename(&self.log_path, &rotated).await;
+                }
             }
             let mut file = tokio::fs::OpenOptions::new()
                 .create(true)
@@ -1115,6 +1183,13 @@ mod tests {
         assert!(should_auto_connect(true, true, false));
         assert!(!should_auto_connect(false, true, true));
         assert!(!should_auto_connect(true, false, false));
+    }
+
+    #[test]
+    fn tool_calls_get_longer_timeout_than_control_requests() {
+        assert_eq!(request_timeout_secs("tools/call"), 120);
+        assert_eq!(request_timeout_secs("initialize"), 15);
+        assert_eq!(request_timeout_secs("ping"), 15);
     }
 
     #[test]

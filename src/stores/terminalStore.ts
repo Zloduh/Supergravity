@@ -61,6 +61,48 @@ interface TerminalState {
 const outputSubscribers = new Map<string, Set<(chunk: string) => void>>();
 const clearSubscribers = new Map<string, Set<() => void>>();
 
+// Chunks are buffered here and flushed into the reactive store in batches:
+// copying the accumulated string into zustand state per ~4KB chunk is O(n²)
+// on chatty output. xterm still gets every chunk immediately via subscribers.
+const pendingOutputChunks = new Map<string, string[]>();
+const pendingOutputChars = new Map<string, number>();
+let outputFlushTimer: ReturnType<typeof setTimeout> | null = null;
+const OUTPUT_FLUSH_CHARS = 128_000;
+const OUTPUT_FLUSH_MS = 100;
+
+function flushPendingOutput() {
+  if (outputFlushTimer !== null) {
+    clearTimeout(outputFlushTimer);
+    outputFlushTimer = null;
+  }
+  if (pendingOutputChunks.size === 0) return;
+  const batches = [...pendingOutputChunks.entries()];
+  pendingOutputChunks.clear();
+  pendingOutputChars.clear();
+  const closed = useTerminalStore.getState().closedTerminalIds;
+  useTerminalStore.setState((state) => {
+    const nextOutput = new Map(state.output);
+    const nextTruncated = new Set(state.outputTruncated);
+    let changed = false;
+    for (const [terminalId, chunks] of batches) {
+      if (closed.has(terminalId)) continue;
+      changed = true;
+      const combined = (nextOutput.get(terminalId) || '') + chunks.join('');
+      if (combined.length > MAX_OUTPUT_CHARS) {
+        let bounded = combined.slice(combined.length - MAX_OUTPUT_CHARS);
+        // Drop a lone low surrogate created by the cut so the tail stays valid.
+        const first = bounded.charCodeAt(0);
+        if (first >= 0xdc00 && first <= 0xdfff) bounded = bounded.slice(1);
+        nextOutput.set(terminalId, bounded);
+        nextTruncated.add(terminalId);
+      } else {
+        nextOutput.set(terminalId, combined);
+      }
+    }
+    return changed ? { output: nextOutput, outputTruncated: nextTruncated } : {};
+  });
+}
+
 let listenerRefCount = 0;
 let activeUnlistens: UnlistenFn[] = [];
 let listenerInitPromise: Promise<void> | null = null;
@@ -361,6 +403,8 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   },
 
   killTerminal: async (terminalId) => {
+    pendingOutputChunks.delete(terminalId);
+    pendingOutputChars.delete(terminalId);
     if (isTauri()) {
       try {
         await terminalIpc.killTerminal(terminalId);
@@ -473,24 +517,27 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   appendOutput: (terminalId, data) => {
     if (!data) return;
     if (get().closedTerminalIds.has(terminalId)) return;
-    set((state) => {
-      const newOutput = new Map(state.output);
-      const combined = (newOutput.get(terminalId) || '') + data;
-      const truncated = combined.length > MAX_OUTPUT_CHARS;
-      const bounded =
-        truncated
-          ? combined.slice(combined.length - MAX_OUTPUT_CHARS)
-          : combined;
-      newOutput.set(terminalId, bounded);
-      if (!truncated) return { output: newOutput };
-      const nextTruncated = new Set(state.outputTruncated);
-      nextTruncated.add(terminalId);
-      return { output: newOutput, outputTruncated: nextTruncated };
-    });
     notifyOutputSubscribers(terminalId, data);
+    let chunks = pendingOutputChunks.get(terminalId);
+    if (!chunks) {
+      chunks = [];
+      pendingOutputChunks.set(terminalId, chunks);
+    }
+    chunks.push(data);
+    const pending = (pendingOutputChars.get(terminalId) || 0) + data.length;
+    pendingOutputChars.set(terminalId, pending);
+    if (pending >= OUTPUT_FLUSH_CHARS) {
+      flushPendingOutput();
+      return;
+    }
+    if (outputFlushTimer === null) {
+      outputFlushTimer = setTimeout(flushPendingOutput, OUTPUT_FLUSH_MS);
+    }
   },
 
   clearOutput: (terminalId) => {
+    pendingOutputChunks.delete(terminalId);
+    pendingOutputChars.delete(terminalId);
     set((state) => {
       const newOutput = new Map(state.output);
       newOutput.set(terminalId, '');

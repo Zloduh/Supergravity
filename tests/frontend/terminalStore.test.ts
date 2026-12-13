@@ -10,6 +10,10 @@ const { onTerminalStateRequest, respondTerminalState } = await import(
   '../../src/ipc/terminal.ts'
 );
 
+function delay(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 describe('terminalStore', () => {
   beforeEach(() => {
     env.reset();
@@ -151,6 +155,8 @@ describe('terminalStore', () => {
 
     env.emitEvent('terminal-output', { terminal_id: 'term-2', data: 'hello ' });
     env.emitEvent('terminal-output', { terminal_id: 'term-2', data: 'pty\r\n' });
+    // Reactive store output is batched; subscribers above already saw every chunk.
+    await delay(150);
     assert.equal(useTerminalStore.getState().output.get('term-2'), 'hello pty\r\n');
     assert.deepEqual(chunks, ['hello ', 'pty\r\n']);
 
@@ -351,6 +357,7 @@ describe('terminalStore', () => {
     const demo = await useTerminalStore.getState().spawnTerminal(undefined, '/demo');
     assert.ok(demo && demo.id.startsWith('demo-term-'));
     await useTerminalStore.getState().writeToTerminal(demo.id, 'echo hi\r');
+    await delay(150);
     assert.match(useTerminalStore.getState().output.get(demo.id) || '', /Supergravity Demo Terminal/);
   });
 });

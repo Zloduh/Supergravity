@@ -14,6 +14,9 @@ use tauri::Emitter;
 use tokio::sync::broadcast;
 use walkdir::WalkDir;
 
+/// Files larger than this are skipped by search instead of read into memory.
+const MAX_SEARCH_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadFileRequest {
     pub path: String,
@@ -183,6 +186,11 @@ pub async fn write_file(request: WriteFileRequest) -> Result<()> {
 }
 
 pub async fn edit_file(request: EditFileRequest) -> Result<()> {
+    if request.old_text.is_empty() {
+        // find("") matches at position 0 and replace("", ..) interleaves
+        // between every character; an empty old_text would silently corrupt.
+        anyhow::bail!("edit_file requires a non-empty old_text");
+    }
     let path = Path::new(&request.path);
     let content = tokio::fs::read_to_string(path).await?;
 
@@ -215,8 +223,14 @@ pub async fn list_dir(request: ListDirRequest) -> Result<ListDirResponse> {
         let mut entries = Vec::new();
 
         if recursive {
-            let walker = WalkBuilder::new(&root);
-            for entry in walker.build().filter_map(|e| e.ok()) {
+            // Match the flat read_dir mode below: hidden files are listed and
+            // no ignore filters apply; only the top-level .git dir is skipped.
+            // (ignore's hidden(true) means "ignore hidden files" — the bug.)
+            let mut walker = WalkBuilder::new(&root);
+            walker.standard_filters(false);
+            walker.filter_entry(|e| !(e.depth() == 1 && e.file_name() == ".git"));
+            for entry in walker.build() {
+                let Ok(entry) = entry else { continue };
                 if entry.depth() == 0 {
                     continue;
                 }
@@ -430,6 +444,13 @@ pub async fn search_files_with_filter(
                 }
             }
 
+            // Skip very large files instead of reading them fully into memory.
+            let Ok(meta) = std::fs::metadata(file_path) else {
+                continue;
+            };
+            if meta.len() > MAX_SEARCH_FILE_BYTES {
+                continue;
+            }
             let Ok(bytes) = std::fs::read(file_path) else {
                 continue;
             };
@@ -792,6 +813,78 @@ mod tests {
         assert!(results[0].path.ends_with("lib.rs"));
         assert_eq!(results[0].matches[0].line_number, 1);
         assert_eq!(results[0].matches[0].column, 3);
+    }
+
+    #[tokio::test]
+    async fn edit_file_rejects_empty_old_text_without_touching_the_file() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("keep.txt");
+        tokio::fs::write(&path, "original").await.unwrap();
+
+        let err = edit_file(EditFileRequest {
+            path: path.to_string_lossy().to_string(),
+            old_text: String::new(),
+            new_text: "injected".to_string(),
+            replace_all: Some(false),
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("non-empty old_text"));
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "original");
+
+        let err = edit_file(EditFileRequest {
+            path: path.to_string_lossy().to_string(),
+            old_text: String::new(),
+            new_text: "injected".to_string(),
+            replace_all: Some(true),
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("non-empty old_text"));
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "original");
+    }
+
+    #[tokio::test]
+    async fn list_dir_recursive_shows_hidden_files_like_flat_mode() {
+        let tmp = TempDir::new().unwrap();
+        tokio::fs::create_dir_all(tmp.path().join(".github")).await.unwrap();
+        tokio::fs::create_dir_all(tmp.path().join(".git/objects")).await.unwrap();
+        tokio::fs::write(tmp.path().join(".github/workflow.yml"), "on: push").await.unwrap();
+        tokio::fs::write(tmp.path().join(".git/objects/abc"), "x").await.unwrap();
+
+        let rec = list_dir(ListDirRequest {
+            path: tmp.path().to_string_lossy().to_string(),
+            recursive: Some(true),
+            ignore_patterns: None,
+        })
+        .await
+        .unwrap();
+        let names: Vec<&str> = rec.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&".github"), "hidden dirs must be listed: {names:?}");
+        assert!(names.contains(&"workflow.yml"));
+        assert!(!names.contains(&"abc"), ".git contents must stay skipped: {names:?}");
+    }
+
+    #[tokio::test]
+    async fn search_files_skips_files_over_the_size_cap() {
+        let tmp = TempDir::new().unwrap();
+        let big = vec![b'a'; (MAX_SEARCH_FILE_BYTES + 1024) as usize];
+        tokio::fs::write(tmp.path().join("big.txt"), &big).await.unwrap();
+        tokio::fs::write(tmp.path().join("small.txt"), b"aaa target aaa").await.unwrap();
+
+        let results = search_files_with_filter(
+            SearchFilesRequest {
+                path: tmp.path().to_string_lossy().to_string(),
+                pattern: r"target".to_string(),
+                ignore_patterns: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(results.len(), 1);
+        assert!(results[0].path.ends_with("small.txt"));
     }
 
     #[tokio::test]

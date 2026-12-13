@@ -2,7 +2,6 @@ export type ProviderType = 'custom';
 export type LLMProviderType = ProviderType;
 
 export type ThemeMode = 'dark' | 'light' | 'system';
-export type TerminalTheme = ThemeMode;
 export type UITheme = ThemeMode;
 export type ThinkingDisplay = 'inline' | 'bubbles' | 'both';
 
@@ -86,7 +85,6 @@ export interface AgentConfig {
   internet_access_policy?: 'allow' | 'ask' | 'deny' | string;
   command_allowlist?: string[];
   command_denylist?: string[];
-  browser_allowlist?: string[];
 }
 
 export interface TerminalConfig {
@@ -97,20 +95,13 @@ export interface TerminalConfig {
   cols: number;
   rows: number;
   scrollback: number;
-  font_size: number;
-  font_family: string;
-  theme: TerminalTheme;
 }
 
 export interface UIConfig {
   display_name: string;
   theme: UITheme;
-  sidebar_width: number;
-  terminal_height: number;
-  artifact_panel_width: number;
   font_size: number;
   font_family: string;
-  animations_enabled: boolean;
   compact_mode: boolean;
   thinking_display: ThinkingDisplay;
   approve_key: KeyboardShortcutBinding;
@@ -214,39 +205,31 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   },
   agent: {
     max_iterations: DEFAULT_MAX_ITERATIONS,
-    max_subagents: 4,
+    max_subagents: 10,
     tool_timeout_seconds: 60,
     enable_streaming: true,
     system_prompt: null,
     require_command_approval: false,
     sandbox_enabled: true,
-    non_workspace_file_access: 'allow',
-    internet_access_policy: 'allow',
+    non_workspace_file_access: 'deny',
+    internet_access_policy: 'ask',
     command_allowlist: [],
     command_denylist: [],
-    browser_allowlist: [],
   },
   terminal: {
     shell: null,
     args: [],
     env: {},
     cwd: null,
-    cols: 80,
-    rows: 24,
-    scrollback: 5000,
-    font_size: 13,
-    font_family: 'JetBrains Mono, Fira Code, monospace',
-    theme: 'dark',
+    cols: 120,
+    rows: 30,
+    scrollback: 10000,
   },
   ui: {
     display_name: 'User',
-    theme: 'dark',
-    sidebar_width: 288,
-    terminal_height: 260,
-    artifact_panel_width: 420,
-    font_size: 14,
+    theme: 'system',
+    font_size: 13,
     font_family: 'Inter, system-ui, sans-serif',
-    animations_enabled: true,
     compact_mode: false,
     thinking_display: 'inline',
     approve_key: { key: 'y', mod: false, ctrl: false, meta: false, shift: false, alt: false },
@@ -259,9 +242,18 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   },
   workspace: {
     recent_paths: [],
-    max_recent: 10,
+    max_recent: 20,
     default_path: null,
-    ignored_patterns: ['node_modules', '.git', 'target', 'dist'],
+    ignored_patterns: [
+      'node_modules',
+      '.git',
+      'target',
+      'dist',
+      'build',
+      '*.log',
+      '*.tmp',
+      '.DS_Store',
+    ],
     projects: [],
     active_project_id: null,
     interface_layout: 'standard',

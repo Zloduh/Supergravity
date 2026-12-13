@@ -230,7 +230,6 @@ pub struct AgentConfig {
     pub internet_access_policy: String,
     pub command_allowlist: Vec<String>,
     pub command_denylist: Vec<String>,
-    pub browser_allowlist: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,18 +242,6 @@ pub struct TerminalConfig {
     pub cols: u16,
     pub rows: u16,
     pub scrollback: u32,
-    pub font_size: f32,
-    pub font_family: String,
-    pub theme: TerminalTheme,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum TerminalTheme {
-    Dark,
-    Light,
-    #[default]
-    System,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,12 +249,8 @@ pub enum TerminalTheme {
 pub struct UIConfig {
     pub display_name: String,
     pub theme: UITheme,
-    pub sidebar_width: u32,
-    pub terminal_height: u32,
-    pub artifact_panel_width: u32,
     pub font_size: f32,
     pub font_family: String,
-    pub animations_enabled: bool,
     pub compact_mode: bool,
     pub thinking_display: ThinkingDisplay,
     pub approve_key: KeyboardShortcutBinding,
@@ -470,7 +453,6 @@ impl Default for AgentConfig {
             internet_access_policy: "ask".to_string(),
             command_allowlist: vec![],
             command_denylist: vec![],
-            browser_allowlist: vec![],
         }
     }
 }
@@ -491,9 +473,6 @@ impl Default for TerminalConfig {
             cols: 120,
             rows: 30,
             scrollback: 10000,
-            font_size: 13.0,
-            font_family: "JetBrains Mono, Fira Code, Consolas, monospace".to_string(),
-            theme: TerminalTheme::System,
         }
     }
 }
@@ -503,12 +482,8 @@ impl Default for UIConfig {
         Self {
             display_name: "User".to_string(),
             theme: UITheme::System,
-            sidebar_width: 280,
-            terminal_height: 200,
-            artifact_panel_width: 400,
             font_size: 13.0,
             font_family: "Inter, system-ui, sans-serif".to_string(),
-            animations_enabled: true,
             compact_mode: false,
             thinking_display: ThinkingDisplay::Inline,
             approve_key: KeyboardShortcutBinding::with_key("y"),
@@ -622,26 +597,12 @@ pub struct ConfigManager {
 
 impl ConfigManager {
     pub async fn new() -> Result<Arc<Self>> {
-        let config_path = match std::env::var_os("SUPERGRAVITY_CONFIG_PATH")
-            .or_else(|| std::env::var_os("SUPERGRAVITY_CONFIG_PATH"))
-        {
+        let config_path = match std::env::var_os("SUPERGRAVITY_CONFIG_PATH") {
             Some(path) if !path.is_empty() => PathBuf::from(path),
             _ => {
                 let proj_dirs = ProjectDirs::from("com", "supergravity", "Supergravity")
                     .ok_or_else(|| anyhow::anyhow!("Could not determine config directory"))?;
-                let target = proj_dirs.config_dir().join("config.toml");
-                if !target.exists() {
-                    if let Some(legacy_dirs) = ProjectDirs::from("com", "supergravity", "Supergravity") {
-                        let legacy = legacy_dirs.config_dir().join("config.toml");
-                        if legacy.is_file() {
-                            if let Some(p) = target.parent() {
-                                let _ = tokio::fs::create_dir_all(p).await;
-                            }
-                            let _ = tokio::fs::copy(&legacy, &target).await;
-                        }
-                    }
-                }
-                target
+                proj_dirs.config_dir().join("config.toml")
             }
         };
 
@@ -1145,7 +1106,7 @@ mod tests {
         let mgr = ConfigManager::new_with_path(&cfg_path).await.unwrap();
         let cfg = mgr.get().await;
         assert_eq!(cfg.ui.theme, UITheme::Light);
-        assert_eq!(cfg.ui.sidebar_width, 280);
+        assert_eq!(cfg.ui.font_size, 13.0);
         assert_eq!(cfg.ui.thinking_display, ThinkingDisplay::Inline);
         assert_eq!(cfg.ui.approve_key.key, "y");
         assert_eq!(cfg.ui.deny_key.key, "n");

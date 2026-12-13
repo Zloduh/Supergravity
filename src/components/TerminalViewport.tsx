@@ -98,10 +98,12 @@ function scheduleScreenChangeReport(entry: ViewportEntry) {
     if (entry.disposed || !entry.term) return;
     const fingerprint = computeScreenFingerprint(entry.term);
     if (fingerprint === entry.lastScreenFingerprint) return;
-    entry.lastScreenFingerprint = fingerprint;
     const conversationId =
       useTerminalStore.getState().terminalOwners.get(entry.terminalId) ?? '';
     if (!conversationId) return;
+    // Only mark the fingerprint as seen once the change was actually reported,
+    // so an unowned change is not suppressed for the next owner.
+    entry.lastScreenFingerprint = fingerprint;
     void reportTerminalScreenChange({
       terminal_id: entry.terminalId,
       conversation_id: conversationId,
@@ -314,7 +316,7 @@ function createEntry(terminalId: string): ViewportEntry {
       cursorBlink: true,
       fontSize: 13,
       fontFamily: 'JetBrains Mono, Fira Code, ui-monospace, SFMono-Regular, monospace',
-      scrollback: 5000,
+      scrollback: useAppStore.getState().config.terminal.scrollback ?? 5000,
       convertEol: false,
       theme: {
         background: '#0b0f17',

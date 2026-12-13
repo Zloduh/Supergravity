@@ -765,7 +765,8 @@ impl LLMProviderManager {
         };
 
         let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
-        let mut req = self.probe_client.get(&url);
+        // Full model catalogs can be slow; the 2 s probe timeout would fail most real providers.
+        let mut req = self.client.get(&url);
 
         if let Some(api_key) = provider.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
             req = req.header(AUTHORIZATION, format!("Bearer {}", api_key));

@@ -464,8 +464,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            // Terminals are setsid'd, so they outlive the app unless killed here.
+            if let tauri::RunEvent::Exit = event {
+                let manager = app_handle.state::<AppState>().terminal_manager.clone();
+                tauri::async_runtime::block_on(manager.kill_all_terminals());
+            }
+        });
 
     Ok(())
 }

@@ -5,6 +5,91 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.22] - 2026-12-13
+
+### Summary
+
+A reliability and security release: long conversations no longer blank or hang
+mid-answer, agent tool calls no longer panic on non-ASCII content, the file and
+command sandbox has fewer holes, and quitting the app now actually kills its
+terminals.
+
+### Added
+
+- Settings now show whether Compact Mode is on or off from the saved value
+  (the checkbox existed but always rendered unchecked).
+- The terminal scrollback setting is honored by new terminals instead of being
+  hardcoded to 5000 lines.
+- Workspace lifecycle hooks (hooks shipped inside a cloned repository) only run
+  when you explicitly trust them with `SUPERGRAVITY_TRUST_WORKSPACE_HOOKS=1`.
+  Hooks in your home directory are unaffected.
+
+### Fixed
+
+- Streaming answers no longer blank out mid-turn while the agent is using
+  tools; approval and question cards survive a transient IPC failure instead of
+  vanishing.
+- Agent tasks no longer hang as "Running" forever when a web fetch or
+  auto-compaction result ends mid-character on multi-byte text (UTF-8).
+- Concurrent background commands no longer overwrite each other's tracking, and
+  cancelling one can no longer signal a recycled process ID.
+- A file error in a conversation you are not viewing no longer replaces the
+  error banner of the conversation you are viewing.
+- Terminal output buffering is batched, so chatty programs no longer make the
+  interface sluggish; closing a terminal tab kills the whole process tree
+  immediately instead of polling the process table.
+- Quitting the app now kills all live terminals; previously detached shell
+  processes could outlive the app.
+- A skill file with malformed content is skipped with a warning instead of
+  preventing the app from starting or skills from reloading.
+- Editing an MCP server's settings now applies on reload instead of keeping the
+  stale definition; slow MCP tool calls (up to 120s) no longer fail on the old
+  flat 15-second timeout.
+- `search_files` skips files over 10 MB instead of loading them fully into
+  memory, and honors the configured ignore patterns; recursive directory
+  listings now include hidden files like flat listings do.
+- Model refresh uses the full request timeout instead of a 2-second probe, so
+  slow local providers are discovered reliably.
+- The file sandbox denies access when no workspace roots are configured
+  instead of allowing everything; the `/tmp` allowance no longer matches
+  sibling directories like `/tmp_evil`.
+- Command allowlist entries match the command's leading word rather than any
+  substring, so an allowlisted `ls` no longer auto-approves `rm -rf ~ # ls`.
+- Subagents inherit the parent conversation's project, so project permission
+  presets apply to subagent tool calls; research subagents cannot write files
+  or call MCP tools when configured not to.
+- `edit_file` rejects an empty search string instead of silently prepending or
+  interleaving text.
+- Long-running commands (including approval waits) are no longer cut off by the
+  outer tool timeout.
+
+### Changed
+
+- Eight dead configuration fields were removed from the settings surface
+  (`ui.sidebar_width`, `ui.terminal_height`, `ui.artifact_panel_width`,
+  `ui.animations_enabled`, `agent.browser_allowlist`,
+  `terminal.font_size`, `terminal.font_family`, `terminal.theme`). Existing
+  config files still load; the stale keys are ignored.
+- Default values for several settings are aligned between the frontend and
+  backend (max subagents, non-workspace file access, internet access policy,
+  terminal geometry, recent-path limit, ignored patterns).
+- MCP log rotates at 5 MB instead of growing without bound.
+
+### Upgrade and compatibility notes
+
+- Existing configuration files remain readable; removed keys are ignored on
+  load. No manual migration is required.
+- If you rely on lifecycle hooks shipped inside cloned repositories, set
+  `SUPERGRAVITY_TRUST_WORKSPACE_HOOKS=1` to keep them running; untrusted hooks
+  are now skipped by default.
+
+### Known issues
+
+- The workspace-hook trust gate is an environment variable; a `config.toml`
+  flag is planned follow-up work.
+- Terminal cleanup on app exit is verified by unit test but has not been
+  exercised in a live launched app for this release.
+
 ## [0.1.21] - 2026-12-13
 
 ### Summary

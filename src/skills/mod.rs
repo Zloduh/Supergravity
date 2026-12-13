@@ -432,7 +432,10 @@ impl SkillManager {
         }
     }
 
-    /// Execute lifecycle hooks (`PreToolUse` or `PostToolUse`) from `~/.supergravity/hooks.json` or `<workspace>/.supergravity/hooks.json` or `<workspace>/.agents/hooks.json`.
+    /// Execute lifecycle hooks (`PreToolUse` or `PostToolUse`) from `~/.supergravity/hooks.json`.
+    /// Workspace hooks (`<workspace>/.supergravity/hooks.json`, `<workspace>/.agents/hooks.json`)
+    /// run arbitrary shell commands from cloned repos, so they only run when
+    /// `SUPERGRAVITY_TRUST_WORKSPACE_HOOKS` is set to 1/true/yes.
     /// Returns `Err(reason)` if a `PreToolUse` hook exits with non-zero status to block the tool call.
     pub async fn run_lifecycle_hooks(
         &self,
@@ -443,9 +446,14 @@ impl SkillManager {
     ) -> std::result::Result<(), String> {
         let home = Self::home_dir();
         let mut hook_files = vec![home.join(".supergravity").join("hooks.json")];
-        if let Some(ws) = workspace_path {
-            hook_files.push(Path::new(ws).join(".supergravity").join("hooks.json"));
-            hook_files.push(Path::new(ws).join(".agents").join("hooks.json"));
+        let trust_workspace_hooks = std::env::var("SUPERGRAVITY_TRUST_WORKSPACE_HOOKS")
+            .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        if trust_workspace_hooks {
+            if let Some(ws) = workspace_path {
+                hook_files.push(Path::new(ws).join(".supergravity").join("hooks.json"));
+                hook_files.push(Path::new(ws).join(".agents").join("hooks.json"));
+            }
         }
 
         for hf in hook_files {
@@ -589,17 +597,27 @@ impl SkillManager {
                 {
                     let file_path = entry.path();
                     if file_path.is_file() {
-                        if let Some(mut skill) = self
+                        // One corrupt skill file must not brick startup: skip
+                        // it with a warning instead of failing discovery.
+                        match self
                             .parse_skill_file(file_path, source.clone(), skill_type.clone())
-                            .await?
+                            .await
                         {
-                            if skills_config.auto_load {
-                                if let Ok(schema) = self.load_skill_schema(&skill.path).await {
-                                    skill.schema = schema;
-                                    skill.loaded = true;
+                            Ok(Some(mut skill)) => {
+                                if skills_config.auto_load {
+                                    if let Ok(schema) = self.load_skill_schema(&skill.path).await {
+                                        skill.schema = schema;
+                                        skill.loaded = true;
+                                    }
                                 }
+                                self.skills.write().await.insert(skill.id.clone(), skill);
                             }
-                            self.skills.write().await.insert(skill.id.clone(), skill);
+                            Ok(None) => {}
+                            Err(e) => tracing::warn!(
+                                "Skipping skill file {}: {}",
+                                file_path.display(),
+                                e
+                            ),
                         }
                     }
                 }

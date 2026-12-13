@@ -618,6 +618,19 @@ async fn agent_engine_synchronous_user_message_scoped_provider_and_brain_isolati
     assert!(rules_text.contains("Always use strict TypeScript."));
     assert!(rules_text.contains("Workspace AGENTS rule."));
 
+    // Workspace hooks are untrusted by default: the workspace hook must not run.
+    let hook_untrusted = skills_mgr
+        .run_lifecycle_hooks(
+            "PreToolUse",
+            "forbidden_tool",
+            &serde_json::json!({}),
+            Some(&proj_folder_1.to_string_lossy()),
+        )
+        .await;
+    assert!(hook_untrusted.is_ok());
+
+    // With explicit workspace trust, the workspace hook blocks the tool.
+    std::env::set_var("SUPERGRAVITY_TRUST_WORKSPACE_HOOKS", "1");
     let hook_block = skills_mgr
         .run_lifecycle_hooks(
             "PreToolUse",
@@ -638,4 +651,5 @@ async fn agent_engine_synchronous_user_message_scoped_provider_and_brain_isolati
         )
         .await;
     assert!(hook_allow.is_ok());
+    std::env::remove_var("SUPERGRAVITY_TRUST_WORKSPACE_HOOKS");
 }

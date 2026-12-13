@@ -42,11 +42,11 @@ async fn config_corrupt_recovery_and_update_isolation() {
     assert!(tmp.path().join("config.toml.bak").exists());
 
     let mut updated = cfg.get().await;
-    updated.ui.sidebar_width = 340;
+    updated.ui.font_size = 14.0;
     cfg.set(updated).await.unwrap();
 
     let reloaded = ConfigManager::new_with_path(&cfg_path).await.unwrap();
-    assert_eq!(reloaded.get().await.ui.sidebar_width, 340);
+    assert_eq!(reloaded.get().await.ui.font_size, 14.0);
     assert_eq!(reloaded.get().await.llm.context_length, Some(262144));
 }
 

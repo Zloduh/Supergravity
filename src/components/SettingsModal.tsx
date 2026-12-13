@@ -141,7 +141,7 @@ export function SettingsModal() {
   const [displayName, setDisplayName] = useState('');
   const [uiTheme, setUiTheme] = useState<ThemeMode>('dark');
   const [uiFontSize, setUiFontSize] = useState(14);
-  const [compactMode, setCompactMode] = useState(false);
+  const [compactMode, setCompactMode] = useState(config.ui.compact_mode ?? false);
   const [thinkingDisplay, setThinkingDisplay] = useState<ThinkingDisplay>('inline');
   const [approveKey, setApproveKey] = useState<KeyboardShortcutBinding>(
     DEFAULT_APP_CONFIG.ui.approve_key
@@ -1389,6 +1389,16 @@ export function SettingsModal() {
                       className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded text-sm text-white"
                     />
                   </div>
+                  <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer pt-5">
+                    <input
+                      type="checkbox"
+                      aria-label="Compact mode"
+                      checked={compactMode}
+                      onChange={(e) => setCompactMode(e.target.checked)}
+                      className="rounded border-gray-700 bg-gray-900 text-blue-600"
+                    />
+                    Compact Mode (denser chat layout)
+                  </label>
                   <div>
                     <label className="block text-xs text-gray-400 mb-1">
                       Terminal Scrollback

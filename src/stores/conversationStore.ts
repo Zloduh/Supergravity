@@ -245,9 +245,6 @@ export const useConversationStore = create<ConversationState>((set, get) => {
           return {
             conversations: upsertConversation(state.conversations, conv),
             activeConversation: isActive ? conv : state.activeConversation,
-            streamingContent: isActive ? '' : state.streamingContent,
-            streamingReasoning: isActive ? '' : state.streamingReasoning,
-            streamingMessageId: isActive ? null : state.streamingMessageId,
           };
         });
       });
@@ -318,7 +315,10 @@ export const useConversationStore = create<ConversationState>((set, get) => {
                   ? task.id
                   : state.activeTaskId,
             isStreaming: finished && matchesActive ? false : state.isStreaming,
-            error: task.status === 'failed' ? task.error || 'Agent task failed' : state.error,
+            error:
+              matchesActive && task.status === 'failed'
+                ? task.error || 'Agent task failed'
+                : state.error,
             tasks: upsertTask(state.tasks, task),
             tokenSpeedHistoryByConversation,
           };
@@ -903,9 +903,8 @@ export const useConversationStore = create<ConversationState>((set, get) => {
     },
 
     answerQuestion: async (questionId, answers) => {
-      if (!get().pendingQuestions.some((question) => question.question_id === questionId)) {
-        return;
-      }
+      const question = get().pendingQuestions.find((q) => q.question_id === questionId);
+      if (!question) return;
       set((state) => ({
         pendingQuestions: state.pendingQuestions.filter((q) => q.question_id !== questionId),
       }));
@@ -913,15 +912,19 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         try {
           await agentIpc.answerQuestion(questionId, answers);
         } catch (error) {
-          set({ error: formatTauriError(error) });
+          set((state) => ({
+            pendingQuestions: state.pendingQuestions.some((q) => q.question_id === questionId)
+              ? state.pendingQuestions
+              : [...state.pendingQuestions, question],
+            error: formatTauriError(error),
+          }));
         }
       }
     },
 
     approveCommand: async (approvalId, approved) => {
-      if (!get().pendingApprovals.some((approval) => approval.approval_id === approvalId)) {
-        return;
-      }
+      const approval = get().pendingApprovals.find((a) => a.approval_id === approvalId);
+      if (!approval) return;
       set((state) => ({
         pendingApprovals: state.pendingApprovals.filter((a) => a.approval_id !== approvalId),
       }));
@@ -929,15 +932,19 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         try {
           await agentIpc.approveCommand(approvalId, approved);
         } catch (error) {
-          set({ error: formatTauriError(error) });
+          set((state) => ({
+            pendingApprovals: state.pendingApprovals.some((a) => a.approval_id === approvalId)
+              ? state.pendingApprovals
+              : [...state.pendingApprovals, approval],
+            error: formatTauriError(error),
+          }));
         }
       }
     },
 
     submitPlanReview: async (reviewId, approved, feedback) => {
-      if (!get().pendingPlanReviews.some((review) => review.review_id === reviewId)) {
-        return;
-      }
+      const review = get().pendingPlanReviews.find((r) => r.review_id === reviewId);
+      if (!review) return;
       set((state) => ({
         pendingPlanReviews: state.pendingPlanReviews.filter((r) => r.review_id !== reviewId),
       }));
@@ -948,7 +955,12 @@ export const useConversationStore = create<ConversationState>((set, get) => {
             feedback: feedback || '',
           });
         } catch (error) {
-          set({ error: formatTauriError(error) });
+          set((state) => ({
+            pendingPlanReviews: state.pendingPlanReviews.some((r) => r.review_id === reviewId)
+              ? state.pendingPlanReviews
+              : [...state.pendingPlanReviews, review],
+            error: formatTauriError(error),
+          }));
         }
       }
     },

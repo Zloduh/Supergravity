@@ -639,97 +639,55 @@ fn truncate_chars(text: &str, max_chars: usize, truncated: &mut bool) -> String 
 }
 
 #[cfg(unix)]
-async fn terminal_session_process_ids(session_id: u32) -> Result<Vec<i32>> {
-    #[cfg(target_os = "linux")]
-    let ps_args = ["-eo", "pid=,stat="];
-    #[cfg(not(target_os = "linux"))]
-    let ps_args = ["-axo", "pid=,stat="];
-
-    let output = tokio::process::Command::new("ps")
-        .args(ps_args)
-        .output()
-        .await?;
-    if !output.status.success() {
-        return Err(anyhow::anyhow!(
-            "Could not enumerate terminal process session {session_id}: ps exited with {}",
-            output.status
-        ));
-    }
-
-    let output = String::from_utf8(output.stdout)
-        .map_err(|error| anyhow::anyhow!("Could not decode process list: {error}"))?;
-    let mut process_ids = Vec::new();
-    for line in output.lines().filter(|line| !line.trim().is_empty()) {
-        let mut fields = line.split_whitespace();
-        let pid = fields
-            .next()
-            .and_then(|field| field.parse::<i32>().ok())
-            .ok_or_else(|| anyhow::anyhow!("Could not parse PID from process list"))?;
-        let state = fields.next().unwrap_or_default();
-        let process_session = unsafe { libc::getsid(pid) };
-        if process_session >= 0
-            && process_session as u32 == session_id
-            && !state.starts_with('Z')
-        {
-            process_ids.push(pid);
-        }
-    }
-    process_ids.sort_unstable();
-    process_ids.dedup();
-    Ok(process_ids)
-}
-
-#[cfg(unix)]
-async fn terminate_terminal_process_session(session_id: u32) -> Result<()> {
-    let mut process_ids = terminal_session_process_ids(session_id).await?;
-    if process_ids.is_empty() {
-        return Ok(());
-    }
-
-    for pid in &process_ids {
-        unsafe {
-            libc::kill(*pid, libc::SIGTERM);
+async fn terminate_terminal_process_session(pid: u32) -> Result<()> {
+    // The shell is setsid'd at spawn, so its pid is the process group id of
+    // the whole terminal tree; signalling the group needs no process-table scan.
+    fn signal_group(pid: u32, sig: i32) -> std::io::Result<()> {
+        let rc = unsafe { libc::killpg(pid as i32, sig) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
         }
     }
 
-    let term_deadline =
-        tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    // macOS reports EPERM (not ESRCH) when the group contains only a zombie
+    // leader, so both mean "nothing left to signal".
+    fn group_gone(e: &std::io::Error) -> bool {
+        matches!(e.raw_os_error(), Some(libc::ESRCH) | Some(libc::EPERM))
+    }
+
+    match signal_group(pid, libc::SIGTERM) {
+        Ok(()) => {}
+        Err(e) if group_gone(&e) => return Ok(()),
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "Could not signal terminal process group {pid}: {e}"
+            ))
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        process_ids = terminal_session_process_ids(session_id).await?;
-        if process_ids.is_empty() {
+        if signal_group(pid, 0).is_err() {
             return Ok(());
         }
-        if tokio::time::Instant::now() >= term_deadline {
+        if tokio::time::Instant::now() >= deadline {
             break;
-        }
-        for pid in &process_ids {
-            unsafe {
-                libc::kill(*pid, libc::SIGTERM);
-            }
         }
     }
 
-    process_ids = terminal_session_process_ids(session_id).await?;
-    for pid in &process_ids {
-        unsafe {
-            libc::kill(*pid, libc::SIGKILL);
-        }
-    }
-    let kill_deadline =
-        tokio::time::Instant::now() + std::time::Duration::from_secs(1);
-    loop {
-        process_ids = terminal_session_process_ids(session_id).await?;
-        if process_ids.is_empty() {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= kill_deadline {
+    match signal_group(pid, libc::SIGKILL) {
+        Ok(()) => {}
+        Err(e) if group_gone(&e) => return Ok(()),
+        Err(e) => {
             return Err(anyhow::anyhow!(
-                "Terminal process session {session_id} still has live processes after SIGKILL: {process_ids:?}"
-            ));
+                "Could not force-kill terminal process group {pid}: {e}"
+            ))
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    Ok(())
 }
 
 pub struct TerminalManager {
@@ -1271,6 +1229,13 @@ impl TerminalManager {
                 result.mode = pending.writeback_mode;
             }
             let _ = pending.sender.send(response);
+        }
+    }
+
+    pub async fn kill_all_terminals(&self) {
+        let ids: Vec<String> = self.sessions.read().await.keys().cloned().collect();
+        for id in ids {
+            let _ = self.kill_terminal(&id).await;
         }
     }
 
@@ -2814,6 +2779,34 @@ mod tests {
                 .len(),
             4_000
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminate_terminal_process_session_kills_the_whole_group() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.arg("-c").arg("sleep 30 & wait");
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let waiter = tokio::spawn(async move { child.wait().await });
+
+        let started = std::time::Instant::now();
+        terminate_terminal_process_session(pid).await.unwrap();
+        waiter.await.unwrap().unwrap();
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // ESRCH: the process group is gone, so no ps-table scan was needed.
+        assert_ne!(unsafe { libc::killpg(pid as i32, 0) }, 0);
     }
 
     #[test]

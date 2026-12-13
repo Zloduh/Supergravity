@@ -6,7 +6,11 @@ enforcing safety guards, running linters, auto-formatting code, or capturing
 custom diagnostics.
 
 Hooks are configured in a single `hooks.json` file placed in your customization
-root directory (e.g., `.agents/hooks.json`).
+root directory (e.g., `.agents/hooks.json`). Workspace-level hook files
+(`<workspace>/.supergravity/hooks.json`, `<workspace>/.agents/hooks.json`) run
+arbitrary shell commands, so they only execute when the environment variable
+`SUPERGRAVITY_TRUST_WORKSPACE_HOOKS=1` is set; `~/.supergravity/hooks.json`
+always runs.
 
 --------------------------------------------------------------------------------
 
