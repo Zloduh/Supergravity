@@ -189,30 +189,65 @@ export function getTests() {
         const beforeProviders = await app.page.evaluate(
           () => document.querySelectorAll('button[title="Auto-discover models (GET /v1/models)"]').length
         );
-        await app.page.evaluate(() => {
-          Array.from(document.querySelectorAll('button'))
-            .find((b) => b.textContent?.includes('Connect & Discover Models'))
-            ?.click();
-        });
+        // Dedup only matches on a non-empty normalized base_url, so the form
+        // must be filled before the double-click to exercise the feature.
+        // Port 9 (discard) has no listener, so refresh's /v1/models probe
+        // fails fast. The authoritative dedup check is the bridge state
+        // (invoked ids + stored providers), not the DOM row count: the row
+        // list can briefly contain a stale extra button between renders.
+        await app.page.type('input[aria-label="Base URL"]', 'http://127.0.0.1:9/v1');
+        const clickConnect = () =>
+          app.page.evaluate(() => {
+            Array.from(document.querySelectorAll('button'))
+              .find((b) => b.textContent?.includes('Connect & Discover Models'))
+              ?.click();
+          });
+        await clickConnect();
         await app.bridge.waitForInvocation('add_provider', 3000);
-        await app.page.evaluate(() => {
-          Array.from(document.querySelectorAll('button'))
-            .find((b) => b.textContent?.includes('Connect & Discover Models'))
-            ?.click();
-        });
-        await app.bridge.waitForInvocation('add_provider', 3000);
-        const afterProviders = await app.page.evaluate(
-          () => document.querySelectorAll('button[title="Auto-discover models (GET /v1/models)"]').length
+        await app.page
+          .waitForFunction(
+            () =>
+              document.querySelectorAll(
+                'button[title="Auto-discover models (GET /v1/models)"]'
+              ).length > 0,
+            5000
+          )
+          .catch(() => {});
+        await new Promise((r) => setTimeout(r, 1500));
+        await clickConnect();
+        await new Promise((r) => setTimeout(r, 2000));
+        const adds = app.bridge
+          .getInvocations()
+          .filter((i) => i.cmd === 'add_provider')
+          .map((i) => i.args?.config?.id);
+        const bridgeProviders = await app.bridge.invoke('list_providers');
+        const sameUrl = new Set(
+          bridgeProviders.map((p) =>
+            String(p.base_url || '').trim().replace(/\/+$/, '').toLowerCase()
+          )
+        );
+        assert.equal(adds.length, 2, 'Expected both clicks to invoke add_provider');
+        assert.equal(
+          new Set(adds).size,
+          1,
+          `Second click must reuse the existing provider id, got: ${adds.join(', ')}`
         );
         assert.equal(
-          afterProviders,
-          beforeProviders,
-          'Clicking Connect & Discover Models twice for same base_url must not add duplicate providers'
+          sameUrl.size,
+          1,
+          `Duplicate provider for same base_url must not be stored, got: ${bridgeProviders
+            .map((p) => p.base_url)
+            .join(', ')}`
+        );
+        assert.equal(
+          bridgeProviders.length,
+          beforeProviders + 1,
+          `Exactly one provider row should be added, got ${bridgeProviders.length} (before: ${beforeProviders})`
         );
 
         const inheritState = await app.page.evaluate(() => {
           const cb = Array.from(document.querySelectorAll('input[type="checkbox"]')).find((el) =>
-            el.closest('label')?.textContent?.includes('Inherit Context, Max Tokens & Temperature')
+            el.closest('label')?.textContent?.includes('Inherit Context & Temperature from Provider')
           );
           const ctxInput = document.querySelector('input[aria-label="Context Length"]');
           if (!cb || !ctxInput) return null;
@@ -349,8 +384,8 @@ export function getTests() {
         });
         await app.page.waitForSelector('[role="dialog"][aria-label="Command Palette"]', 3000);
         await app.page.evaluate(() => {
-          Array.from(document.querySelectorAll('[role="dialog"][aria-label="Command Palette"] button'))
-            .find((b) => b.textContent?.includes('Switch to Light Theme'))
+          Array.from(document.querySelectorAll('[role="dialog"][aria-label="Command Palette"] [role="option"]'))
+            .find((b) => b.textContent?.includes('Theme: Light Mode'))
             ?.click();
         });
         const isLight = await app.page.evaluate(() =>

@@ -54,56 +54,15 @@ observation is not a universal claim; see entry 10 for why.
   "eyes" piece.
 - **Target:** unscheduled, big story — elaborate before committing to scope.
 
-No other unimplemented feature requests remain from the reviewed queue. The
-six features from this sprint are implemented and verified in the working
-tree; they are waiting for user testing and release sign-off in
-[COMPLETED_BACKLOG.md](COMPLETED_BACKLOG.md).
+Entries 13–20 (e2e test fixes, CI release gate, e2e browser docs,
+`compact_mode` wiring, and the file-boundary / denylist / sandbox-scope
+security fixes) were implemented and verified 2026-12-13; they are queued in
+[COMPLETED_BACKLOG.md](COMPLETED_BACKLOG.md) awaiting release sign-off.
+Apart from the entry 12 big story above, no other unimplemented feature
+requests remain from the reviewed queue.
 
 ## Deferred work from the TUI co-presence sprint
 
 These entries were agreed during the co-presence sprint and are not yet
 implemented. The six sprint features themselves are verified and queued in
 [COMPLETED_BACKLOG.md](COMPLETED_BACKLOG.md).
-
----
-
-### 9. Live-test htop and the remaining registry apps
-
-- **What:** run the co-presence live test against htop (the sprint's named
-  target), and once available k9s and lazygit, on real rendered screens.
-- **Why:** the live test so far covered vim only. htop is not installed on
-  the test machine (CachyOS; `which htop` fails and `sudo` needs a password
-  the agent does not have), so its detection patterns, header/process-list/
-  function-bar regions, and search/setup modes have only unit-test coverage.
-- **Decision:** deferred until htop can be installed (user supplies sudo) or
-  the test machine changes. The vim live test already exercised the shared
-  detection, mode, region, and change-wait machinery, so the risk is limited
-  to htop-specific patterns.
-- **Done when:**
-  - htop runs in the Aux Pane terminal and `identify_terminal_app` reports
-    htop with function-bar evidence.
-  - `extract_terminal_regions` returns header, process_list, and
-    function_bar with real content on a 60+ row terminal.
-  - k9s and lazygit get the same pass when installed.
-- **Target:** unscheduled.
-
----
-
-### 10. Vim insert-mode detection needs `showmode`
-
-- **What:** make vim insert-mode detection work on default vim configs, or
-  document that it requires `:set showmode`.
-- **Why:** the live test typed `:i` into vim and mode detection still
-  reported `normal`: default vim does not render `-- INSERT --` in the
-  status line, so the insert-mode pattern has nothing to match. The bridge
-  and detection are correct; the gap is vim's default rendering.
-- **Decision:** deferred. Two options were considered: (a) the co-presence
-  loop sets `showmode` when it drives vim, or (b) detection falls back to
-  cursor-shape or keystroke-echo evidence. (a) is cheaper and keeps detection
-  a pure function of the screen; it is preferred once entry 6 (the loop) is
-  built, since the loop owns vim-driving.
-- **Done when:**
-  - Driving vim into insert mode through the co-presence tools yields mode
-    `insert` from `detect_terminal_mode`, with or without a test that sets
-    `showmode` first.
-- **Target:** unscheduled.

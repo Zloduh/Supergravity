@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, Mutex, oneshot};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1094,7 +1094,66 @@ async fn restore_scheduled_one_shots(engine: &AgentEngine) {
 }
 
 fn path_is_within_scope(path: &str, scope: &str) -> bool {
-    !scope.is_empty() && std::path::Path::new(path).starts_with(scope)
+    !scope.is_empty() && path_is_within_root(path, scope)
+}
+
+/// Normalize a path for boundary comparison. Tries `std::fs::canonicalize`
+/// first (resolves symlinks and `..` against the real filesystem); when the
+/// path does not exist yet (e.g. a file about to be written), canonicalizes
+/// its deepest existing ancestor and appends the remaining components
+/// lexically, so symlinked prefixes match canonicalized roots.
+fn normalize_path(path: &str) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let p = Path::new(path);
+    let mut ancestor = p;
+    let base = loop {
+        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
+            break canonical;
+        }
+        match ancestor.parent() {
+            Some(parent) => ancestor = parent,
+            None => break PathBuf::new(),
+        }
+    };
+    let mut result = base;
+    let mut stack: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in p.components().skip(ancestor.components().count()) {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if let Some(last) = stack.last() {
+                    if *last != std::path::Component::ParentDir.as_os_str() {
+                        stack.pop();
+                    } else {
+                        stack.push(component.as_os_str());
+                    }
+                } else {
+                    stack.push(component.as_os_str());
+                }
+            }
+            std::path::Component::Normal(c) => stack.push(c),
+            _ => {}
+        }
+    }
+    for c in &stack {
+        result.push(c);
+    }
+    result
+}
+
+/// Returns true if `target` is within `root`, requiring exact equality or a
+/// path separator after the root prefix (so `/workspace/project` does not
+/// match `/workspace/project_evil`). Both paths are normalized first, which
+/// also defeats `..` traversal.
+fn path_is_within_root(target: &str, root: &str) -> bool {
+    if root.is_empty() {
+        return false;
+    }
+    let target_norm = normalize_path(target);
+    let root_norm = normalize_path(root);
+    target_norm == root_norm || target_norm.starts_with(&root_norm)
 }
 
 fn project_path_is_in_scope(
@@ -1596,7 +1655,7 @@ impl AgentEngineInner {
         if allowed_roots.is_empty()
             || allowed_roots
                 .iter()
-                .any(|root| !root.is_empty() && target_path.starts_with(root))
+                .any(|root| path_is_within_root(target_path, root))
         {
             return Ok(());
         }
@@ -3272,12 +3331,11 @@ impl AgentEngineInner {
                 let summary = args.get("toolSummary").and_then(|v| v.as_str()).unwrap_or(cmd_line);
 
                 let agent_cfg = self.config.get_agent_config().await;
-                let exe_name = cmd_line.split_whitespace().next().unwrap_or("");
                 let lower_cmd = cmd_line.to_lowercase();
                 if agent_cfg
                     .command_denylist
                     .iter()
-                    .any(|pat| !pat.is_empty() && exe_name.to_lowercase() == pat.to_lowercase())
+                    .any(|pat| !pat.is_empty() && lower_cmd.contains(&pat.to_lowercase()))
                 {
                     return format!("Command blocked by security denylist: {}", cmd_line);
                 }
@@ -3311,8 +3369,48 @@ impl AgentEngineInner {
                     global_needs_approval,
                 );
 
-                // If approval is needed, ask the user first - this allows sandbox bypass on approval
-                let mut user_approved = false;
+                // Sandbox scope check — runs even for user-approved commands.
+                // Approval only waives the "needs approval" gate; it never
+                // bypasses the sandbox. Users who deliberately need an
+                // out-of-scope command add it to the command allowlist.
+                if agent_cfg.sandbox_enabled {
+                    let in_scope = match workspace_path {
+                        Some(w) => {
+                            let conv_in_scope = conversation.as_ref().is_some_and(|c| {
+                                c.workspace_path
+                                    .as_deref()
+                                    .map(|ws| path_is_within_scope(w, ws))
+                                    .unwrap_or(false)
+                                    || c.worktree_paths
+                                        .iter()
+                                        .any(|wt| path_is_within_scope(w, wt))
+                            });
+                            project
+                                .as_ref()
+                                .map(|project| {
+                                    project.folders.iter().any(|folder| {
+                                        path_is_within_scope(w, &folder.path)
+                                    }) || project.settings.allowed_paths.iter().any(
+                                        |allowed_path| path_is_within_scope(w, allowed_path),
+                                    )
+                                })
+                                .unwrap_or(conv_in_scope)
+                        }
+                        None => false,
+                    };
+                    let is_allowlisted = agent_cfg
+                        .command_allowlist
+                        .iter()
+                        .any(|pat| !pat.is_empty() && lower_cmd.contains(&pat.to_lowercase()));
+                    if !in_scope && !is_allowlisted {
+                        return format!(
+                            "Command blocked by sandbox: {} runs outside the project workspace",
+                            cmd_line
+                        );
+                    }
+                }
+
+                // If approval is needed, ask the user before running.
                 if let Some(rule) = needs_approval {
                     let approval_id = Uuid::new_v4().to_string();
                     let (tx, rx) = oneshot::channel();
@@ -3354,46 +3452,8 @@ impl AgentEngineInner {
                             cmd_line
                         );
                     }
-                    user_approved = true;
                 }
 
-                // Sandbox check - allow bypass if user explicitly approved
-                if agent_cfg.sandbox_enabled && !user_approved {
-                    let in_scope = match workspace_path {
-                        Some(w) => {
-                            let conv_in_scope = conversation.as_ref().is_some_and(|c| {
-                                c.workspace_path
-                                    .as_deref()
-                                    .map(|ws| path_is_within_scope(w, ws))
-                                    .unwrap_or(false)
-                                    || c.worktree_paths
-                                        .iter()
-                                        .any(|wt| path_is_within_scope(w, wt))
-                            });
-                            project
-                                .as_ref()
-                                .map(|project| {
-                                    project.folders.iter().any(|folder| {
-                                        path_is_within_scope(w, &folder.path)
-                                    }) || project.settings.allowed_paths.iter().any(
-                                        |allowed_path| path_is_within_scope(w, allowed_path),
-                                    )
-                                })
-                                .unwrap_or(conv_in_scope)
-                        }
-                        None => false,
-                    };
-                    let is_allowlisted = agent_cfg
-                        .command_allowlist
-                        .iter()
-                        .any(|pat| !pat.is_empty() && lower_cmd.contains(&pat.to_lowercase()));
-                    if !in_scope && !is_allowlisted {
-                        return format!(
-                            "Command blocked by sandbox: {} runs outside the project workspace",
-                            cmd_line
-                        );
-                    }
-                }
                 let out = self
                     .run_shell_command(conversation_id, cmd_line, workspace_path, wait_ms, is_daemon, task_id)
                     .await;
@@ -5572,6 +5632,275 @@ mod tests {
     fn cap_command_output_passes_short_output_through() {
         let out = "small output";
         assert_eq!(cap_command_output(out, RUN_COMMAND_MAX_OUTPUT_CHARS), out);
+    }
+
+    #[test]
+    fn path_is_within_root_rejects_dotdot_traversal() {
+        assert!(!path_is_within_root(
+            "/workspace/project/../../etc/passwd",
+            "/workspace/project"
+        ));
+    }
+
+    #[test]
+    fn path_is_within_root_rejects_prefix_without_separator() {
+        assert!(!path_is_within_root(
+            "/workspace/project_evil/secret.txt",
+            "/workspace/project"
+        ));
+    }
+
+    #[test]
+    fn path_is_within_root_allows_paths_inside_root() {
+        assert!(path_is_within_root(
+            "/workspace/project/src/main.rs",
+            "/workspace/project"
+        ));
+        assert!(path_is_within_root("/workspace/project", "/workspace/project"));
+    }
+
+    #[test]
+    fn path_is_within_root_handles_dot_segments() {
+        assert!(path_is_within_root(
+            "/workspace/project/./src/main.rs",
+            "/workspace/project"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_is_within_root_symlinked_root_with_new_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real_ws");
+        std::fs::create_dir(&real).unwrap();
+        let link = temp.path().join("ws_link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        // The target does not exist yet (a file about to be written): it must
+        // still match a symlinked root, whose canonical form resolves through
+        // the link.
+        assert!(path_is_within_root(
+            link.join("new_file.txt").to_str().unwrap(),
+            link.to_str().unwrap()
+        ));
+        // Escaping the root through the link stays blocked.
+        assert!(!path_is_within_root(
+            link.join("..").join("evil.txt").to_str().unwrap(),
+            link.to_str().unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn check_file_boundary_blocks_outside_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&temp).await;
+        let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone()).await.unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone()).await.unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone()).await.unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals)
+            .await
+            .unwrap();
+
+        // Inside root is allowed
+        assert!(engine
+            .inner
+            .check_file_boundary("conv-1", Some("/workspace/project"), "/workspace/project/src/main.rs")
+            .await
+            .is_ok());
+        // Exact root is allowed
+        assert!(engine
+            .inner
+            .check_file_boundary("conv-1", Some("/workspace/project"), "/workspace/project")
+            .await
+            .is_ok());
+        // .. traversal is blocked
+        assert!(engine
+            .inner
+            .check_file_boundary(
+                "conv-1",
+                Some("/workspace/project"),
+                "/workspace/project/../../etc/passwd"
+            )
+            .await
+            .is_err());
+        // Prefix without separator is blocked
+        assert!(engine
+            .inner
+            .check_file_boundary(
+                "conv-1",
+                Some("/workspace/project"),
+                "/workspace/project_evil/secret.txt"
+            )
+            .await
+            .is_err());
+        // Outside root is blocked
+        assert!(engine
+            .inner
+            .check_file_boundary("conv-1", Some("/workspace/project"), "/etc/passwd")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn check_file_boundary_blocks_ssh_and_allows_tmp() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&temp).await;
+        let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone()).await.unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone()).await.unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone()).await.unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals)
+            .await
+            .unwrap();
+
+        // .ssh is blocked regardless of policy
+        assert!(engine
+            .inner
+            .check_file_boundary(
+                "conv-1",
+                Some("/workspace/project"),
+                "/workspace/project/.ssh/id_rsa"
+            )
+            .await
+            .is_err());
+        // /tmp is allowed
+        assert!(engine
+            .inner
+            .check_file_boundary("conv-1", Some("/workspace/project"), "/tmp/scratch.txt")
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn run_command_scope_check_applies_even_when_approved() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&temp).await;
+        let workspace = temp.path().join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone()).await.unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone()).await.unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone()).await.unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals)
+            .await
+            .unwrap();
+
+        let now = chrono::Utc::now();
+        engine
+            .inner
+            .conversations
+            .write()
+            .await
+            .insert(
+                "conv-1".to_string(),
+                Conversation {
+                    id: "conv-1".to_string(),
+                    title: "t".to_string(),
+                    messages: vec![],
+                    archived_messages: vec![],
+                    created_at: now,
+                    updated_at: now,
+                    system_prompt: None,
+                    provider_id: None,
+                    model: None,
+                    workspace_path: Some(workspace.to_string_lossy().to_string()),
+                    project_id: None,
+                    worktree_mode: None,
+                    worktree_paths: vec![],
+                    files_changed: vec![],
+                    subagents: vec![],
+                    background_tasks: vec![],
+                    acceptance_criteria: vec![],
+                },
+            );
+
+        // Out-of-scope cwd is blocked by the sandbox (approval cannot bypass it).
+        let blocked = engine
+            .inner
+            .execute_tool(
+                "conv-1",
+                "task-1",
+                Some("/etc"),
+                "run_command",
+                serde_json::json!({ "CommandLine": "echo hi" }),
+            )
+            .await;
+        assert!(
+            blocked.contains("Command blocked by sandbox"),
+            "expected sandbox block, got: {blocked}"
+        );
+
+        // In-scope cwd runs without extra prompts.
+        let ok = engine
+            .inner
+            .execute_tool(
+                "conv-1",
+                "task-1",
+                Some(workspace.to_str().unwrap()),
+                "run_command",
+                serde_json::json!({ "CommandLine": "echo hi" }),
+            )
+            .await;
+        assert!(ok.contains("hi"), "expected command output, got: {ok}");
+    }
+
+    #[tokio::test]
+    async fn run_command_denylist_matches_full_command_line() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&temp).await;
+        let workspace = temp.path().join("project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config_path = temp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[agent]\nsandbox_enabled = false\ncommand_denylist = [\"rm -rf\", \"sudo\"]\n",
+        )
+        .unwrap();
+        let config = crate::config::ConfigManager::new_with_path(config_path)
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone()).await.unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone()).await.unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone()).await.unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals)
+            .await
+            .unwrap();
+
+        for cmd in ["bash -c 'rm -rf /'", "sudo apt install foo"] {
+            let out = engine
+                .inner
+                .execute_tool(
+                    "conv-1",
+                    "task-1",
+                    Some(workspace.to_str().unwrap()),
+                    "run_command",
+                    serde_json::json!({ "CommandLine": cmd }),
+                )
+                .await;
+            assert!(
+                out.contains("Command blocked by security denylist"),
+                "expected denylist block for {cmd:?}, got: {out}"
+            );
+        }
     }
 }
 

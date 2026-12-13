@@ -4,106 +4,180 @@ This is the engineering queue for verified fixes and features that are waiting
 for a release. The versioned `CHANGELOG.md` and published GitHub Release are the
 permanent records after publication.
 
+The v0.1.20 items were published in the v0.1.20 release on 2026-12-13.
 The v0.1.18 sprint items were published in the v0.1.18 release on 2026-12-11.
 The v0.1.17 candidate items were published in the v0.1.17 release on
 2026-12-11.
 
-No verified fixes or features are currently waiting for a release.
+Eight verified fixes are waiting for the next release (backlog entries 13–20
+plus the 2026-12-13 review follow-up): e2e suite repairs, CI gate, e2e docs,
+`compact_mode` wiring, and three agent security hardening fixes.
 
 ---
 
-### Agent tool outputs are capped (read_file, search_files, run_command)
+### Three broken e2e tests fixed (T3-04, T2-01, T4-02) — backlog entry 13
 
-- **What:** oversized tool results no longer flow into context unbounded.
-  `read_file` without a line range caps at `MaxChars` (default 16000, hard
-  cap 50000) via `truncate_with_marker` in `src/agent/mod.rs`; `search_files`
-  caps at `MaxResults` (default 100) and reports the overflow count;
-  `run_command` caps returned output at ~30000 chars via
-  `cap_command_output`, keeping head and tail (errors land at the end) and
-  reporting total/omitted sizes. Every cap emits an explicit truncation
-  marker with a recovery hint (range, narrowed pattern, or redirect).
-  Tool schemas and `resources/builtin-skills/internal-tools/SKILL.md`
-  updated in the same change (backlog entry 13).
-- **Verified:** 2026-12-13. `cargo test --lib` 107 passed / 0 failed
-  (including 4 new tests: `truncate_with_marker_passes_short_content_through`,
-  `truncate_with_marker_reports_total_size_and_hint`,
-  `cap_command_output_keeps_head_and_tail`,
-  `cap_command_output_passes_short_output_through`);
-  `cargo test --test skills_seeding_tests
-  internal_tools_manifest_matches_agent_tool_definitions` passed;
-  `cargo test --test m1_core_tests --test m2_subsystems_tests` passed.
-  Not committed, not built, per sprint constraints.
-
----
-
-### Background tasks no longer yank the Aux Pane to the Tasks tab
-
-- **What:** removed the block in `src/stores/conversationStore.ts` that
-  called `setArtifactPaneTab('tasks')` and `setArtifactPaneOpen(true)` when a
-  background-task event arrived with status `running` for the active
-  conversation. Background tasks are still recorded on the conversation and
-  the aux Tasks tab still lists them, but the pane is no longer switched
-  away from whatever tab the user has open.
-- **Verified:** 2026-06-30. New frontend test
-  `records background tasks without yanking the aux pane to the Tasks tab`
-  in `tests/frontend/conversationStore.test.ts` asserts the task is recorded
-  while `artifactPaneOpen`/`artifactPaneTab` stay untouched. Full frontend
-  suite: 74/74 pass. `tsc --noEmit`: clean.
-- **Open question carried over:** the identical yank on
-  `agent-open-terminal` events (force-switches the pane to the Terminal
-  tab) is intentionally kept for now; whether to remove it is undecided.
-- **Changelog:** needs a dated user-facing entry before the next release tag,
-  per docs/RELEASING.md.
-- **Release status:** not committed, not pushed, not built — awaiting user
-  sign-off.
-
----
-
-### Vision capability detection: generic payload chain + persistence (B5)
-
-- **What:** replaced the per-server vision detection in
-  `src/llm/mod.rs` with a generic chain (`detect_supports_vision`) covering
-  flat `vision` booleans and top-level `input_modalities` (Splash 1.8 shape),
-  `capabilities.vision` (NIM bridge), and top-level or `meta`-nested
-  `architecture.input_modalities` (basalt/llama-swap). The raw model JSON is
-  kept on `LLMModel.raw` so fields without dedicated struct attributes are
-  visible to detection. Additionally, `LLMProviderConfig` gained a persisted
-  `model_vision` map keyed by model id, so a detected vision capability
-  survives app restarts instead of being re-blanked by `config_to_provider`.
-- **Why:** Splash-reported models were flagged non-vision, breaking image
-  turns even though the server handled them fine. Confirmed live
-  2026-06-30: direct OpenAI-format vision request to Splash returned the
-  correct answer; only detection was broken.
-- **Verified:** 2026-06-30. New test
-  `refresh_provider_models_detects_vision_from_flat_splash_payload` uses the
-  real Splash payload shape and asserts persistence across a simulated
-  restart. Full `cargo test`: 103 lib + all integration suites pass.
-  `tests/frontend`: 74/74 pass. `tsc --noEmit`: clean. Note:
-  `terminal_utf8_tests::closing_terminal_kills_processes_in_its_pty_group`
-  is a pre-existing timing flake unrelated to this change (passed 6/6 on
-  reruns of the modified tree; the touched code is LLM-only).
-- **Changelog:** needs a dated user-facing entry before the next release tag,
-  per docs/RELEASING.md.
+- **What:** T3-04 now types a Base URL before double-clicking "Connect &
+  Discover Models" so the provider-dedup assertion actually exercises the
+  feature. T2-01 and T4-02 seed an active mock-LLM provider via
+  `openApp({ initialConfig })` so the agent loop streams from the mock server
+  instead of taking the offline fallback path; T2-01's wait string matches the
+  real UI labels (`Thinking...` / `Thought`). Fixes confined to
+  `e2e/tiers/`; no product code.
+- **Verified:** 2026-12-13. `node e2e/run_e2e.mjs` reported 11/11 passing on
+  two consecutive full runs against a freshly built `dist/` in headless Chrome
+  for Testing (Playwright), with config-invariance checks OK.
+- **Changelog:** none needed — test-harness fixes only.
 - **Release status:** not committed, not pushed — awaiting user sign-off.
 
 ---
 
-### Vim mode detection: per-OS documentation, Environment convention (entry 10)
+### E2E suite wired into CI as a release gate — backlog entry 14
 
-- **What:** added a comment to the vim ModeDef in
-  `src/terminal/app_registry.rs` documenting that insert/visual/replace
-  detection relies on the `-- INSERT --` mode line (default vim renders it;
-  minimal configs like `vim -u NONE` suppress it; `:set showmode` is the
-  workaround; no on-screen fallback exists). Added an Environment-line
-  convention to the `docs/BACKLOG.md` header so machine-dependent findings
-  always record OS and tool versions. No detection-code change.
-- **Environment:** verified 2026-06-30 on macOS (system vim 9.1,
-  `/usr/bin/vim`, screens captured via tmux): plain vim renders
-  `-- INSERT --` by default, disproving the CachyOS-sprint claim that default
-  vim never does. The CachyOS observation remains unverified (vim version was
-  never recorded).
-- **Verified:** 2026-06-30. `cargo test --lib terminal::app_registry`:
-  29/29 pass (comment-only change; no behavior change).
-- **Changelog:** none needed — documentation-only, no user-facing behavior
-  change.
+- **What:** added an `e2e` job to `.github/workflows/release.yml` (self-hosted
+  macOS ARM64): checkout, Node 20 + npm cache, `npm ci`, `npm run build`,
+  `npx playwright install chromium`, locate the Chrome for Testing binary, run
+  `node e2e/run_e2e.mjs`. The `release` job now `needs: [build, build-arch,
+  e2e]`, so a red suite fails the pipeline before any release is published.
+- **Verified:** 2026-12-13. Workflow YAML updated; the job itself is not yet
+  CI-validated (no tag pushed). The same suite passes locally 11/11 twice.
+- **Changelog:** none needed — CI-only change.
+- **Release status:** not committed, not pushed — awaiting user sign-off.
+
+---
+
+### E2E browser path documented for MDM-locked machines — backlog entry 15
+
+- **What:** new `e2e/README.md` documents the requirements, the
+  `npx playwright install chromium` setup, the `CHROMIUM_PATH` workaround for
+  machines where `/usr/bin/chromium` is absent and MDM policy blocks corporate
+  browser remote debugging, and the ENOENT failure mode.
+- **Verified:** 2026-12-13. The documented `CHROMIUM_PATH` value is exactly
+  what the passing local runs used.
+- **Changelog:** none needed — documentation-only.
+- **Release status:** not committed, not pushed — awaiting user sign-off.
+
+---
+
+### `compact_mode` now hides tool-activity cards — backlog entry 16
+
+- **What:** `ui.compact_mode` (Settings toggle, previously dead) now controls
+  `AssistantActivityGroup` rendering in `src/components/MainContent.tsx`. With
+  it on, each activity group renders as a minimal inline pill (⚡ icon +
+  "Ran N steps" / live tool status) without the speaker/timestamp meta row, so
+  prose messages are never buried under walls of cards; with it off, the
+  previous per-group collapsible card is unchanged. The flag is read from the
+  app store on every render, so toggling in Settings takes effect immediately.
+- **Verified:** 2026-12-13. New frontend test
+  `tests/frontend/compactMode.test.ts` covers both states via
+  `renderToStaticMarkup` (meta row present when off, absent when on). Full
+  frontend suite 76/76 pass; `tsc --noEmit` clean; `npm run build` clean;
+  e2e suite 11/11 twice against the new build.
+- **Changelog:** needs a dated user-facing entry before the next release tag.
+- **Release status:** not committed, not pushed — awaiting user sign-off.
+
+---
+
+### Path traversal in `check_file_boundary` fixed — backlog entry 17 (security)
+
+- **What:** the file sandbox no longer trusts raw `Path::starts_with`. New
+  `normalize_path` (canonicalize when the path exists; otherwise canonicalize
+  the deepest existing ancestor and append the remaining components lexically)
+  plus `path_is_within_root` (component-wise containment with exact-equality
+  for the root itself) replace the prefix check. Both
+  audit vectors are now rejected: `/workspace/project/../../etc/passwd`
+  (`..` traversal) and `/workspace/project_evil/secret.txt` (prefix without
+  separator). `check_file_boundary` and the command scope check both use it.
+- **Verified:** 2026-12-13. New tests
+  `path_is_within_root_rejects_dotdot_traversal`,
+  `path_is_within_root_rejects_prefix_without_separator`,
+  `path_is_within_root_allows_paths_inside_root`,
+  `path_is_within_root_handles_dot_segments`,
+  `check_file_boundary_blocks_outside_root`,
+  `check_file_boundary_blocks_ssh_and_allows_tmp`. `cargo test --lib`:
+  115 passed / 0 failed.
+- **Changelog:** needs a dated user-facing entry before the next release tag
+  (security fix).
+- **Release status:** not committed, not pushed — awaiting user sign-off.
+
+---
+
+### Command denylist bypass fixed — backlog entry 18 (security)
+
+- **What:** `run_command` no longer compares only the first whitespace token
+  against denylist patterns (which could never match multi-word patterns like
+  `rm -rf` or `sudo`). It now substring-matches every non-empty pattern against
+  the full lowercased command line, in all presets.
+- **Verified:** 2026-12-13. New test
+  `run_command_denylist_matches_full_command_line` asserts
+  `bash -c 'rm -rf /'` and `sudo apt install foo` are blocked when `rm -rf`
+  and `sudo` are denylisted. Existing
+  `project_command_needs_approval` tests still pass.
+- **Changelog:** needs a dated user-facing entry before the next release tag
+  (security fix).
+- **Release status:** not committed, not pushed — awaiting user sign-off.
+
+---
+
+### Unit tests added for `check_file_boundary` — backlog entry 19
+
+- **What:** six tests covering the entry-17 vectors and the security-critical
+  branches: `..` traversal rejected, prefix-without-separator rejected, paths
+  inside the root allowed, `.` segments handled, out-of-root blocked end-to-end
+  through `check_file_boundary` (including `/etc/passwd` and `.ssh`), and
+  `/tmp` allowed.
+- **Verified:** 2026-12-13. All six pass as part of `cargo test --lib`
+  (115/115). Policy `allow`/`deny` and brain-dir fall-through were not
+  separately added — the async tests exercise the deny path end-to-end; the
+  policy matrix remains covered only indirectly.
+- **Changelog:** none needed — tests only.
+- **Release status:** not committed, not pushed — awaiting user sign-off.
+
+---
+
+### Sandbox scope check no longer bypassed by approval — backlog entry 20
+
+- **What:** approving a command no longer skips the sandbox scope check. The
+  scope check now runs before the approval prompt whenever `sandbox_enabled`,
+  so an out-of-scope command is blocked with a clear message (and is never
+  even offered for approval); in-scope commands run without extra prompts.
+  The deliberate escape hatch for out-of-scope commands is the command
+  allowlist, which the scope check honors. (`src/agent/mod.rs`, `run_command`
+  handler.)
+- **Verified:** 2026-12-13. New test
+  `run_command_scope_check_applies_even_when_approved` asserts an
+  out-of-scope cwd (`/etc`) is blocked with "Command blocked by sandbox" and
+  an in-scope cwd runs normally. `cargo test --lib` 115/115.
+- **Changelog:** needs a dated user-facing entry before the next release tag
+  (security behavior change).
+- **Release status:** not committed, not pushed — awaiting user sign-off.
+
+---
+
+### Review follow-up fixes — 2026-12-13 review of entries 13–20
+
+- **What:** three findings from the senior review of the uncommitted entries
+  13–20 changes, fixed the same day (briefly tracked as BACKLOG entries 3–5):
+  1. `normalize_path` now canonicalizes the deepest existing ancestor when the
+     target does not exist yet, instead of comparing a purely lexical target
+     against a canonicalized root. Without it, a new file under a symlinked
+     workspace root was falsely blocked (fails closed — it denied, never
+     allowed an escape; the pre-fix raw-string code worked, so this was a
+     regression introduced by entry 17's fix).
+  2. Deleted the dead job-level `CHROMIUM_PATH` env line from the e2e job in
+     `.github/workflows/release.yml`: Actions does not expand globs in env
+     values, and the run step locates the real binary and exports the
+     variable itself.
+  3. Removed the redundant `!root.is_empty()` guard in `check_file_boundary`
+     — `path_is_within_root` already returns false for an empty root.
+- **Verified:** 2026-12-13. New test
+  `path_is_within_root_symlinked_root_with_new_file` covers finding 1: a
+  non-existent target under a symlinked root is allowed, and escaping the root
+  through the link stays blocked. The pre-fix logic returns false for the
+  allow case (confirmed with a standalone reproduction of the old algorithm).
+  `cargo test --lib` 116/116. Findings 2–3 are deletions with no behavior
+  change; the workflow YAML was not CI-validated (no tag pushed).
+- **Changelog:** none separate — folds into entry 17's pending security
+  changelog note (it corrects behavior introduced in the same uncommitted
+  change).
 - **Release status:** not committed, not pushed — awaiting user sign-off.

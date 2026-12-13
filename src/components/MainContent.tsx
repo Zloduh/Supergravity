@@ -264,7 +264,7 @@ function ToolCallCard({
   );
 }
 
-function AssistantActivityGroup({
+export function AssistantActivityGroup({
   steps,
   toolResultsMap,
   isLive = false,
@@ -272,6 +272,7 @@ function AssistantActivityGroup({
   elapsedSec = 0,
   liveThinking = '',
   showInlineThinking = true,
+  compact = false,
   onPreviewArtifact,
 }: {
   steps: ConversationMessage[];
@@ -281,6 +282,7 @@ function AssistantActivityGroup({
   elapsedSec?: number;
   liveThinking?: string;
   showInlineThinking?: boolean;
+  compact?: boolean;
   onPreviewArtifact: (title: string, content: string, language?: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -312,29 +314,9 @@ function AssistantActivityGroup({
     statusText = 'Thought';
   }
 
-  return (
-    <div className="max-w-4xl mx-auto my-1.5">
-      <MessageMeta speaker={speaker} createdAt={timestamp} />
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="inline-flex items-center gap-2 py-1 text-[13px] text-gray-400 hover:text-gray-200 transition-colors max-w-full"
-      >
-        <span className={cn('truncate', isLive && 'animate-pulse')}>{statusText}</span>
-        {isLive && elapsedSec > 0 && (
-          <span className="text-xs text-gray-500 tabular-nums flex-shrink-0">
-            {elapsedSec}s
-          </span>
-        )}
-        {open ? (
-          <ChevronDown className="w-3.5 h-3.5 text-gray-500 flex-shrink-0" />
-        ) : (
-          <ChevronRight className="w-3.5 h-3.5 text-gray-500 flex-shrink-0" />
-        )}
-      </button>
-      {open && (
-        <div className="mt-1 ml-1.5 pl-3 border-l border-gray-800/90 space-y-1.5">
-          {steps.map((msg) => {
+  const details = open && (
+    <div className="mt-1 ml-1.5 pl-3 border-l border-gray-800/90 space-y-1.5">
+      {steps.map((msg) => {
             const { thinking, body } = extractThinkBlocks(
               msg.content,
               msg.reasoning_content
@@ -377,8 +359,46 @@ function AssistantActivityGroup({
           {isLive && liveThinking && showInlineThinking && (
             <ThinkingBlock content={liveThinking} defaultOpen isLive />
           )}
-        </div>
-      )}
+    </div>
+  );
+
+  if (compact) {
+    return (
+      <div className="max-w-4xl mx-auto">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="inline-flex items-center gap-1.5 py-0.5 text-[12px] text-gray-500 hover:text-gray-300 transition-colors max-w-full"
+        >
+          <Zap className="w-3 h-3 text-purple-400 flex-shrink-0" />
+          <span className={cn('truncate', isLive && 'animate-pulse')}>{statusText}</span>
+        </button>
+        {details}
+      </div>
+    );
+  }
+
+  return (
+    <div className="max-w-4xl mx-auto my-1.5">
+      <MessageMeta speaker={speaker} createdAt={timestamp} />
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex items-center gap-2 py-1 text-[13px] text-gray-400 hover:text-gray-200 transition-colors max-w-full"
+      >
+        <span className={cn('truncate', isLive && 'animate-pulse')}>{statusText}</span>
+        {isLive && elapsedSec > 0 && (
+          <span className="text-xs text-gray-500 tabular-nums flex-shrink-0">
+            {elapsedSec}s
+          </span>
+        )}
+        {open ? (
+          <ChevronDown className="w-3.5 h-3.5 text-gray-500 flex-shrink-0" />
+        ) : (
+          <ChevronRight className="w-3.5 h-3.5 text-gray-500 flex-shrink-0" />
+        )}
+      </button>
+      {details}
     </div>
   );
 }
@@ -648,6 +668,7 @@ export function MainContent() {
   const projects = config.workspace.projects || [];
   const thinkingDisplay = config.ui.thinking_display ?? 'inline';
   const showInlineThinking = shouldShowInlineThinking(thinkingDisplay);
+  const compactMode = config.ui.compact_mode ?? false;
   const showThinkingBubbles = shouldShowThinkingBubbles(thinkingDisplay);
   const visiblePendingQuestions = filterPendingForConversation(
     pendingQuestions,
@@ -1342,6 +1363,7 @@ export function MainContent() {
                 elapsedSec={item.isLive ? streamElapsedSec : 0}
                 liveThinking={item.isLive ? streamingReasoning : ''}
                 showInlineThinking={showInlineThinking}
+                compact={compactMode}
                 onPreviewArtifact={(title, content, language) =>
                   setActiveArtifact({ title, content, language })
                 }
@@ -1496,6 +1518,7 @@ export function MainContent() {
                     elapsedSec={!body ? streamElapsedSec : 0}
                     liveThinking={thinking}
                     showInlineThinking={showInlineThinking}
+                compact={compactMode}
                     onPreviewArtifact={(title, content, language) =>
                       setActiveArtifact({ title, content, language })
                     }

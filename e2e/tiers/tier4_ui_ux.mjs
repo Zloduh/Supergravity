@@ -55,10 +55,31 @@ export function getTests() {
       name: 'Graceful inline error banner when LLM provider returns 401 Invalid API key',
       async run(env) {
         const { assert } = env;
+        // Seed an active provider pointing at the mock LLM server so the 401
+        // mode produces a real HTTP error; with no provider the agent task
+        // loop takes the offline fallback and never contacts the server.
         const app = await env.openApp({
           width: 1440,
           height: 900,
           waitForSelector: 'main',
+          initialConfig: {
+            llm: {
+              providers: [
+                {
+                  id: 'mock-llm',
+                  name: 'Mock LLM',
+                  provider_type: 'custom',
+                  base_url: env.llm.baseUrl,
+                  api_key: null,
+                  models: ['mock-model'],
+                  enabled: true,
+                  headers: null,
+                },
+              ],
+              active_provider: 'mock-llm',
+              default_model: 'mock-model',
+            },
+          },
         });
 
         app.llm.setMode('401');
