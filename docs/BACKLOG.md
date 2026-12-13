@@ -56,17 +56,16 @@ observation is not a universal claim; see entry 10 for why.
 
 Entries 13–20 (e2e test fixes, CI release gate, e2e browser docs,
 `compact_mode` wiring, and the file-boundary / denylist / sandbox-scope
-security fixes) were implemented and verified 2026-12-13; they are queued in
-[COMPLETED_BACKLOG.md](COMPLETED_BACKLOG.md) awaiting release sign-off.
+security fixes) were implemented, verified, and published in the v0.1.22
+release on 2026-12-13.
 Apart from the entry 12 big story above, no other unimplemented feature
 requests remain from the reviewed queue.
 
 Entries 21–28 from the 2026-12-13 full-repo audit (settings UI truthfulness,
 agent truncation panics, permission-boundary holes, workspace-hook trust,
 skill startup resilience, conversation-store fixes, terminal lifecycle, and
-the MCP/LLM/file-search robustness cluster) were implemented and verified in
-the 2026-12-13 sprint; they are queued in
-[COMPLETED_BACKLOG.md](COMPLETED_BACKLOG.md) awaiting release sign-off.
+the MCP/LLM/file-search robustness cluster) were implemented, verified, and
+published in the v0.1.22 release on 2026-12-13.
 
 ## Deferred work from the TUI co-presence sprint
 
