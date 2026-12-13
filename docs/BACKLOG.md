@@ -27,6 +27,10 @@ observation is not a universal claim; see entry 10 for why.
 
 ### 12. TUI registry: from a glued shelf to a living notebook (big story)
 
+Implemented 2026-12-13 on branch
+`feat/tui-registry-living-notebook`; tracked in
+[COMPLETED_BACKLOG.md](COMPLETED_BACKLOG.md) pending release.
+
 - **Environment:** the registry is `src/terminal/app_registry.rs`, a
   hardcoded list baked into the app. Observed 2026-12-12: k9s 0.51.0 and
   btop both returned "unknown" on real screens; htop/lazygit are listed but
@@ -53,6 +57,12 @@ observation is not a universal claim; see entry 10 for why.
   the refactor lands; the screen-capture color gap is a prerequisite for the
   "eyes" piece.
 - **Target:** unscheduled, big story — elaborate before committing to scope.
+- **Residual work after this implementation:** k9s 0.51.0 and btop detection
+  patterns are unit-tested against synthetic screens only — entry 9 live
+  testing must confirm them on real screens (isolated fixtures per
+  AGENTS.md). Detection does not yet use the new `viewport_colors` data;
+  color-aware patterns are a possible follow-up. The "eyes" piece ships as
+  LLM reasoning over text + color indices, not pixel-level vision.
 
 Entries 13–20 (e2e test fixes, CI release gate, e2e browser docs,
 `compact_mode` wiring, and the file-boundary / denylist / sandbox-scope
