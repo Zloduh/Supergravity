@@ -119,6 +119,7 @@ export interface TerminalScreenSnapshot {
   rows: number;
   cols: number;
   viewport_text: string;
+  viewport_colors: string[];
   cursor_x: number | null;
   cursor_y: number | null;
   selection: string | null;

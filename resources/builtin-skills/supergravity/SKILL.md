@@ -105,6 +105,7 @@ starting points:
 - Stored as `tui_registry.json` next to `config.toml`; falls back to compiled-in defaults when absent
 - Agent tools: `identify_terminal_app`, `detect_terminal_mode`, `extract_terminal_regions` (read), `tui_registry_list`, `tui_registry_add`, `tui_registry_remove` (write)
 - **Self-teaching:** when `identify_terminal_app` returns unknown and the user names the app, search the web for its TUI detection signals (header text, status bar patterns, key hints), then call `tui_registry_add` to write a draft entry. Ask the user to confirm the patterns before saving — false positives in detection are worse than "unknown".
+- **Eyes (visual recognition):** when `identify_terminal_app` returns unknown and the user cannot name the app, reason about the `viewport_text` and `viewport_colors` from `get_terminal_screen` to identify it. Text structure (resource tables, status bars, keybinding hints, header formats) and color signatures (e.g. colored breadcrumbs, highlighted selections) are strong signals. If confident, say what app it is and offer to learn it via `tui_registry_add`. Never guess silently — state your reasoning and confidence.
 
 #### Configuration (src/config/mod.rs)
 - `AppConfig`, `LLMConfig`, `LLMProviderConfig`

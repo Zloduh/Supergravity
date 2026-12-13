@@ -89,6 +89,52 @@ describe('terminal screen snapshots', () => {
     assert.equal(unavailable.viewport_text, '');
   });
 
+  it('extracts per-line foreground colors when getCell is available', () => {
+    const snapshot = buildTerminalScreenSnapshot(
+      {
+        request_id: 'request-colors',
+        conversation_id: 'conversation-a',
+        terminal_id: 'terminal-a',
+        request_type: 'screen',
+        max_chars: 100,
+      },
+      {
+        rows: 2,
+        cols: 5,
+        buffer: {
+          active: {
+            viewportY: 0,
+            cursorX: 0,
+            cursorY: 0,
+            type: 'normal',
+            getLine(index) {
+              if (index === 0) {
+                return {
+                  translateToString: () => 'hello',
+                  getCell(col) {
+                    if (col < 5) {
+                      return { getFgColor: () => 34, isFgDefault: () => false };
+                    }
+                    return undefined;
+                  },
+                };
+              }
+              return {
+                translateToString: () => 'plain',
+                getCell: () => ({ getFgColor: () => 0, isFgDefault: () => true }),
+              };
+            },
+          },
+        },
+        getSelection: () => '',
+      },
+      false
+    );
+    assert.equal(snapshot.viewport_colors.length, 2);
+    assert.equal(snapshot.viewport_colors[0], '34');
+    assert.equal(snapshot.viewport_colors[1], '');
+  });
+
   it('returns the current selection or an empty result without reusing stale text', () => {
     const request = {
       request_id: 'request-3',

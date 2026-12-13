@@ -6,8 +6,14 @@ import type {
   TerminalStateResponse,
 } from '../types';
 
+interface TerminalScreenCell {
+  getFgColor(): number;
+  isFgDefault(): boolean;
+}
+
 interface TerminalScreenLine {
   translateToString(trimRight?: boolean): string;
+  getCell?(x: number): TerminalScreenCell | undefined;
 }
 
 interface TerminalScreenBuffer {
@@ -39,6 +45,7 @@ function unavailable(
     rows: 0,
     cols: 0,
     viewport_text: '',
+    viewport_colors: [],
     cursor_x: null,
     cursor_y: null,
     selection: null,
@@ -106,10 +113,21 @@ export function buildTerminalScreenSnapshot(
 
   const buffer = source.buffer.active;
   const lines: string[] = [];
+  const colorLines: string[] = [];
   for (let row = 0; row < source.rows; row += 1) {
-    lines.push(
-      buffer.getLine(buffer.viewportY + row)?.translateToString(false) ?? ''
-    );
+    const line = buffer.getLine(buffer.viewportY + row);
+    lines.push(line?.translateToString(false) ?? '');
+    if (line?.getCell) {
+      const fgSet = new Set<number>();
+      const text = line.translateToString(false);
+      for (let col = 0; col < text.length; col += 1) {
+        const cell = line.getCell(col);
+        if (cell && !cell.isFgDefault()) fgSet.add(cell.getFgColor());
+      }
+      colorLines.push(fgSet.size > 0 ? Array.from(fgSet).join(',') : '');
+    } else {
+      colorLines.push('');
+    }
   }
 
   const chars = Array.from(lines.join('\n'));
@@ -127,6 +145,7 @@ export function buildTerminalScreenSnapshot(
     rows: source.rows,
     cols: source.cols,
     viewport_text: chars.slice(0, maxChars).join(''),
+    viewport_colors: colorLines,
     cursor_x: buffer.cursorX,
     cursor_y: buffer.cursorY,
     selection: selection || null,

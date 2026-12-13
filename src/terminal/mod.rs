@@ -245,6 +245,8 @@ pub struct TerminalScreenSnapshot {
     pub rows: u16,
     pub cols: u16,
     pub viewport_text: String,
+    #[serde(default)]
+    pub viewport_colors: Vec<String>,
     pub cursor_x: Option<u16>,
     pub cursor_y: Option<u16>,
     pub selection: Option<String>,
@@ -530,6 +532,7 @@ fn unavailable_screen(terminal_id: &str, reason: &str) -> TerminalScreenSnapshot
         rows: 0,
         cols: 0,
         viewport_text: String::new(),
+        viewport_colors: Vec::new(),
         cursor_x: None,
         cursor_y: None,
         selection: None,
