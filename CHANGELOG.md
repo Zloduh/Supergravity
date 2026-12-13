@@ -1,11 +1,4 @@
-# Changelog
 
-Release entries are user-facing and kept in reverse chronological order. The
-release workflow publishes the matching version entry and appends download
-formats; a tag without a matching entry fails before a GitHub Release is
-published.
-
-## [0.1.20] - 2026-12-13
 
 ### Summary
 
