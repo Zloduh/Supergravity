@@ -7,12 +7,12 @@ description: >-
 
 # Internal agent tools
 
-This manifest covers the 26 static tools defined by
+This manifest covers the 29 static tools defined by
 `build_tool_definitions` in `src/agent/mod.rs`. Parameters preserve the exact
 schema casing. `[]` marks fields on each array item; a dot marks fields of a
 nested object. Required status applies to the object containing that field.
 
-## Always available (12)
+## Always available (15)
 
 | Tool | Required parameters | Optional parameters | Available when |
 | --- | --- | --- | --- |
@@ -27,6 +27,9 @@ nested object. Required status applies to the object containing that field.
 | `identify_terminal_app` | — | `TerminalId`, `MaxChars` | `always` |
 | `detect_terminal_mode` | — | `TerminalId`, `MaxChars` | `always` |
 | `extract_terminal_regions` | — | `TerminalId`, `MaxChars` | `always` |
+| `tui_registry_list` | — | — | `always` |
+| `tui_registry_add` | `name`, `detection`, `detection[].pattern`, `detection[].weight`, `modes`, `modes[].name`, `modes[].detect`, `keybindings[].action`, `keybindings[].keys`, `regions[].name`, `regions[].row_start`, `regions[].row_end` | `keybindings`, `regions` | `always` |
+| `tui_registry_remove` | `name` | — | `always` |
 | `ask_question` | `questions`, `questions[].question`, `questions[].options` | `questions[].is_multi_select` | `always` |
 
 ## Available only when `enable_write` is true (14)
@@ -64,7 +67,7 @@ result was complete.
 
 `mcp__<server>__<tool>` entries are added dynamically only when `enable_mcp` is
 true. Their names and parameter schemas come from the configured MCP servers,
-so they are not part of the 26 static tools above.
+so they are not part of the 29 static tools above.
 
 ## Subagent tool availability
 

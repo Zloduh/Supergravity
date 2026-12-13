@@ -461,7 +461,7 @@ fn internal_tools_manifest_matches_agent_tool_definitions() {
         .unwrap_or_else(|error| panic!("could not read {}: {error}", source_path.display()));
     let source_definitions = parse_tool_definitions(&source);
     let manifest_definitions = parse_skill_tool_table(&skill);
-    assert_eq!(source_definitions.len(), 26, "unexpected static tool count");
+    assert_eq!(source_definitions.len(), 29, "unexpected static tool count");
     assert_eq!(
         source_definitions, manifest_definitions,
         "internal-tools table must match every tool, parameter, required flag, and gate in build_tool_definitions"
@@ -471,7 +471,7 @@ fn internal_tools_manifest_matches_agent_tool_definitions() {
             .values()
             .filter(|definition| definition.gate == "always")
             .count(),
-        12,
+        15,
         "the always-present tool group changed"
     );
     assert_eq!(

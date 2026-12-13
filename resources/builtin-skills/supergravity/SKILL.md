@@ -100,6 +100,12 @@ starting points:
 - PTY-based terminal with xterm.js frontend
 - Spawn, write, resize, kill lifecycle
 
+#### TUI app registry (src/terminal/app_registry.rs)
+- Runtime-loaded registry of known terminal UI applications (vim, k9s, btop by default)
+- Stored as `tui_registry.json` next to `config.toml`; falls back to compiled-in defaults when absent
+- Agent tools: `identify_terminal_app`, `detect_terminal_mode`, `extract_terminal_regions` (read), `tui_registry_list`, `tui_registry_add`, `tui_registry_remove` (write)
+- **Self-teaching:** when `identify_terminal_app` returns unknown and the user names the app, search the web for its TUI detection signals (header text, status bar patterns, key hints), then call `tui_registry_add` to write a draft entry. Ask the user to confirm the patterns before saving — false positives in detection are worse than "unknown".
+
 #### Configuration (src/config/mod.rs)
 - `AppConfig`, `LLMConfig`, `LLMProviderConfig`
 - Stored at the platform-specific `ProjectDirs` config path; on macOS:

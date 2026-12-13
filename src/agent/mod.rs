@@ -2074,6 +2074,85 @@ impl AgentEngineInner {
                 }),
             ),
             Self::tool_def(
+                "tui_registry_list",
+                "List all TUI applications in the registry, including their detection patterns, modes, keybindings, and regions.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {}
+                }),
+            ),
+            Self::tool_def(
+                "tui_registry_add",
+                "Add a new TUI application entry to the registry. The entry is saved to disk and immediately available for detection. Requires at least one detection pattern and one mode.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Unique app name (e.g. \"mytool\")" },
+                        "detection": {
+                            "type": "array",
+                            "description": "Detection patterns: each is a regex matched against a screen line with a weight",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "pattern": { "type": "string" },
+                                    "weight": { "type": "integer" }
+                                },
+                                "required": ["pattern", "weight"]
+                            }
+                        },
+                        "modes": {
+                            "type": "array",
+                            "description": "Named input modes; each has a name and a regex to detect it",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "detect": { "type": "string" }
+                                },
+                                "required": ["name", "detect"]
+                            }
+                        },
+                        "keybindings": {
+                            "type": "array",
+                            "description": "Semantic actions mapped to keystroke sequences",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "action": { "type": "string" },
+                                    "keys": { "type": "string" }
+                                },
+                                "required": ["action", "keys"]
+                            }
+                        },
+                        "regions": {
+                            "type": "array",
+                            "description": "Named screen regions with 0-based inclusive row bounds (columns span full width)",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "row_start": { "type": "integer" },
+                                    "row_end": { "type": "integer" }
+                                },
+                                "required": ["name", "row_start", "row_end"]
+                            }
+                        }
+                    },
+                    "required": ["name", "detection", "modes"]
+                }),
+            ),
+            Self::tool_def(
+                "tui_registry_remove",
+                "Remove a TUI application entry from the registry by name. The change is saved to disk immediately.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Name of the app to remove" }
+                    },
+                    "required": ["name"]
+                }),
+            ),
+            Self::tool_def(
                 "ask_question",
                 "Ask the user an interactive multiple-choice question in the chat UI and wait for their selection.",
                 serde_json::json!({
@@ -4010,24 +4089,67 @@ impl AgentEngineInner {
                         snapshot.reason.unwrap_or_else(|| "unknown reason".to_string())
                     );
                 }
+                let reg = crate::terminal::app_registry::current_registry();
                 let serialized = if name == "detect_terminal_mode" {
                     serde_json::to_string(&crate::terminal::app_registry::detect_mode(
+                        &reg,
                         &snapshot.viewport_text,
                     ))
                 } else if name == "extract_terminal_regions" {
                     serde_json::to_string(&crate::terminal::app_registry::extract_regions(
+                        &reg,
                         &snapshot.viewport_text,
                         snapshot.rows,
                         snapshot.cols,
                     ))
                 } else {
                     serde_json::to_string(&crate::terminal::app_registry::detect_app(
+                        &reg,
                         &snapshot.viewport_text,
                     ))
                 };
                 match serialized {
                     Ok(result) => result,
                     Err(error) => format!("Error serializing app detection: {error}"),
+                }
+            }
+            "tui_registry_list" => {
+                let reg = crate::terminal::app_registry::current_registry();
+                serde_json::to_string_pretty(&reg.apps).unwrap_or_else(|e| format!("Error: {e}"))
+            }
+            "tui_registry_add" => {
+                let name = match args.get("name").and_then(|v| v.as_str()) {
+                    Some(s) => s.to_string(),
+                    None => return "Error: 'name' is required.".to_string(),
+                };
+                let detection: Vec<crate::terminal::app_registry::DetectionPattern> =
+                    args.get("detection").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+                let modes: Vec<crate::terminal::app_registry::ModeDef> =
+                    args.get("modes").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+                let keybindings: Vec<crate::terminal::app_registry::KeybindingDef> =
+                    args.get("keybindings").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+                let regions: Vec<crate::terminal::app_registry::RegionDef> =
+                    args.get("regions").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+                let app = crate::terminal::app_registry::AppDef {
+                    name: name.clone(),
+                    detection,
+                    modes,
+                    keybindings,
+                    regions,
+                };
+                match crate::terminal::app_registry::mutate_registry(|r| r.add(app)) {
+                    Ok(_) => format!("Added '{name}' to the TUI registry."),
+                    Err(e) => format!("Error: {e}"),
+                }
+            }
+            "tui_registry_remove" => {
+                let name = match args.get("name").and_then(|v| v.as_str()) {
+                    Some(s) => s.to_string(),
+                    None => return "Error: 'name' is required.".to_string(),
+                };
+                match crate::terminal::app_registry::mutate_registry(|r| r.remove(&name)) {
+                    Ok(_) => format!("Removed '{name}' from the TUI registry."),
+                    Err(e) => format!("Error: {e}"),
                 }
             }
             "define_subagent" => {
@@ -5458,6 +5580,9 @@ mod tests {
         assert!(names.contains(&"identify_terminal_app"));
         assert!(names.contains(&"detect_terminal_mode"));
         assert!(names.contains(&"extract_terminal_regions"));
+        assert!(names.contains(&"tui_registry_list"));
+        assert!(names.contains(&"tui_registry_add"));
+        assert!(names.contains(&"tui_registry_remove"));
         assert!(!names.contains(&"open_terminal"));
         assert!(!names.contains(&"write_terminal"));
         assert!(!names.contains(&"terminal_selection_writeback"));
