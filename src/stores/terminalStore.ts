@@ -44,6 +44,11 @@ interface TerminalState {
     rows: number
   ) => Promise<TerminalResizeResult | null>;
   killTerminal: (terminalId: string) => Promise<void>;
+  selectTerminal: (terminalId: string | null) => void;
+  syncUiFocusedTerminal: (
+    terminalId: string | null,
+    conversationId?: string | null
+  ) => Promise<void>;
   setActiveTerminal: (
     terminalId: string | null,
     conversationId?: string | null
@@ -107,6 +112,61 @@ let listenerRefCount = 0;
 let activeUnlistens: UnlistenFn[] = [];
 let listenerInitPromise: Promise<void> | null = null;
 let demoTerminalSeq = 0;
+
+// Focus IPC deduplication & monotonic generation guard.
+// `undefined` means no focus state has been synced yet (or tracking was reset).
+const CLEARED_FOCUS_KEY = '__cleared__';
+let syncedFocusKey: string | undefined = undefined;
+let inFlightFocusKey: string | undefined = undefined;
+let focusSyncGeneration = 0;
+
+function focusKeyFor(
+  terminalId: string | null,
+  conversationId?: string | null
+): string {
+  return terminalId && conversationId ? `${terminalId}\0${conversationId}` : CLEARED_FOCUS_KEY;
+}
+
+function resetFocusSyncTracking(invalidateInFlight = true) {
+  syncedFocusKey = undefined;
+  inFlightFocusKey = undefined;
+  if (invalidateInFlight) {
+    focusSyncGeneration += 1;
+  }
+}
+
+function areTerminalStatusesEqual(a: TerminalStatus, b: TerminalStatus): boolean {
+  if (a === b) return true;
+  if (
+    typeof a === 'object' &&
+    a !== null &&
+    'exited' in a &&
+    typeof b === 'object' &&
+    b !== null &&
+    'exited' in b
+  ) {
+    return a.exited === b.exited;
+  }
+  return false;
+}
+
+function areTerminalsEqual(a: Terminal, b: Terminal): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    (a.conversation_id ?? null) === (b.conversation_id ?? null) &&
+    (a.pid ?? null) === (b.pid ?? null) &&
+    a.shell === b.shell &&
+    (a.cwd ?? null) === (b.cwd ?? null) &&
+    a.cols === b.cols &&
+    a.rows === b.rows &&
+    a.created_at === b.created_at &&
+    a.last_activity === b.last_activity &&
+    areTerminalStatusesEqual(a.status, b.status) &&
+    a.args.length === b.args.length &&
+    a.args.every((arg, index) => arg === b.args[index])
+  );
+}
 
 export function filterTerminalsForConversation(
   terminals: Terminal[],
@@ -413,6 +473,12 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
         return;
       }
     }
+    if (
+      syncedFocusKey?.startsWith(`${terminalId}\0`) ||
+      inFlightFocusKey?.startsWith(`${terminalId}\0`)
+    ) {
+      resetFocusSyncTracking();
+    }
     set((state) => {
       const remaining = state.terminals.filter((t) => t.id !== terminalId);
       const nextOutput = new Map(state.output);
@@ -444,35 +510,79 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     });
   },
 
-  setActiveTerminal: async (terminalId, conversationId) => {
-    set({ activeTerminalId: terminalId });
+  selectTerminal: (terminalId) => {
+    if (get().activeTerminalId !== terminalId) {
+      set({ activeTerminalId: terminalId });
+    }
+  },
+
+  syncUiFocusedTerminal: async (terminalId, conversationId) => {
     if (!isTauri()) return;
+
+    const key = focusKeyFor(terminalId, conversationId);
+    if (inFlightFocusKey === key || (inFlightFocusKey === undefined && syncedFocusKey === key)) {
+      return;
+    }
+
+    const generation = ++focusSyncGeneration;
+    inFlightFocusKey = key;
+
     if (!terminalId || !conversationId) {
       try {
         await terminalIpc.clearUiFocusedTerminal();
+        if (generation !== focusSyncGeneration) return;
+        syncedFocusKey = key;
+        inFlightFocusKey = undefined;
       } catch (error) {
-        set({ error: formatTauriError(error) });
+        if (generation === focusSyncGeneration) {
+          resetFocusSyncTracking(false);
+          set({ error: formatTauriError(error) });
+        }
       }
       return;
     }
+
     try {
       const terminal = await terminalIpc.focusTerminalForConversation(
         terminalId,
         conversationId
       );
+      if (generation !== focusSyncGeneration) return;
+      syncedFocusKey = key;
+      inFlightFocusKey = undefined;
       set((state) => {
-        const terminalOwners = new Map(state.terminalOwners);
-        terminalOwners.set(terminal.id, conversationId);
-        return {
-          terminals: state.terminals.map((candidate) =>
-            candidate.id === terminal.id ? terminal : candidate
-          ),
-          terminalOwners,
-        };
+        const existingIndex = state.terminals.findIndex(
+          (candidate) => candidate.id === terminal.id
+        );
+        const terminalsChanged =
+          existingIndex >= 0 && !areTerminalsEqual(state.terminals[existingIndex], terminal);
+        const ownerChanged = state.terminalOwners.get(terminal.id) !== conversationId;
+        if (!terminalsChanged && !ownerChanged) {
+          return state;
+        }
+        const terminalOwners = ownerChanged
+          ? new Map(state.terminalOwners).set(terminal.id, conversationId)
+          : state.terminalOwners;
+        const terminals = terminalsChanged
+          ? state.terminals.map((candidate) =>
+              candidate.id === terminal.id ? terminal : candidate
+            )
+          : state.terminals;
+        return { terminals, terminalOwners };
       });
     } catch (error) {
-      set({ error: formatTauriError(error) });
+      if (generation === focusSyncGeneration) {
+        resetFocusSyncTracking(false);
+        set({ error: formatTauriError(error) });
+      }
     }
+  },
+
+  setActiveTerminal: async (terminalId, conversationId) => {
+    if (get().activeTerminalId !== terminalId) {
+      set({ activeTerminalId: terminalId });
+    }
+    await get().syncUiFocusedTerminal(terminalId, conversationId);
   },
   setActiveSurface: (surface) => set({ activeSurface: surface }),
 
@@ -586,3 +696,14 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     };
   },
 }));
+
+useTerminalStore.subscribe((state, prevState) => {
+  if (
+    state.terminals !== prevState.terminals &&
+    state.terminals.length === 0 &&
+    state.activeTerminalId === null &&
+    state.terminalOwners.size === 0
+  ) {
+    resetFocusSyncTracking();
+  }
+});

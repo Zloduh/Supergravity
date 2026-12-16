@@ -110,7 +110,7 @@ export function TerminalDrawer({ isOpen, onClose }: TerminalDrawerProps) {
   const activeTerminalId = useTerminalStore((s) => s.activeTerminalId);
   const error = useTerminalStore((s) => s.error);
   const initListeners = useTerminalStore((s) => s.initListeners);
-  const setActiveTerminal = useTerminalStore((s) => s.setActiveTerminal);
+  const selectTerminal = useTerminalStore((s) => s.selectTerminal);
   const setActiveSurface = useTerminalStore((s) => s.setActiveSurface);
   const spawnTerminal = useTerminalStore((s) => s.spawnTerminal);
   const writeToTerminal = useTerminalStore((s) => s.writeToTerminal);
@@ -156,22 +156,16 @@ export function TerminalDrawer({ isOpen, onClose }: TerminalDrawerProps) {
     };
   }, [initListeners, fetchTerminals]);
 
+  const fallbackTerminalId = visibleTerminals.some(
+    (terminal) => terminal.id === activeTerminalId
+  )
+    ? activeTerminalId
+    : visibleTerminals[0]?.id ?? null;
+
   useEffect(() => {
-    if (!isOpen) return;
-    const terminalId = visibleTerminals.some((terminal) => terminal.id === activeTerminalId)
-      ? activeTerminalId
-      : visibleTerminals[0]?.id ?? null;
-    setActiveTerminal(
-      terminalId,
-      (terminalId && terminalOwners.get(terminalId)) || activeConversationId
-    );
-  }, [
-    isOpen,
-    visibleTerminals,
-    activeTerminalId,
-    activeConversationId,
-    setActiveTerminal,
-  ]);
+    if (!isOpen || fallbackTerminalId === activeTerminalId) return;
+    selectTerminal(fallbackTerminalId);
+  }, [isOpen, activeTerminalId, fallbackTerminalId, selectTerminal]);
 
   useEffect(() => {
     if (isOpen) {
@@ -337,10 +331,7 @@ export function TerminalDrawer({ isOpen, onClose }: TerminalDrawerProps) {
               key={terminal.id}
               onClick={() => {
                 setActiveSurface('drawer');
-                setActiveTerminal(
-                  terminal.id,
-                  terminalOwners.get(terminal.id) || activeConversationId
-                );
+                selectTerminal(terminal.id);
               }}
               className={cn(
                 'flex items-center gap-2 px-2.5 py-1 rounded-md text-xs transition-colors cursor-pointer flex-shrink-0',

@@ -360,4 +360,128 @@ describe('terminalStore', () => {
     await delay(150);
     assert.match(useTerminalStore.getState().output.get(demo.id) || '', /Supergravity Demo Terminal/);
   });
+
+  it('deduplicates repeated focus IPCs and preserves terminals/terminalOwners references when unchanged', async () => {
+    const now = '2026-01-01T00:00:00Z';
+    const term1 = {
+      id: 'term-1',
+      conversation_id: 'conv-a',
+      pid: 1234,
+      shell: '/bin/zsh',
+      args: [],
+      cwd: '/workspace',
+      cols: 80,
+      rows: 24,
+      status: 'running' as const,
+      created_at: now,
+      last_activity: now,
+    };
+    useTerminalStore.setState({
+      terminals: [term1],
+      terminalOwners: new Map([['term-1', 'conv-a']]),
+      activeTerminalId: 'term-1',
+    });
+
+    env.setHandler('focus_terminal_for_conversation', () => ({ ...term1 }));
+    env.setHandler('clear_ui_focused_terminal', () => null);
+
+    const initialTerminalsRef = useTerminalStore.getState().terminals;
+    const initialOwnersRef = useTerminalStore.getState().terminalOwners;
+
+    // First call invokes once; returned terminal is identical so refs stay intact.
+    await useTerminalStore.getState().setActiveTerminal('term-1', 'conv-a');
+    // Subsequent identical calls are deduplicated (even concurrent or repeated).
+    await Promise.all([
+      useTerminalStore.getState().setActiveTerminal('term-1', 'conv-a'),
+      useTerminalStore.getState().syncUiFocusedTerminal('term-1', 'conv-a'),
+    ]);
+    await useTerminalStore.getState().setActiveTerminal('term-1', 'conv-a');
+
+    assert.equal(
+      env.invocations.filter((i) => i.cmd === 'focus_terminal_for_conversation').length,
+      1
+    );
+    assert.equal(useTerminalStore.getState().terminals, initialTerminalsRef);
+    assert.equal(useTerminalStore.getState().terminalOwners, initialOwnersRef);
+
+    // syncUiFocusedTerminal(null, ...) clears Rust focus once without wiping activeTerminalId.
+    await useTerminalStore.getState().syncUiFocusedTerminal(null, 'conv-a');
+    await useTerminalStore.getState().syncUiFocusedTerminal(null, 'conv-a');
+    assert.equal(
+      env.invocations.filter((i) => i.cmd === 'clear_ui_focused_terminal').length,
+      1
+    );
+    assert.equal(useTerminalStore.getState().activeTerminalId, 'term-1');
+
+    // Switching back invokes focus_terminal_for_conversation again.
+    await useTerminalStore.getState().setActiveTerminal('term-1', 'conv-a');
+    assert.equal(
+      env.invocations.filter((i) => i.cmd === 'focus_terminal_for_conversation').length,
+      2
+    );
+
+    // IPC error resets the dedupe guard so a retry is not suppressed.
+    env.setReject('clear_ui_focused_terminal', 'transient failure');
+    await useTerminalStore.getState().syncUiFocusedTerminal(null, 'conv-a');
+    assert.match(useTerminalStore.getState().error || '', /transient failure/);
+    useTerminalStore.getState().clearError();
+    env.setHandler('clear_ui_focused_terminal', () => null);
+    await useTerminalStore.getState().syncUiFocusedTerminal(null, 'conv-a');
+    assert.equal(
+      env.invocations.filter((i) => i.cmd === 'clear_ui_focused_terminal').length,
+      3
+    );
+  });
+
+  it('ignores stale out-of-order focus_terminal_for_conversation responses', async () => {
+    const now = '2026-01-01T00:00:00Z';
+    const makeTerm = (id: string) => ({
+      id,
+      conversation_id: 'conv-a',
+      pid: 100,
+      shell: '/bin/zsh',
+      args: [],
+      cwd: '/workspace',
+      cols: 80,
+      rows: 24,
+      status: 'running' as const,
+      created_at: now,
+      last_activity: now,
+    });
+    const termA = makeTerm('term-a');
+    const termB = makeTerm('term-b');
+
+    useTerminalStore.setState({
+      terminals: [termA, termB],
+      terminalOwners: new Map([
+        ['term-a', 'conv-a'],
+        ['term-b', 'conv-a'],
+      ]),
+    });
+
+    let resolveFirst!: (val: unknown) => void;
+    let callCount = 0;
+    env.setHandler('focus_terminal_for_conversation', () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return { ...termB, cols: 120 };
+    });
+
+    const firstPromise = useTerminalStore.getState().setActiveTerminal('term-a', 'conv-a');
+    const secondPromise = useTerminalStore.getState().setActiveTerminal('term-b', 'conv-a');
+    await secondPromise;
+
+    // Now resolve the stale first response with mutated fields; it must be ignored.
+    resolveFirst({ ...termA, cols: 999 });
+    await firstPromise;
+
+    const state = useTerminalStore.getState();
+    assert.equal(state.activeTerminalId, 'term-b');
+    assert.equal(state.terminals.find((t) => t.id === 'term-a')?.cols, 80);
+    assert.equal(state.terminals.find((t) => t.id === 'term-b')?.cols, 120);
+  });
 });

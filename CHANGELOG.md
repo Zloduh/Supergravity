@@ -5,6 +5,49 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.23] - 2026-12-16
+
+### Summary
+
+Fixes a sustained idle CPU burn: with the terminal drawer or the artifact
+pane's terminal tab open, the app and its web content process no longer spin
+at over 100% CPU while nothing is happening. Terminal focus behavior is
+unchanged from the user's point of view, and two latent terminal-focus bugs
+are fixed along the way.
+
+### Fixed
+
+- Idle CPU burn eliminated. Opening the terminal drawer (or the artifact pane
+  terminal tab) with a live terminal previously started a tight
+  focus-sync loop: every focus response rebuilt the terminal list in the
+  frontend, which re-triggered the focus effect, which issued another focus
+  request, forever. The app and WebContent processes each burned more than
+  100% CPU while idle. Focus sync is now deduplicated, terminal list updates
+  keep referential stability when nothing changed, and a single component
+  owns focus syncing, so idle IPC traffic drops to zero.
+- Terminal owner-mismatch error fixed. Viewing a terminal owned by another
+  conversation from the viewport no longer fails with "Terminal is owned by
+  another conversation"; the focus sync now passes the terminal's actual
+  owner conversation.
+- Terminal focus no longer flip-flops. Closing the terminal drawer or
+  switching surfaces no longer races between clearing and re-selecting the
+  active terminal, so the selected terminal stays stable.
+
+### Changed
+
+- Terminal tab clicks in the drawer and artifact pane are now local-only UI
+  selection; backend focus syncing happens in one place (the terminal
+  viewport manager) instead of three competing effects.
+
+### Verified
+
+- Frontend test suite: 88 passed, 0 failed (20 suites), including new
+  regression tests for focus IPC deduplication, reference stability, guard
+  reset on error, and stale out-of-order response rejection.
+- `tsc --noEmit` clean.
+- Rust: `terminal_utf8_tests` 18 passed; `terminal::tests` 12 passed.
+- Live idle CPU re-measured after rebuild (see release verification).
+
 ## [0.1.22] - 2026-12-13
 
 ### Summary

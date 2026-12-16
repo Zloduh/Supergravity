@@ -218,7 +218,7 @@ export function ArtifactPane() {
   const activeTerminalId = useTerminalStore((s) => s.activeTerminalId);
   const writeToTerminal = useTerminalStore((s) => s.writeToTerminal);
   const killTerminal = useTerminalStore((s) => s.killTerminal);
-  const setActiveTerminal = useTerminalStore((s) => s.setActiveTerminal);
+  const selectTerminal = useTerminalStore((s) => s.selectTerminal);
   const setActiveSurface = useTerminalStore((s) => s.setActiveSurface);
   const spawnTerminal = useTerminalStore((s) => s.spawnTerminal);
   const visibleTerminals = useMemo(
@@ -316,23 +316,22 @@ export function ArtifactPane() {
     }
   }, [artifactPaneOpen, tab, terminalOpen, setActiveSurface]);
 
+  const fallbackTerminalId = visibleTerminals.some(
+    (terminal) => terminal.id === activeTerminalId
+  )
+    ? activeTerminalId
+    : visibleTerminals[0]?.id ?? null;
+
   useEffect(() => {
-    if (!artifactPaneOpen || tab !== 'terminal') return;
-    const terminalId = visibleTerminals.some((terminal) => terminal.id === activeTerminalId)
-      ? activeTerminalId
-      : visibleTerminals[0]?.id ?? null;
-    setActiveTerminal(
-      terminalId,
-      (terminalId && terminalOwners.get(terminalId)) || activeConversationId
-    );
-  }, [
-    artifactPaneOpen,
-    tab,
-    activeConversationId,
-    visibleTerminals,
-    activeTerminalId,
-    setActiveTerminal,
-  ]);
+    if (
+      !artifactPaneOpen ||
+      tab !== 'terminal' ||
+      fallbackTerminalId === activeTerminalId
+    ) {
+      return;
+    }
+    selectTerminal(fallbackTerminalId);
+  }, [artifactPaneOpen, tab, activeTerminalId, fallbackTerminalId, selectTerminal]);
 
   useEffect(() => {
     if (!artifactPaneOpen) return;
@@ -895,10 +894,7 @@ export function ArtifactPane() {
                         key={terminal.id}
                         onClick={() => {
                           setActiveSurface('artifact');
-                          setActiveTerminal(
-                            terminal.id,
-                            terminalOwners.get(terminal.id) || activeConversationId
-                          );
+                          selectTerminal(terminal.id);
                         }}
                         className={cn(
                           'flex items-center gap-2 px-2.5 py-1 rounded-md text-xs transition-colors cursor-pointer flex-shrink-0',

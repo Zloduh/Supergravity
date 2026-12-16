@@ -6,6 +6,48 @@ permanent records after publication.
 
 ## Pending release
 
+### Idle CPU burn — terminal focus-sync feedback loop
+
+Implemented 2026-12-16 on branch `feat/tui-registry-living-notebook` with
+Antigravity CLI (Gemini) executing a Supergravity-diagnosed fix; released as
+0.1.23.
+
+- **What:** With the terminal drawer or the artifact pane's terminal tab open
+  and a live terminal, the app and WebContent processes each burned over 100%
+  CPU while idle (measured 127.5% / 138.9%). Root cause: a self-triggering
+  frontend loop — `TerminalDrawer`/`ArtifactPane` effects depended on the
+  `visibleTerminals` array reference and called `setActiveTerminal`, which
+  always invoked `focus_terminal_for_conversation`; each invoke response
+  rebuilt `terminals[]` and `terminalOwners` with fresh references, re-fired
+  the effects, and re-issued the IPC forever. Profiling showed 90.2% of the
+  WebKit main thread in `runJavaScriptInFrameInScriptWorld` and 69% in
+  `performMicrotaskCheckpoint`, with only 1.6% idle.
+- **Fix:** `src/stores/terminalStore.ts` — new `selectTerminal` (local-only
+  selection) and `syncUiFocusedTerminal` (single backend focus sync) with
+  focus IPC deduplication (`syncedFocusKey`/`inFlightFocusKey`), a monotonic
+  generation guard against stale out-of-order responses, and referential
+  stability (state returned unchanged when terminals and owners are
+  equal); guard resets on IPC error, `killTerminal`, and store reset.
+  `TerminalDrawer.tsx`/`ArtifactPane.tsx` effects now depend on a primitive
+  `fallbackTerminalId` and only select when the chosen terminal is missing.
+  `TerminalViewport.tsx` — `TerminalViewportManager` is the single focus
+  owner, passes the owner-aware conversation id (fixing the "Terminal is
+  owned by another conversation" mismatch), no longer wipes
+  `activeTerminalId` to null on surface close, and gates `reconcileEntries`
+  on a terminal-id key instead of the array reference.
+- **Why:** Idle CPU burn drained battery and starved real work; the same
+  cluster held two latent bugs (owner mismatch, null↔id focus race).
+- **Decision:** Option 1 (defense-in-depth) from the AGY analysis at
+  `~/.gemini/antigravity-cli/brain/01e0bc30-e621-462a-adc7-80720cf8f1df/
+  idle_cpu_burn_analysis.md`; user approved over the minimal store-only patch.
+- **Done when:** Idle CPU with terminal open drops to ~0–5% and regression
+  tests pass. **Verified 2026-12-16 on the 0.1.23 RC:** frontend 88/88,
+  `tsc --noEmit` clean, `terminal_utf8_tests` 18/18, `terminal::tests` 12/12;
+  live RC with drawer open and idle zsh: app ~2.1%, WebContent ~2.2–2.8%,
+  WebContent main thread 90% idle in `__CFRunLoopServiceMachPort` with no
+  microtask-drain frames.
+- **Target:** 0.1.23.
+
 ### Backlog entry 12 — TUI registry: living notebook, self-taught entries, eyes
 
 Implemented 2026-12-13 on branch `feat/tui-registry-living-notebook`

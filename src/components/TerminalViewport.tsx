@@ -475,6 +475,7 @@ function disposeAllEntries() {
 
 export function TerminalViewportManager() {
   const terminals = useTerminalStore((state) => state.terminals);
+  const terminalOwners = useTerminalStore((state) => state.terminalOwners);
   const activeSurface = useTerminalStore((state) => state.activeSurface);
   const activeTerminalId = useTerminalStore((state) => state.activeTerminalId);
   const activeConversationId = useConversationStore(
@@ -484,32 +485,32 @@ export function TerminalViewportManager() {
   const artifactPaneOpen = useAppStore((state) => state.artifactPaneOpen);
   const artifactPaneTab = useAppStore((state) => state.artifactPaneTab);
 
+  const terminalIdsKey = terminals.map((terminal) => terminal.id).join('\0');
+
   useEffect(() => {
     reconcileEntries(new Set(terminals.map((terminal) => terminal.id)));
-  }, [terminals]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [terminalIdsKey]);
 
   useEffect(() => {
     setSelection(activeSurface, activeTerminalId);
   }, [activeSurface, activeTerminalId]);
 
+  const terminalSurfaceVisible =
+    (activeSurface === 'drawer' && terminalOpen) ||
+    (activeSurface === 'artifact' &&
+      artifactPaneOpen &&
+      artifactPaneTab === 'terminal');
+  const focusedTerminalId = terminalSurfaceVisible ? activeTerminalId : null;
+  const focusedOwnerId =
+    (focusedTerminalId && terminalOwners.get(focusedTerminalId)) ||
+    activeConversationId;
+
   useEffect(() => {
-    const terminalSurfaceVisible =
-      (activeSurface === 'drawer' && terminalOpen) ||
-      (activeSurface === 'artifact' &&
-        artifactPaneOpen &&
-        artifactPaneTab === 'terminal');
-    const focusedTerminalId = terminalSurfaceVisible ? activeTerminalId : null;
     void useTerminalStore
       .getState()
-      .setActiveTerminal(focusedTerminalId, activeConversationId);
-  }, [
-    activeSurface,
-    activeTerminalId,
-    activeConversationId,
-    terminalOpen,
-    artifactPaneOpen,
-    artifactPaneTab,
-  ]);
+      .syncUiFocusedTerminal(focusedTerminalId, focusedOwnerId);
+  }, [focusedTerminalId, focusedOwnerId]);
 
   useEffect(() => {
     if (!isTauri()) return;
