@@ -708,6 +708,15 @@ export const useConversationStore = create<ConversationState>((set, get) => {
       worktreeMode,
       images: string[] = []
     ) => {
+      const stateSnapshot = get();
+      if (
+        stateSnapshot.isStreaming &&
+        stateSnapshot.activeTaskId &&
+        stateSnapshot.activeConversationId === conversationId
+      ) {
+        set({ error: 'A response is already running. Stop it before sending a new message.' });
+        return;
+      }
       const effectiveMode = worktreeMode ?? get().activeWorktreeMode;
       const optimisticUserMsg: ConversationMessage = {
         id: `u-${Date.now()}`,

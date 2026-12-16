@@ -92,9 +92,6 @@ thiserror = "1.0"
 # Parking lot for sync primitives
 parking_lot = "0.12"
 
-# Async channel
-async-channel = "2.3"
-
 # Semver for version parsing
 semver = "1.0"
 

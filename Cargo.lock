@@ -4840,7 +4840,6 @@ name = "supergravity"
 version = "0.1.23"
 dependencies = [
  "anyhow",
- "async-channel",
  "base64 0.22.1",
  "cairo-rs",
  "chrono",

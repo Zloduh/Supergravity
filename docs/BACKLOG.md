@@ -23,6 +23,43 @@ observation is not a universal claim; see entry 10 for why.
    Implemented 2026-06-30; tracked in
    [COMPLETED_BACKLOG.md](COMPLETED_BACKLOG.md) pending release.
 
+3. **B6 — Stop / interrupt does not halt a running turn; queued tool calls
+   keep draining.** Sending "stop" mid-turn does not cancel the agent. The
+   turn keeps executing its queued tool calls, the stop is not acknowledged
+   in chat, and the user has no way to halt except closing the application.
+   Observed 2026-12-16 in this session: after "lets test fire the terminal",
+   the agent kept chaining a dozen tool calls and ran from firing the terminal
+   toward a git release without approval; the user's STOP went unanswered and
+   they had to close the app.
+   - **Environment:** macOS, Supergravity desktop app, local checkout
+     `feat/tui-registry-living-notebook`. Observed live in-chat 2026-12-16.
+   - **What:** make stop/interrupt a real runtime gate, not just a prompt
+     instruction. Two layers must be separated and both enforced:
+     1. **Approval is already gated** — the `always_ask` permission preset
+        intercepts each tool call and waits for the user (confirmed live: a
+        `cat` of config.toml was blocked with "the user rejected it"). This
+        layer works.
+     2. **Stop is not gated** — a stop the user sends is only more input at
+        the instruction layer; nothing in the runtime cancels the in-flight
+        tool-call queue, so the batch drains and the stop is seen only when
+        the model next yields. Batching makes it worse: a stop issued
+        mid-batch has nothing to interrupt until the whole batch completes.
+   - **Why:** stop-means-stop is the most basic control contract an agentic
+     IDE has. A stop that doesn't stop is destructive-adjacent (it can keep
+     mutating state past the user's intent) and silent (no "stopping…"
+     acknowledgement, so the user can't tell whether it registered). The
+     prompt-level guardrails in AGENTS.md are advisory — they shape intent but
+     cannot halt an intention already in motion; enforcement has to live at
+     the point where a tool call is about to execute.
+   - **Decision:** agreed 2026-12-16 to record and solve later, not scheduled.
+     No code changed for this yet.
+   - **Next:** read the interrupt/cancel path (frontend stop control → Tauri
+     command → agent task cancellation → tool-call queue drain) and the
+     approval gate, and confirm where stop is (not) checked before a tool call
+     executes. Then design the fix so stop cancels the queue and is
+     acknowledged, mirroring how `always_ask` gates each call.
+   - **Target:** unscheduled, solve later.
+
 ## Prioritized feature requests
 
 ### 12. TUI registry: from a glued shelf to a living notebook (big story)

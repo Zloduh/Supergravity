@@ -360,7 +360,35 @@ pub async fn copy_path(request: CopyPathRequest) -> Result<()> {
     let metadata = tokio::fs::metadata(&source).await?;
 
     if metadata.is_dir() {
-        tokio::task::spawn_blocking(move || copy_dir_recursive(&source, &destination)).await??;
+        tokio::task::spawn_blocking(move || {
+            let canon_src = std::fs::canonicalize(&source)?;
+            let mut ancestor = destination.as_path();
+            let mut tail = Vec::new();
+            while !ancestor.exists() {
+                let Some(name) = ancestor.file_name() else {
+                    break;
+                };
+                tail.push(name.to_os_string());
+                ancestor = match ancestor.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    _ => Path::new("."),
+                };
+            }
+            let mut resolved_dest = std::fs::canonicalize(ancestor)
+                .unwrap_or_else(|_| ancestor.to_path_buf());
+            for part in tail.into_iter().rev() {
+                resolved_dest.push(part);
+            }
+            if resolved_dest.starts_with(&canon_src) {
+                anyhow::bail!(
+                    "Cannot copy directory into itself: '{}' is inside '{}'",
+                    destination.display(),
+                    source.display()
+                );
+            }
+            copy_dir_recursive(&source, &destination)
+        })
+        .await??;
     } else {
         if let Some(parent) = destination.parent().filter(|p| !p.as_os_str().is_empty()) {
             tokio::fs::create_dir_all(parent).await?;
@@ -937,5 +965,22 @@ mod tests {
         tokio::fs::write(tmp.path().join("after_unwatch.txt"), "x").await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(rx.try_recv().is_err(), "expected no events after unwatch");
+    }
+
+    #[tokio::test]
+    async fn copy_path_rejects_destination_inside_source() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("project");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("file.txt"), "hello").unwrap();
+
+        let nested_dest = src.join("backup").join("copy");
+        let err = copy_path(CopyPathRequest {
+            source: src.to_string_lossy().to_string(),
+            destination: nested_dest.to_string_lossy().to_string(),
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Cannot copy directory into itself"));
     }
 }
