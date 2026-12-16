@@ -42,6 +42,7 @@ interface ConversationState {
   streamingReasoning: string;
   streamingMessageId: string | null;
   isStreaming: boolean;
+  isStopping: boolean;
   pendingQuestions: PendingQuestion[];
   pendingApprovals: PendingApproval[];
   pendingPlanReviews: PendingPlanReview[];
@@ -102,8 +103,13 @@ interface ConversationState {
     worktreeMode?: WorktreeMode | null
   ) => Promise<AgentTask | null>;
   cancelAgentTask: (taskId: string) => Promise<void>;
+  stopActiveConversation: (conversationId?: string | null) => Promise<void>;
   answerQuestion: (questionId: string, answers: Record<string, string[]>) => Promise<void>;
-  approveCommand: (approvalId: string, approved: boolean) => Promise<void>;
+  approveCommand: (
+    approvalId: string,
+    approved: boolean,
+    alwaysAllowPattern?: string
+  ) => Promise<void>;
   submitPlanReview: (reviewId: string, approved: boolean, feedback?: string) => Promise<void>;
   clearError: () => void;
   dismissThinkingBubble: (id: string) => void;
@@ -168,6 +174,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
     streamingReasoning: '',
     streamingMessageId: null,
     isStreaming: false,
+    isStopping: false,
     pendingQuestions: [],
     pendingApprovals: [],
     pendingPlanReviews: [],
@@ -315,6 +322,16 @@ export const useConversationStore = create<ConversationState>((set, get) => {
                   ? task.id
                   : state.activeTaskId,
             isStreaming: finished && matchesActive ? false : state.isStreaming,
+            isStopping: finished && matchesActive ? false : state.isStopping,
+            pendingApprovals: finished
+              ? state.pendingApprovals.filter((a) => a.conversation_id !== task.conversation_id)
+              : state.pendingApprovals,
+            pendingQuestions: finished
+              ? state.pendingQuestions.filter((q) => q.conversation_id !== task.conversation_id)
+              : state.pendingQuestions,
+            pendingPlanReviews: finished
+              ? state.pendingPlanReviews.filter((r) => r.conversation_id !== task.conversation_id)
+              : state.pendingPlanReviews,
             error:
               matchesActive && task.status === 'failed'
                 ? task.error || 'Agent task failed'
@@ -376,6 +393,15 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         });
       });
       unlisteners.push(un5);
+
+      const un5b = await agentIpc.onAgentCommandApprovalResolved((ev) => {
+        set((state) => ({
+          pendingApprovals: state.pendingApprovals.filter(
+            (pending) => pending.approval_id !== ev.approval_id
+          ),
+        }));
+      });
+      unlisteners.push(un5b);
 
       const un6 = await agentIpc.onAgentPlanReview((pr) => {
         set((state) => {
@@ -896,18 +922,61 @@ export const useConversationStore = create<ConversationState>((set, get) => {
     },
 
     cancelAgentTask: async (taskId) => {
-      set({
+      const targetConvId =
+        get().tasks.find((t) => t.id === taskId)?.conversation_id ??
+        get().activeConversationId;
+      set((state) => ({
+        isStopping: true,
         isStreaming: false,
         activeTaskId: null,
         streamingContent: '',
         streamingReasoning: '',
         streamingMessageId: null,
-      });
-      if (!isTauri()) return;
+        pendingApprovals: targetConvId
+          ? state.pendingApprovals.filter((a) => a.conversation_id !== targetConvId)
+          : state.pendingApprovals,
+      }));
+      if (!isTauri()) {
+        set({ isStopping: false });
+        return;
+      }
       try {
         await agentIpc.cancelAgentTask(taskId);
       } catch (error) {
         set({ error: formatTauriError(error) });
+      } finally {
+        set({ isStopping: false });
+      }
+    },
+
+    stopActiveConversation: async (conversationId) => {
+      const state = get();
+      const targetConvId = conversationId ?? state.activeConversationId;
+      if (state.activeTaskId) {
+        await get().cancelAgentTask(state.activeTaskId);
+        return;
+      }
+      set((s) => ({
+        isStopping: true,
+        isStreaming: false,
+        activeTaskId: null,
+        streamingContent: '',
+        streamingReasoning: '',
+        streamingMessageId: null,
+        pendingApprovals: targetConvId
+          ? s.pendingApprovals.filter((a) => a.conversation_id !== targetConvId)
+          : s.pendingApprovals,
+      }));
+      if (!isTauri() || !targetConvId) {
+        set({ isStopping: false });
+        return;
+      }
+      try {
+        await agentIpc.cancelConversationTasks(targetConvId);
+      } catch (error) {
+        set({ error: formatTauriError(error) });
+      } finally {
+        set({ isStopping: false });
       }
     },
 
@@ -931,22 +1000,30 @@ export const useConversationStore = create<ConversationState>((set, get) => {
       }
     },
 
-    approveCommand: async (approvalId, approved) => {
-      const approval = get().pendingApprovals.find((a) => a.approval_id === approvalId);
-      if (!approval) return;
+    approveCommand: async (approvalId, approved, alwaysAllowPattern) => {
+      const idx = get().pendingApprovals.findIndex((a) => a.approval_id === approvalId);
+      if (idx === -1) return;
+      const approval = get().pendingApprovals[idx];
       set((state) => ({
         pendingApprovals: state.pendingApprovals.filter((a) => a.approval_id !== approvalId),
       }));
       if (isTauri()) {
         try {
-          await agentIpc.approveCommand(approvalId, approved);
+          await agentIpc.approveCommand(approvalId, approved, alwaysAllowPattern);
         } catch (error) {
-          set((state) => ({
-            pendingApprovals: state.pendingApprovals.some((a) => a.approval_id === approvalId)
-              ? state.pendingApprovals
-              : [...state.pendingApprovals, approval],
-            error: formatTauriError(error),
-          }));
+          set((state) => {
+            if (state.pendingApprovals.some((a) => a.approval_id === approvalId)) {
+              return { error: formatTauriError(error) };
+            }
+            // Restore at original index instead of re-appending to the end so
+            // keyboard shortcut ordering never rotates stale cards through the queue.
+            const next = [...state.pendingApprovals];
+            next.splice(Math.min(idx, next.length), 0, approval);
+            return {
+              pendingApprovals: next,
+              error: formatTauriError(error),
+            };
+          });
         }
       }
     },

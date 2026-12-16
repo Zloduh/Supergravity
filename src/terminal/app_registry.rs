@@ -20,12 +20,17 @@ use std::sync::RwLock;
 // Schema types
 // ---------------------------------------------------------------------------
 
-/// One detection pattern: a regex matched against a single screen line.
+/// One detection pattern: a regex matched against a single screen line,
+/// optionally gated by ANSI/xterm foreground color indices on that line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DetectionPattern {
     pub pattern: String,
     /// Higher weight wins when several apps match.
     pub weight: u32,
+    /// Optional foreground color indices (from `viewport_colors`). When non-empty,
+    /// the matched line must also render with at least one of these color indices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colors: Vec<u32>,
 }
 
 /// A named input mode within an app (vim normal/insert/visual, k9s
@@ -184,7 +189,10 @@ fn registry_path() -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 fn dp(pattern: &str, weight: u32) -> DetectionPattern {
-    DetectionPattern { pattern: pattern.to_string(), weight }
+    DetectionPattern { pattern: pattern.to_string(), weight, colors: Vec::new() }
+}
+fn dp_colored(pattern: &str, weight: u32, colors: &[u32]) -> DetectionPattern {
+    DetectionPattern { pattern: pattern.to_string(), weight, colors: colors.to_vec() }
 }
 fn md(name: &str, detect: &str) -> ModeDef {
     ModeDef { name: name.to_string(), detect: detect.to_string() }
@@ -236,12 +244,20 @@ fn default_apps() -> Vec<AppDef> {
         AppDef {
             name: "k9s".to_string(),
             detection: vec![
-                // k9s 0.51+ renders the breadcrumb with angle-bracket tokens.
+                // Real k9s 0.51+ top header & resource table chrome.
+                dp(r"K9s Rev:\s*v?\d+", 5),
+                dp(r"┌─+\s+[a-z0-9._-]+\([^)]*\)\[\d+\]\s+─+┐", 4),
+                dp(r"K8s Rev:\s*", 3),
+                dp(
+                    r"^\s*<(contexts|pods|deployments|services|nodes|namespaces|jobs|cronjobs|ingresses|secrets|configmaps|events|statefulsets|daemonsets|replicasets|pulses|xray)\b[^>]*>\s*$",
+                    3,
+                ),
+                // Color-aware boost for the k9s header Context line (orange/cyan/white in default skin).
+                dp_colored(r"^\s*Context:\s+\S+", 2, &[15, 73, 214]),
+                // Legacy/synthetic k9s breadcrumb and bar tokens.
                 dp(r"<ctx:[^>]*>\s*<cluster:[^>]*>", 3),
                 dp(r"<k9s>|k9s>", 2),
-                // k9s 0.51+ may show the shell indicator without the full breadcrumb.
                 dp(r"<shell>[^<]*</shell>", 2),
-                // Fallback: the k9s command bar at the bottom.
                 dp(r"<cmd>.*</cmd>|<ctx>", 2),
             ],
             modes: vec![
@@ -266,12 +282,21 @@ fn default_apps() -> Vec<AppDef> {
         AppDef {
             name: "btop".to_string(),
             detection: vec![
+                // Real btop++ box headers, process table header, and top status bar.
+                dp(r"┌─.*(¹cpu|²mem|³net|⁴proc|\[1\]cpu|\[2\]mem|\[3\]net|\[4\]proc)", 5),
+                dp(r"Pid:\s+Program:\s+Command:", 4),
+                dp(r"Load AVG:\s*\d+\.\d+", 3),
+                dp(r"preset\s+\d+.*\d+ms", 3),
+                dp_colored(
+                    r"┌─.*(cpu|mem|net|proc).*─",
+                    3,
+                    &[1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14, 15],
+                ),
+                // Generic/synthetic btop labels.
                 dp(r"btop", 3),
-                // btop shows CPU/Mem/Net graphs with these labels.
                 dp(r"CPU\s*:", 2),
                 dp(r"Mem\s*:", 2),
                 dp(r"Net\s*:", 2),
-                // The btop bottom bar.
                 dp(r"F10\s*quit|q\s*quit", 1),
             ],
             modes: vec![
@@ -316,8 +341,30 @@ struct Match<'a> {
     weight: u32,
 }
 
+fn row_has_any_color(color_line: Option<&str>, required: &[u32]) -> bool {
+    let Some(line) = color_line else {
+        return false;
+    };
+    if line.trim().is_empty() {
+        return false;
+    }
+    line.split(',')
+        .filter_map(|tok| tok.trim().parse::<u32>().ok())
+        .any(|c| required.contains(&c))
+}
+
 /// Detect which registered TUI app is shown in the given screen text.
 pub fn detect_app(registry: &Registry, viewport_text: &str) -> Detection {
+    detect_app_with_colors(registry, viewport_text, &[])
+}
+
+/// Detect which registered TUI app is shown in the given screen text and
+/// per-row foreground color index list (`viewport_colors`).
+pub fn detect_app_with_colors(
+    registry: &Registry,
+    viewport_text: &str,
+    viewport_colors: &[String],
+) -> Detection {
     let lines: Vec<&str> = viewport_text.lines().collect();
     let mut best: Option<Match> = None;
     let mut best_weight: u32 = 0;
@@ -330,14 +377,28 @@ pub fn detect_app(registry: &Registry, viewport_text: &str) -> Detection {
                 Ok(r) => r,
                 Err(_) => continue,
             };
-            for line in &lines {
-                if regex.is_match(line) {
-                    app_weight += pattern.weight;
-                    if app_match.as_ref().map(|m| pattern.weight > m.weight).unwrap_or(true) {
-                        app_match = Some(Match { app, line: (*line).to_string(), pattern: &pattern.pattern, weight: pattern.weight });
-                    }
-                    break;
+            for (row_idx, line) in lines.iter().enumerate() {
+                if !regex.is_match(line) {
+                    continue;
                 }
+                if !pattern.colors.is_empty()
+                    && !row_has_any_color(
+                        viewport_colors.get(row_idx).map(String::as_str),
+                        &pattern.colors,
+                    )
+                {
+                    continue;
+                }
+                app_weight += pattern.weight;
+                if app_match.as_ref().map(|m| pattern.weight > m.weight).unwrap_or(true) {
+                    app_match = Some(Match {
+                        app,
+                        line: (*line).to_string(),
+                        pattern: &pattern.pattern,
+                        weight: pattern.weight,
+                    });
+                }
+                break;
             }
         }
         if app_weight > best_weight {
@@ -376,7 +437,16 @@ pub struct ModeDetection {
 
 /// Detect the input mode of a registered TUI app from screen text.
 pub fn detect_mode(registry: &Registry, viewport_text: &str) -> ModeDetection {
-    let app_detection = detect_app(registry, viewport_text);
+    detect_mode_with_colors(registry, viewport_text, &[])
+}
+
+/// Detect the input mode of a registered TUI app from screen text and colors.
+pub fn detect_mode_with_colors(
+    registry: &Registry,
+    viewport_text: &str,
+    viewport_colors: &[String],
+) -> ModeDetection {
+    let app_detection = detect_app_with_colors(registry, viewport_text, viewport_colors);
     let app = match &app_detection.app {
         Some(app) => app,
         None => {
@@ -423,8 +493,19 @@ pub struct RegionExtraction {
 
 /// Extract the text of every registered region of the app shown in a
 /// screen snapshot.
-pub fn extract_regions(registry: &Registry, viewport_text: &str, _rows: u16, cols: u16) -> RegionExtraction {
-    let app_detection = detect_app(registry, viewport_text);
+pub fn extract_regions(registry: &Registry, viewport_text: &str, rows: u16, cols: u16) -> RegionExtraction {
+    extract_regions_with_colors(registry, viewport_text, &[], rows, cols)
+}
+
+/// Extract named regions using color-aware app detection.
+pub fn extract_regions_with_colors(
+    registry: &Registry,
+    viewport_text: &str,
+    viewport_colors: &[String],
+    _rows: u16,
+    cols: u16,
+) -> RegionExtraction {
+    let app_detection = detect_app_with_colors(registry, viewport_text, viewport_colors);
     let app = match &app_detection.app {
         Some(app) => app,
         None => return RegionExtraction { app: None, regions: Vec::new() },
@@ -727,5 +808,100 @@ mod tests {
         let json = serde_json::to_string(&reg).unwrap();
         let reg2: Registry = serde_json::from_str(&json).unwrap();
         assert_eq!(reg.apps.len(), reg2.apps.len());
+    }
+
+    #[test]
+    fn detects_real_k9s_0_51_screen_with_and_without_colors() {
+        // Real 24x100 screen captured 2026-12-17 from isolated `k9s 0.51.0` PTY
+        // using a throwaway kubeconfig pointing at 127.0.0.1:1.
+        let screen = "\
+Context: n/a [R]                                   <?> Help                ____  __ ________
+Cluster: n/a                                                              |    |/  /   __   \\______
+User:    n/a                                                              |       /\\____    /  ___/
+K9s Rev: v0.51.0                                                          |    \\   \\  /    /\\___  \\
+K8s Rev: n/a                                                              |____|\\__ \\/____//____  /
+CPU:     n/a                                                                       \\/           \\/
+MEM:     n/a
+┌──────────────────────────────────────── contexts(all)[1] ────────────────────────────────────────┐
+│ NAME↑                    CLUSTER                   AUTHINFO               NAMESPACE              │
+│ fake-ctx(*)              fake-cluster              fake-user              default                │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+  <contexts>
+                                       😎  Viewing contexts...";
+        let mut colors = vec![String::new(); 13];
+        colors[0] = "15,214,33,73".to_string();
+        colors[3] = "15,214,73".to_string();
+        colors[7] = "117,13,14,230,73".to_string();
+
+        let plain = detect_app(&defaults(), screen);
+        assert_eq!(plain.app.as_ref().map(|a| a.name.as_str()), Some("k9s"));
+
+        let colored = detect_app_with_colors(&defaults(), screen, &colors);
+        assert_eq!(colored.app.as_ref().map(|a| a.name.as_str()), Some("k9s"));
+        // Color-aware Context: pattern adds +2 confidence when matching k9s header colors.
+        assert_eq!(colored.confidence.unwrap(), plain.confidence.unwrap() + 2);
+    }
+
+    #[test]
+    fn detects_real_btop_layout_with_colors() {
+        let screen = "\
+┌─¹cpu────────────────────────── menu ─── preset 0 ─── 2000ms ─────────┐
+│ Total: 14%   Load AVG: 1.42 1.38 1.25                                │
+└──────────────────────────────────────────────────────────────────────┘
+┌─²mem──────────────────────────┐┌─⁴proc───────────────────────────────┐
+│ Total: 32.0 GiB  Used: 12.1G  ││ Pid:  Program:  Command:  MemB Cpu% │
+└───────────────────────────────┘└─────────────────────────────────────┘";
+        let colors = vec![
+            "2,15".to_string(),
+            "7".to_string(),
+            "2".to_string(),
+            "6,15".to_string(),
+            "7".to_string(),
+            "6".to_string(),
+        ];
+
+        let plain = detect_app(&defaults(), screen);
+        assert_eq!(plain.app.as_ref().map(|a| a.name.as_str()), Some("btop"));
+
+        let colored = detect_app_with_colors(&defaults(), screen, &colors);
+        assert_eq!(colored.app.as_ref().map(|a| a.name.as_str()), Some("btop"));
+        assert!(colored.confidence.unwrap() > plain.confidence.unwrap());
+    }
+
+    #[test]
+    fn color_gated_pattern_requires_matching_viewport_color() {
+        let reg = Registry {
+            apps: vec![AppDef {
+                name: "tinted".to_string(),
+                detection: vec![dp_colored(r"^STATUS:", 5, &[6, 14])],
+                modes: vec![md("normal", r"^")],
+                keybindings: vec![kb("quit", "q")],
+                regions: vec![rd("main", 0, 23)],
+            }],
+        };
+
+        // Uncolored or wrong color must not match a color-gated pattern.
+        assert!(detect_app(&reg, "STATUS: ok\n").app.is_none());
+        assert!(detect_app_with_colors(&reg, "STATUS: ok\n", &["1,2".to_string()]).app.is_none());
+        // Matching foreground color on the same row must match.
+        let hit = detect_app_with_colors(&reg, "STATUS: ok\n", &["7,14".to_string()]);
+        assert_eq!(hit.app.as_ref().map(|a| a.name.as_str()), Some("tinted"));
+        assert_eq!(hit.confidence, Some(5));
+    }
+
+    #[test]
+    fn legacy_registry_json_without_colors_deserializes() {
+        let json = r#"{
+            "apps": [{
+                "name": "legacy",
+                "detection": [{"pattern": "LEGACY", "weight": 3}],
+                "modes": [{"name": "normal", "detect": "^"}],
+                "keybindings": [],
+                "regions": []
+            }]
+        }"#;
+        let reg: Registry = serde_json::from_str(json).unwrap();
+        assert!(reg.apps[0].detection[0].colors.is_empty());
+        assert_eq!(detect_app(&reg, "LEGACY\n").app.as_ref().map(|a| a.name.as_str()), Some("legacy"));
     }
 }

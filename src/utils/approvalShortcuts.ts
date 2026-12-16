@@ -50,6 +50,18 @@ export function shouldBlurComposerForApprovalEscape(
   return key === 'Escape' && !slashPickerOpen && pendingCount > 0;
 }
 
+const STOP_INTENT_RE = /^\/?(?:stop|abort|halt|cancel)[!.?]*$/i;
+
+/**
+ * Returns true when a mid-turn composer submission is a standalone stop
+ * command rather than a normal prompt, so the runtime cancels the active turn
+ * immediately instead of treating it as advisory chat text.
+ */
+export function isStopIntentMessage(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && STOP_INTENT_RE.test(trimmed);
+}
+
 export function buildApprovalShortcuts(
   pending: readonly PendingApproval[],
   settingsOpen: boolean,

@@ -101,7 +101,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  supergravity run <prompt>           Run an agent task from the terminal CLI");
                 println!("  supergravity projects               List configured multi-folder Projects");
                 println!("  supergravity skills                 List discovered SKILL.md skills");
-                println!("  supergravity --screenshot <out.png> Capture desktop window screenshot");
+                println!("  supergravity --screenshot <out.png> Capture desktop window screenshot (Linux only)");
                 return Ok(());
             }
             "--version" | "-V" => {
@@ -112,10 +112,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let screenshot_path: Option<std::path::PathBuf> = args
-        .windows(2)
-        .find(|w| w[0] == "--screenshot")
-        .map(|w| std::path::PathBuf::from(&w[1]));
+    let screenshot_path: Option<std::path::PathBuf> =
+        if let Some(idx) = args.iter().position(|a| a == "--screenshot") {
+            match args
+                .get(idx + 1)
+                .filter(|p| !p.trim().is_empty() && !p.starts_with('-'))
+            {
+                Some(path) => Some(std::path::PathBuf::from(path)),
+                None => {
+                    eprintln!(
+                        "Error: --screenshot requires an output PNG path (e.g. `supergravity --screenshot /tmp/shot.png`)."
+                    );
+                    std::process::exit(2);
+                }
+            }
+        } else {
+            None
+        };
+
+    #[cfg(not(target_os = "linux"))]
+    if screenshot_path.is_some() {
+        eprintln!(
+            "Error: --screenshot is only supported on Linux (current platform: {}). No screenshot file was written.",
+            std::env::consts::OS
+        );
+        std::process::exit(1);
+    }
 
     // Load configuration
     let config = ConfigManager::new().await?;
@@ -299,6 +321,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Agent operations
             commands::agent::start_agent_task,
             commands::agent::cancel_agent_task,
+            commands::agent::cancel_conversation_tasks,
             commands::agent::get_agent_status,
             commands::agent::list_conversations,
             commands::agent::create_conversation,
@@ -364,7 +387,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
 
-            // Handle --screenshot <file.png> mode
+            // Handle --screenshot <file.png> mode (Linux WebKitGTK capture).
+            // Non-Linux platforms fail fast during CLI parsing before launching the window.
+            #[cfg(target_os = "linux")]
             if let Some(shot_path) = screenshot_path {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.set_focusable(false);
@@ -375,39 +400,63 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
                     if let Some(parent) = shot_path.parent() {
                         if !parent.as_os_str().is_empty() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                    }
-                    if let Some(window) = app_handle.get_webview_window("main") {
-                        #[cfg(target_os = "linux")]
-                        {
-                            let shot_path_clone = shot_path.clone();
-                            let exit_handle = app_handle.clone();
-                            let _ = window.with_webview(move |wv| {
-                                use webkit2gtk::WebViewExt;
-                                let view = wv.inner();
-                                let path_for_cb = shot_path_clone.clone();
-                                let handle_for_cb = exit_handle.clone();
-                                view.snapshot(
-                                    webkit2gtk::SnapshotRegion::Visible,
-                                    webkit2gtk::SnapshotOptions::NONE,
-                                    None::<&webkit2gtk::gio::Cancellable>,
-                                    move |res| {
-                                        if let Ok(surface) = res {
-                                            if let Ok(mut file) = std::fs::File::create(&path_for_cb) {
-                                                let _ = surface.write_to_png(&mut file);
-                                            }
-                                        }
-                                        handle_for_cb.exit(0);
-                                    },
+                            if let Err(err) = std::fs::create_dir_all(parent) {
+                                eprintln!(
+                                    "Error: failed to create screenshot directory {}: {}",
+                                    parent.display(),
+                                    err
                                 );
-                            });
-                            return;
+                                app_handle.exit(1);
+                                return;
+                            }
                         }
                     }
-                    app_handle.exit(0);
+                    let Some(window) = app_handle.get_webview_window("main") else {
+                        eprintln!("Error: --screenshot failed on linux: main window is unavailable.");
+                        app_handle.exit(1);
+                        return;
+                    };
+                    let shot_path_clone = shot_path.clone();
+                    let exit_handle = app_handle.clone();
+                    if let Err(err) = window.with_webview(move |wv| {
+                        use webkit2gtk::WebViewExt;
+                        let view = wv.inner();
+                        let path_for_cb = shot_path_clone.clone();
+                        let handle_for_cb = exit_handle.clone();
+                        view.snapshot(
+                            webkit2gtk::SnapshotRegion::Visible,
+                            webkit2gtk::SnapshotOptions::NONE,
+                            None::<&webkit2gtk::gio::Cancellable>,
+                            move |res| match res {
+                                Ok(surface) => match std::fs::File::create(&path_for_cb)
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|mut file| {
+                                        surface.write_to_png(&mut file).map_err(|e| e.to_string())
+                                    }) {
+                                    Ok(()) => handle_for_cb.exit(0),
+                                    Err(err) => {
+                                        eprintln!(
+                                            "Error: failed to write screenshot {}: {}",
+                                            path_for_cb.display(),
+                                            err
+                                        );
+                                        handle_for_cb.exit(1);
+                                    }
+                                },
+                                Err(err) => {
+                                    eprintln!("Error: WebView snapshot failed on linux: {}", err);
+                                    handle_for_cb.exit(1);
+                                }
+                            },
+                        );
+                    }) {
+                        eprintln!("Error: failed to access webview on linux: {}", err);
+                        app_handle.exit(1);
+                    }
                 });
             }
+            #[cfg(not(target_os = "linux"))]
+            let _ = screenshot_path;
 
             // Forward OS-level drag & drop events to the webview as tauri://drag-*
             // events. On Linux (WebKitGTK) the native HTML5 dragover/drop events

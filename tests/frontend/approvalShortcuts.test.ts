@@ -4,6 +4,7 @@ import { matchesShortcut } from '../../src/hooks/useKeyboardShortcuts.ts';
 import {
   buildApprovalShortcuts,
   formatKeyboardShortcut,
+  isStopIntentMessage,
   keyboardShortcutFromEvent,
   sameKeyboardShortcut,
   shouldBlurComposerForApprovalEscape,
@@ -130,5 +131,14 @@ describe('approval shortcuts', () => {
     assert.equal(shouldBlurComposerForApprovalEscape('Escape', true, 1), false);
     assert.equal(shouldBlurComposerForApprovalEscape('Escape', false, 1), true);
     assert.equal(shouldBlurComposerForApprovalEscape('Escape', false, 0), false);
+  });
+
+  it('recognizes standalone mid-turn stop intents and ignores normal prompts', () => {
+    for (const s of ['stop', 'STOP', 'Stop!', '/stop', '  abort  ', 'halt.', 'cancel']) {
+      assert.equal(isStopIntentMessage(s), true, `expected ${JSON.stringify(s)} to be stop intent`);
+    }
+    for (const s of ['', '   ', 'stop the server', "don't stop", 'please stop asking', '/plan stop']) {
+      assert.equal(isStopIntentMessage(s), false, `expected ${JSON.stringify(s)} not to be stop intent`);
+    }
   });
 });

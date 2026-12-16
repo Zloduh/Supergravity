@@ -1,6 +1,6 @@
 [package]
 name = "supergravity"
-version = "0.1.23"
+version = "0.1.24"
 description = "Supergravity - Local-First Agentic AI IDE and Coding Assistant"
 authors = ["Supergravity Team"]
 edition = "2021"
@@ -85,9 +85,6 @@ chrono = { version = "0.4", features = ["serde"] }
 
 # Anyhow for error handling
 anyhow = "1.0"
-
-# Thiserror for custom errors
-thiserror = "1.0"
 
 # Parking lot for sync primitives
 parking_lot = "0.12"

@@ -671,4 +671,129 @@ describe('conversationStore', () => {
     assert.equal(moved?.worktree_mode, 'new_worktree');
     assert.equal(useConversationStore.getState().activeConversation?.project_id, 'proj-alpha');
   });
+
+  it('retires pending approvals on agent-command-approval-resolved and terminal task updates', async () => {
+    useConversationStore.setState({
+      activeConversationId: 'conv-life',
+      pendingApprovals: [],
+      pendingQuestions: [],
+      pendingPlanReviews: [],
+    });
+
+    const cleanup = await useConversationStore.getState().initListeners();
+    try {
+      env.emitEvent('agent-command-approval', {
+        approval_id: 'ap-expire',
+        conversation_id: 'conv-life',
+        command: 'uptime',
+        summary: 'Check uptime',
+      });
+      env.emitEvent('agent-command-approval', {
+        approval_id: 'ap-live',
+        conversation_id: 'conv-life',
+        command: 'ps -o pid,comm',
+        summary: 'List processes',
+        allowlist_suggestion: 'ps',
+      });
+      env.emitEvent('agent-command-approval', {
+        approval_id: 'ap-other',
+        conversation_id: 'conv-other',
+        command: 'ls',
+        summary: 'List files',
+      });
+      assert.equal(useConversationStore.getState().pendingApprovals.length, 3);
+
+      // Timeout/retirement removes only the expired card so keyboard shortcuts reach ap-live.
+      env.emitEvent('agent-command-approval-resolved', {
+        approval_id: 'ap-expire',
+        conversation_id: 'conv-life',
+        reason: 'timeout',
+      });
+      assert.deepEqual(
+        useConversationStore.getState().pendingApprovals.map((a) => a.approval_id),
+        ['ap-live', 'ap-other']
+      );
+
+      // Terminal task update clears remaining approvals for conv-life but preserves conv-other.
+      env.emitEvent('agent-task-update', {
+        id: 'task-life',
+        conversation_id: 'conv-life',
+        prompt: 'run',
+        status: 'cancelled',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+        iterations: 1,
+        max_iterations: 10,
+      });
+      assert.deepEqual(
+        useConversationStore.getState().pendingApprovals.map((a) => a.approval_id),
+        ['ap-other']
+      );
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('passes always_allow_pattern on approveCommand and restores in place on transport error', async () => {
+    const first = {
+      approval_id: 'ap-1',
+      conversation_id: 'conv-1',
+      command: 'ps -o pid,comm',
+      summary: 'List processes',
+      allowlist_suggestion: 'ps',
+    };
+    const second = {
+      approval_id: 'ap-2',
+      conversation_id: 'conv-1',
+      command: 'uptime',
+      summary: 'Check uptime',
+    };
+    useConversationStore.setState({ pendingApprovals: [first, second] });
+
+    env.setHandler('approve_command', () => undefined);
+    await useConversationStore.getState().approveCommand('ap-1', true, 'ps');
+    const call = env.invocations.find((i) => i.cmd === 'approve_command');
+    assert.deepEqual(call?.args, {
+      approval_id: 'ap-1',
+      approved: true,
+      always_allow_pattern: 'ps',
+    });
+    assert.deepEqual(
+      useConversationStore.getState().pendingApprovals.map((a) => a.approval_id),
+      ['ap-2']
+    );
+
+    // Transport error on index 0 restores at index 0 rather than rotating to the end.
+    useConversationStore.setState({ pendingApprovals: [first, second] });
+    env.setReject('approve_command', 'ipc bridge offline');
+    await useConversationStore.getState().approveCommand('ap-1', true);
+    assert.deepEqual(
+      useConversationStore.getState().pendingApprovals.map((a) => a.approval_id),
+      ['ap-1', 'ap-2']
+    );
+  });
+
+  it('stopActiveConversation falls back to cancel_conversation_tasks when activeTaskId is null', async () => {
+    useConversationStore.setState({
+      activeConversationId: 'conv-stop',
+      activeTaskId: null,
+      isStreaming: true,
+      pendingApprovals: [
+        {
+          approval_id: 'ap-stop',
+          conversation_id: 'conv-stop',
+          command: 'sleep 10',
+          summary: 'Wait',
+        },
+      ],
+    });
+    env.setHandler('cancel_conversation_tasks', () => []);
+
+    await useConversationStore.getState().stopActiveConversation('conv-stop');
+    const cancelCall = env.invocations.find((i) => i.cmd === 'cancel_conversation_tasks');
+    assert.deepEqual(cancelCall?.args, { conversation_id: 'conv-stop' });
+    assert.equal(useConversationStore.getState().isStreaming, false);
+    assert.equal(useConversationStore.getState().isStopping, false);
+    assert.equal(useConversationStore.getState().pendingApprovals.length, 0);
+  });
 });

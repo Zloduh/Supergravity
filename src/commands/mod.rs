@@ -403,6 +403,18 @@ pub mod agent {
     }
 
     #[tauri::command(rename_all = "snake_case")]
+    pub async fn cancel_conversation_tasks(
+        state: State<'_, AppState>,
+        conversation_id: String,
+    ) -> Result<Vec<crate::agent::AgentTask>, String> {
+        state
+            .agent_engine
+            .cancel_conversation_tasks(&conversation_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
     pub async fn get_agent_status(
         state: State<'_, AppState>,
         task_id: String,
@@ -479,8 +491,13 @@ pub mod agent {
         state: State<'_, AppState>,
         approval_id: String,
         approved: bool,
+        always_allow_pattern: Option<String>,
     ) -> Result<(), String> {
-        state.agent_engine.approve_command(&approval_id, approved).await.map_err(|e| e.to_string())
+        state
+            .agent_engine
+            .approve_command(&approval_id, approved, always_allow_pattern)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     #[tauri::command(rename_all = "snake_case")]

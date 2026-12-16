@@ -2,6 +2,7 @@ import { safeInvoke, safeListen, type UnlistenFn } from '../utils/tauri';
 import type {
   AgentAskQuestionEvent,
   AgentCommandApprovalEvent,
+  AgentCommandApprovalResolvedEvent,
   AgentStreamDeltaEvent,
   AgentTask,
   ArtifactInfo,
@@ -18,6 +19,12 @@ export function startAgentTask(request: StartAgentTaskRequest): Promise<AgentTas
 
 export function cancelAgentTask(taskId: string): Promise<AgentTask> {
   return safeInvoke<AgentTask>('cancel_agent_task', { task_id: taskId });
+}
+
+export function cancelConversationTasks(conversationId: string): Promise<AgentTask[]> {
+  return safeInvoke<AgentTask[]>('cancel_conversation_tasks', {
+    conversation_id: conversationId,
+  });
 }
 
 export function getAgentStatus(taskId: string): Promise<AgentTask | null> {
@@ -93,11 +100,19 @@ export function answerQuestion(
   });
 }
 
-export function approveCommand(approvalId: string, approved: boolean): Promise<void> {
-  return safeInvoke<void>('approve_command', {
+export function approveCommand(
+  approvalId: string,
+  approved: boolean,
+  alwaysAllowPattern?: string
+): Promise<void> {
+  const payload: Record<string, unknown> = {
     approval_id: approvalId,
     approved,
-  });
+  };
+  if (alwaysAllowPattern !== undefined && alwaysAllowPattern.trim().length > 0) {
+    payload.always_allow_pattern = alwaysAllowPattern.trim();
+  }
+  return safeInvoke<void>('approve_command', payload);
 }
 
 export function listArtifacts(conversationId: string): Promise<ArtifactInfo[]> {
@@ -132,6 +147,15 @@ export function onAgentCommandApproval(
   handler: (payload: AgentCommandApprovalEvent) => void
 ): Promise<UnlistenFn> {
   return safeListen<AgentCommandApprovalEvent>('agent-command-approval', handler);
+}
+
+export function onAgentCommandApprovalResolved(
+  handler: (payload: AgentCommandApprovalResolvedEvent) => void
+): Promise<UnlistenFn> {
+  return safeListen<AgentCommandApprovalResolvedEvent>(
+    'agent-command-approval-resolved',
+    handler
+  );
 }
 
 export function onAgentPlanReview(

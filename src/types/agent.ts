@@ -80,6 +80,7 @@ export interface Conversation {
   files_changed?: FileChangeEntry[];
   subagents?: SubagentInfo[];
   background_tasks?: BgTaskSummary[];
+  compacted_summary?: string | null;
 }
 
 export interface StartAgentTaskRequest {
@@ -133,6 +134,8 @@ export interface PendingApproval {
   conversation_id: string;
   command: string;
   summary: string;
+  source_label?: string;
+  allowlist_suggestion?: string;
 }
 
 export interface SubagentDefinition {

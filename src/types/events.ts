@@ -20,6 +20,14 @@ export interface AgentCommandApprovalEvent {
   conversation_id: string;
   command: string;
   summary: string;
+  source_label?: string;
+  allowlist_suggestion?: string;
+}
+
+export interface AgentCommandApprovalResolvedEvent {
+  approval_id: string;
+  conversation_id: string;
+  reason: 'approved' | 'denied' | 'timeout' | 'cancelled' | 'expired' | string;
 }
 
 export interface TerminalOutputEvent {
@@ -45,6 +53,7 @@ export interface TauriEventMap {
   'agent-task-update': AgentTask;
   'agent-ask-question': AgentAskQuestionEvent;
   'agent-command-approval': AgentCommandApprovalEvent;
+  'agent-command-approval-resolved': AgentCommandApprovalResolvedEvent;
   'terminal-output': TerminalOutputEvent;
   'terminal-status': TerminalStatusEvent;
   'terminal-state-request': TerminalStateRequestEvent;

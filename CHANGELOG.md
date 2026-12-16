@@ -5,6 +5,131 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.24] - 2026-12-17
+
+### Summary
+
+Hardens agent control, prompt adherence, context compaction, command approvals,
+and workspace security: stopping a running turn now halts queued tool calls
+immediately with visible confirmation, Custom Global and Project system prompts
+are enforced in a mandatory high-priority hierarchy at the end of the system
+prompt (and the project selector no longer misreports unattached chats),
+mid-turn context compaction preserves the active user task using a read-only
+checkpoint summary instead of hijacking the turn, command approval prompts
+retire cleanly instead of stacking or getting stuck, and security and
+data-safety gaps found in the 2026-12-16 repo audit are closed.
+
+### Added
+
+- Per-card **Always allow** button on command approval prompts for safe shell
+  commands, persisting the command prefix to the global `command_allowlist` and
+  running the command in one click.
+- Cross-conversation pending-approval banner above the composer when a
+  background or scheduled chat is waiting on command approval, with quick
+  **View**, **Approve**, and **Deny** actions.
+- Source badge (such as `Subagent: <role>`) on approval cards raised by
+  subagents or swarm workers so their origin is clear in the active chat.
+- `/compact <instructions>` (compact-and-continue) alongside bare `/compact`
+  (compact-and-stop): bare `/compact` checkpoints prior history into a read-only
+  summary and pauses cleanly for your next prompt, while
+  `/compact <instructions>` checkpoints history and immediately runs your
+  follow-up request on the freed context.
+
+### Fixed
+
+- Stopping a running turn now acts as a real runtime gate instead of advisory
+  chat text. Clicking **Stop** or typing a standalone `stop`, `/stop`, `abort`,
+  `halt`, or `cancel` mid-turn shows **Stopping…**, cancels the active task and
+  any child subagents immediately, drops remaining queued tool calls before they
+  execute, terminates spawned shell process trees, retires open approval cards,
+  and posts `Stopped by user.` in chat.
+- Timed-out, cancelled, or aborted approval cards now disappear automatically
+  instead of staying stuck on screen; clicking an already-expired card clears it
+  cleanly without error, and `y`/`n` keyboard shortcuts always target an
+  answerable card without rotating stale cards through the queue.
+- Leaving an approval card unanswered until its 120-second timeout now tells the
+  agent the user appears away and suppresses further approval prompts for the
+  rest of that turn, preventing repeated back-to-back timeouts.
+- Subagent, swarm worker, and scheduled-task approval prompts are now routed to
+  the parent chat (or surfaced via the cross-conversation banner) instead of
+  blocking unseen for 120 seconds.
+- Global `command_allowlist` entries are now honored across all permission
+  presets, including `always_ask`, while still enforcing `command_denylist`.
+- `search_web` and `fetch_url` approval cards now display a non-empty
+  description line matching shell command approval cards.
+- Shell commands containing unquoted chaining, redirection, or subshell
+  operators (`&&`, `||`, `;`, `|`, `` ` ``, `$(...)`, `>`, `<`, newlines) can no
+  longer piggyback on an allowlisted leading command to bypass approval or the
+  workspace sandbox.
+- `search_files` now enforces the same workspace file-boundary check as
+  `read_file`, `write_file`, and `edit_file`, and `.ssh` protection now blocks
+  relative and Windows-style (`\.ssh\`) paths as well as `/…/.ssh/…`.
+- Cancelling an agent task on Unix now places spawned shells in their own
+  process group so `SIGTERM` kills the full child process tree rather than
+  leaving grandchildren running.
+- Overlapping messages on the same conversation are now prevented from running
+  concurrently and overwriting each other's transcript history.
+- Copying a folder into a subdirectory of itself is now rejected instead of
+  recursing indefinitely.
+- Conversation saves (`metadata.json` and `transcript.jsonl`) now write
+  atomically via a sibling temporary file and rename so a crash mid-write cannot
+  corrupt saved history.
+- Background command output buffers are capped at 1 MiB (on UTF-8 boundaries),
+  finished background command entries are pruned, and timed-out or aborted
+  approval/question map entries are cleaned up automatically.
+- Mid-turn context compaction no longer derails the active task: compaction
+  summaries are stored out-of-band as a factual, read-only checkpoint injected
+  into the system prompt (never as a `role: "user"` message containing competing
+  "Pending Next Steps"), completed earlier turns are compacted before touching
+  the active turn, and if an active turn itself exceeds 80% of the working
+  window (such as during interactive terminal testing) the active user prompt is
+  pinned verbatim without duplicating entries in the chat transcript or
+  `transcript.jsonl`.
+- Custom Global System Prompt, Project-Scoped System Instructions, Conversation
+  System Instructions, and workspace/global rules are now placed at the end of
+  the system prompt (after skills, tool inventory, and MCP status) inside an
+  explicit `<user_instructions priority="mandatory">` hierarchy
+  (`Global → Project → Conversation → Rules`, with `Conversation > Project > Global`
+  precedence) so the agent treats them as non-negotiable instructions rather
+  than buried optional notes.
+- Conversations not attached to a project (`project_id: null`) now honestly show
+  `No Project (Single Workspace)` in the header selector instead of displaying
+  the workspace's active project while silently omitting that project's system
+  instructions on send.
+- `--screenshot <out.png>` no longer exits `0` having written nothing on macOS
+  and Windows: CLI help now labels it `(Linux only)`, missing-path invocations
+  exit `2`, non-Linux platforms fail fast with exit `1` naming the OS without
+  creating directories or files, and Linux capture/write errors now exit `1`.
+- TUI app detection (`identify_terminal_app`, `detect_terminal_mode`,
+  `extract_terminal_regions`) now recognizes real `k9s 0.51.0` screens
+  (live-verified against an isolated throwaway PTY fixture) and real `btop`
+  layouts, and supports optional ANSI foreground color matching via
+  `viewport_colors` (`detection[].colors` in `tui_registry_add`).
+
+### Changed
+
+- Removed the unused `async-channel` and `thiserror` Rust dependencies and
+  duplicate `SUPERGRAVITY_BRAIN_DIR` lookup in brain-key initialization.
+
+### Upgrade and compatibility notes
+
+- Existing saved conversations (`metadata.json` and `transcript.jsonl`) and
+  `tui_registry.json` files remain fully backward compatible; new
+  `compacted_summary` and `detection[].colors` fields default safely when absent.
+- Existing standalone conversations (`project_id: null`) that previously
+  appeared under the workspace's active project in the header selector will now
+  honestly display **No Project (Single Workspace)** until you explicitly attach
+  them to a project.
+
+### Known issues
+
+- `--screenshot <out.png>` capture is implemented on Linux (WebKitGTK) only;
+  macOS and Windows now exit non-zero with a clear platform message instead of
+  silently exiting `0` without writing a file.
+- `btop` real-layout TUI detection was verified against a faithful fixture on
+  macOS because `btop` was not installed on the build host (`k9s 0.51.0` was
+  live-verified against an isolated throwaway PTY fixture).
+
 ## [0.1.23] - 2026-12-16
 
 ### Summary

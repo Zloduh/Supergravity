@@ -28,7 +28,7 @@ nested object. Required status applies to the object containing that field.
 | `detect_terminal_mode` | — | `TerminalId`, `MaxChars` | `always` |
 | `extract_terminal_regions` | — | `TerminalId`, `MaxChars` | `always` |
 | `tui_registry_list` | — | — | `always` |
-| `tui_registry_add` | `name`, `detection`, `detection[].pattern`, `detection[].weight`, `modes`, `modes[].name`, `modes[].detect`, `keybindings[].action`, `keybindings[].keys`, `regions[].name`, `regions[].row_start`, `regions[].row_end` | `keybindings`, `regions` | `always` |
+| `tui_registry_add` | `name`, `detection`, `detection[].pattern`, `detection[].weight`, `modes`, `modes[].name`, `modes[].detect`, `keybindings[].action`, `keybindings[].keys`, `regions[].name`, `regions[].row_start`, `regions[].row_end` | `detection[].colors`, `keybindings`, `regions` | `always` |
 | `tui_registry_remove` | `name` | — | `always` |
 | `ask_question` | `questions`, `questions[].question`, `questions[].options` | `questions[].is_multi_select` | `always` |
 
