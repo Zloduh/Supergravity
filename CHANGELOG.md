@@ -5,6 +5,50 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.27] - 2026-12-17
+
+### Summary
+
+Fixes MCP server configuration persistence across app updates, restarts, and
+Settings saves by storing user-managed MCP servers and connection states in
+`~/.supergravity/mcp_config.json` (mirroring `~/.supergravity/skills/`) and
+preventing stale frontend snapshots from overwriting backend-updated settings.
+
+### Fixed
+
+- **MCP servers disappearing after updates or Settings saves:** Adding,
+  connecting, disconnecting, or removing MCP servers now persists atomically
+  (`0600` permissions on Unix) to user-owned `~/.supergravity/mcp_config.json`
+  instead of relying solely on `config.toml`, so app updates, unrelated
+  Settings saves, and config resets can no longer wipe configured MCP servers.
+- **Stale Settings snapshot clobbering backend config:** `saveConfig` now
+  merges partial UI updates onto a fresh backend `get_config()` snapshot before
+  writing `config.toml`, preventing unrelated preference edits from erasing
+  backend-mutated fields such as `command_allowlist`, providers, or legacy MCP
+  entries.
+- **Connect/Disconnect and external server removal not sticking across
+  restarts:** Disconnecting or re-connecting an MCP server now persists its
+  `disabled` state in `~/.supergravity/mcp_config.json`, and removing an
+  externally discovered server (`~/.mcp.json` or plugin `.mcp.json`) records it
+  in `removedServers` so startup discovery does not resurrect it.
+
+### Changed
+
+- Legacy MCP server entries stored in `config.toml` automatically load and
+  migrate into `~/.supergravity/mcp_config.json` on startup so existing users
+  keep their configured servers without re-entering them.
+- Settings → MCP description updated to clarify that user servers save to
+  `~/.supergravity/mcp_config.json`.
+
+### Upgrade and compatibility notes
+
+- None. Existing `config.toml` MCP entries migrate automatically into
+  `~/.supergravity/mcp_config.json` on first launch.
+
+### Known issues
+
+- None.
+
 ## [0.1.26] - 2026-12-17
 
 ### Summary

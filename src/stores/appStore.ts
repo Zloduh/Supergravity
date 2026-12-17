@@ -535,9 +535,15 @@ export const useAppStore = create<AppState>((set, get) => {
         );
         return false;
       }
-      const next = mergeAppConfig(get().config, partialOrFull);
       set({ actionStatus: { type: 'loading', message: 'Saving settings...' }, lastError: null });
       try {
+        // Merge onto the latest backend config so backend-mutated fields
+        // (providers, MCP servers, command allowlist) are never clobbered by a
+        // stale UI snapshot.
+        const baseConfig = isTauri()
+          ? await configIpc.getConfig().catch(() => get().config)
+          : get().config;
+        const next = mergeAppConfig(baseConfig, partialOrFull);
         if (isTauri()) {
           await configIpc.setConfig(next);
         }

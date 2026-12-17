@@ -102,12 +102,30 @@ pub struct MCPClientManager {
     servers: RwLock<HashMap<String, MCPServer>>,
     connections: RwLock<HashMap<String, ActiveTransport>>,
     config: Arc<crate::config::ConfigManager>,
+    home_dir: PathBuf,
     log_path: PathBuf,
     log_lock: Mutex<()>,
+    user_config_lock: Mutex<()>,
 }
 
 impl MCPClientManager {
     pub async fn new(config: Arc<crate::config::ConfigManager>) -> Result<Arc<Self>> {
+        Self::new_internal(config, Self::resolve_home_dir(), false).await
+    }
+
+    #[cfg(test)]
+    async fn new_with_home_offline(
+        config: Arc<crate::config::ConfigManager>,
+        home_dir: PathBuf,
+    ) -> Result<Arc<Self>> {
+        Self::new_internal(config, home_dir, true).await
+    }
+
+    async fn new_internal(
+        config: Arc<crate::config::ConfigManager>,
+        home_dir: PathBuf,
+        force_skip_auto: bool,
+    ) -> Result<Arc<Self>> {
         let log_dir = config
             .config_path()
             .parent()
@@ -117,31 +135,19 @@ impl MCPClientManager {
             servers: RwLock::new(HashMap::new()),
             connections: RwLock::new(HashMap::new()),
             config: config.clone(),
+            home_dir,
             log_path: log_dir.join("mcp.log"),
             log_lock: Mutex::new(()),
+            user_config_lock: Mutex::new(()),
         });
 
-        // Load servers from AppConfig
         let mcp_config = config.get_mcp_config().await;
-        for server_config in mcp_config.servers {
-            let server = MCPServer {
-                id: server_config.id.clone(),
-                name: server_config.name,
-                transport: server_config.transport,
-                enabled: server_config.enabled,
-                auto_start: server_config.auto_start,
-                status: MCPServerStatus::Disconnected,
-                tools: vec![],
-            };
-            manager.servers.write().await.insert(server_config.id, server);
-        }
+        manager.load_servers_from_disk(&mcp_config, false).await;
 
-        // Discover servers from plugin .mcp.json and user MCP config files
-        manager.discover_mcp_configs().await;
-
-        let skip_auto = std::env::var("SUPERGRAVITY_OFFLINE_NO_DISCOVER")
-            .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let skip_auto = force_skip_auto
+            || std::env::var("SUPERGRAVITY_OFFLINE_NO_DISCOVER")
+                .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
         for server in manager.list_servers().await {
             if !should_auto_connect(server.enabled, server.auto_start, mcp_config.auto_connect)
                 || skip_auto
@@ -190,17 +196,14 @@ impl MCPClientManager {
                         tracing::error!(%error, "MCP auto-connect task failed");
                     }
                 }
-
             }
         }
 
         Ok(manager)
     }
 
-    fn home_dir() -> PathBuf {
-        if let Some(override_dir) = std::env::var_os("SUPERGRAVITY_HOME_DIR")
-            .or_else(|| std::env::var_os("SUPERGRAVITY_HOME_DIR"))
-        {
+    fn resolve_home_dir() -> PathBuf {
+        if let Some(override_dir) = std::env::var_os("SUPERGRAVITY_HOME_DIR") {
             if !override_dir.is_empty() {
                 return PathBuf::from(override_dir);
             }
@@ -212,8 +215,419 @@ impl MCPClientManager {
             })
     }
 
-    async fn discover_mcp_configs(&self) {
-        let home = Self::home_dir();
+    fn user_mcp_config_path(&self) -> PathBuf {
+        self.home_dir
+            .join(".supergravity")
+            .join("mcp_config.json")
+    }
+
+    fn parse_mcp_server_entry(
+        name: &str,
+        def: &serde_json::Value,
+        allow_explicit_id: bool,
+    ) -> Option<MCPServer> {
+        let transport = if let Some(url) = def.get("url").and_then(|v| v.as_str()) {
+            let headers = def
+                .get("headers")
+                .and_then(|h| serde_json::from_value::<HashMap<String, String>>(h.clone()).ok());
+            MCPTransportConfig::SSE {
+                url: url.to_string(),
+                headers,
+            }
+        } else if let Some(cmd) = def.get("command").and_then(|v| v.as_str()) {
+            let args = def
+                .get("args")
+                .and_then(|a| a.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let env = def
+                .get("env")
+                .and_then(|e| serde_json::from_value::<HashMap<String, String>>(e.clone()).ok());
+            let cwd = def
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            MCPTransportConfig::Stdio {
+                command: cmd.to_string(),
+                args,
+                env,
+                cwd,
+            }
+        } else {
+            return None;
+        };
+
+        let id = if allow_explicit_id {
+            def.get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("discovered::{name}"))
+        } else {
+            format!("discovered::{name}")
+        };
+        let enabled = !def
+            .get("disabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let auto_start = def
+            .get("autoStart")
+            .or_else(|| def.get("auto_start"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        Some(MCPServer {
+            id,
+            name: name.to_string(),
+            transport,
+            enabled,
+            auto_start,
+            status: MCPServerStatus::Disconnected,
+            tools: vec![],
+        })
+    }
+
+    fn serialize_mcp_server_entry(server: &MCPServer) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".to_string(), serde_json::Value::String(server.id.clone()));
+        match &server.transport {
+            MCPTransportConfig::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            } => {
+                obj.insert(
+                    "command".to_string(),
+                    serde_json::Value::String(command.clone()),
+                );
+                obj.insert(
+                    "args".to_string(),
+                    serde_json::Value::Array(
+                        args.iter()
+                            .map(|a| serde_json::Value::String(a.clone()))
+                            .collect(),
+                    ),
+                );
+                if let Some(env_map) = env.as_ref().filter(|m| !m.is_empty()) {
+                    if let Ok(val) = serde_json::to_value(env_map) {
+                        obj.insert("env".to_string(), val);
+                    }
+                }
+                if let Some(cwd_str) = cwd.as_deref().filter(|s| !s.trim().is_empty()) {
+                    obj.insert(
+                        "cwd".to_string(),
+                        serde_json::Value::String(cwd_str.to_string()),
+                    );
+                }
+            }
+            MCPTransportConfig::SSE { url, headers } => {
+                obj.insert("url".to_string(), serde_json::Value::String(url.clone()));
+                if let Some(hdr_map) = headers.as_ref().filter(|m| !m.is_empty()) {
+                    if let Ok(val) = serde_json::to_value(hdr_map) {
+                        obj.insert("headers".to_string(), val);
+                    }
+                }
+            }
+        }
+        obj.insert("disabled".to_string(), serde_json::Value::Bool(!server.enabled));
+        obj.insert(
+            "autoStart".to_string(),
+            serde_json::Value::Bool(server.auto_start),
+        );
+        serde_json::Value::Object(obj)
+    }
+
+    async fn read_user_mcp_doc(&self) -> serde_json::Value {
+        let path = self.user_mcp_config_path();
+        if let Ok(content) = tokio::fs::read_to_string(&path).await {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                if val.is_object() {
+                    return val;
+                }
+            }
+        }
+        serde_json::json!({ "mcpServers": {} })
+    }
+
+    async fn write_user_mcp_doc(&self, doc: &serde_json::Value) -> Result<()> {
+        let path = self.user_mcp_config_path();
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let pretty = serde_json::to_string_pretty(doc)?;
+        crate::fs::write_atomic(&path, pretty.as_bytes(), true).await
+    }
+
+    fn string_set_field(doc: &serde_json::Value, key: &str) -> std::collections::HashSet<String> {
+        doc.get(key)
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn set_string_array_field(
+        root: &mut serde_json::Map<String, serde_json::Value>,
+        key: &str,
+        values: &std::collections::HashSet<String>,
+    ) {
+        if values.is_empty() {
+            root.remove(key);
+        } else {
+            let mut sorted: Vec<String> = values.iter().cloned().collect();
+            sorted.sort();
+            root.insert(
+                key.to_string(),
+                serde_json::Value::Array(
+                    sorted.into_iter().map(serde_json::Value::String).collect(),
+                ),
+            );
+        }
+    }
+
+    async fn upsert_server_in_user_config(&self, server: &MCPServer) -> Result<()> {
+        let _guard = self.user_config_lock.lock().await;
+        let mut doc = self.read_user_mcp_doc().await;
+        let mut removed = Self::string_set_field(&doc, "removedServers");
+        let mut disabled = Self::string_set_field(&doc, "disabledServers");
+        removed.remove(&server.id);
+        disabled.remove(&server.id);
+
+        let root = doc
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("Invalid mcp_config.json root"))?;
+        let servers_key = if root.contains_key("mcpServers") || !root.contains_key("servers") {
+            "mcpServers"
+        } else {
+            "servers"
+        };
+        if !root
+            .get(servers_key)
+            .is_some_and(serde_json::Value::is_object)
+        {
+            root.insert(
+                servers_key.to_string(),
+                serde_json::Value::Object(serde_json::Map::new()),
+            );
+        }
+        if let Some(map) = root.get_mut(servers_key).and_then(|v| v.as_object_mut()) {
+            let stale_keys: Vec<String> = map
+                .iter()
+                .filter(|(k, v)| {
+                    v.get("id").and_then(|id| id.as_str()) == Some(server.id.as_str())
+                        || format!("discovered::{k}") == server.id
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for stale in stale_keys {
+                if stale != server.name {
+                    map.remove(&stale);
+                }
+            }
+            map.insert(server.name.clone(), Self::serialize_mcp_server_entry(server));
+        }
+
+        Self::set_string_array_field(root, "removedServers", &removed);
+        Self::set_string_array_field(root, "disabledServers", &disabled);
+        self.write_user_mcp_doc(&doc).await
+    }
+
+    async fn persist_server_enabled_state(&self, server: &MCPServer, enabled: bool) -> Result<()> {
+        let _guard = self.user_config_lock.lock().await;
+        let mut doc = self.read_user_mcp_doc().await;
+        let mut disabled = Self::string_set_field(&doc, "disabledServers");
+        let root = doc
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("Invalid mcp_config.json root"))?;
+
+        let mut updated_entry = false;
+        for map_key in ["mcpServers", "servers"] {
+            if let Some(map) = root.get_mut(map_key).and_then(|v| v.as_object_mut()) {
+                for (k, entry) in map.iter_mut() {
+                    let matches_id = entry
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|v| v == server.id)
+                        || format!("discovered::{k}") == server.id;
+                    if matches_id {
+                        if let Some(obj) = entry.as_object_mut() {
+                            obj.insert("disabled".to_string(), serde_json::Value::Bool(!enabled));
+                            updated_entry = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if updated_entry {
+            disabled.remove(&server.id);
+        } else if enabled {
+            disabled.remove(&server.id);
+        } else {
+            disabled.insert(server.id.clone());
+        }
+        Self::set_string_array_field(root, "disabledServers", &disabled);
+        self.write_user_mcp_doc(&doc).await
+    }
+
+    async fn remove_server_from_user_config(&self, id: &str) -> Result<()> {
+        let _guard = self.user_config_lock.lock().await;
+        let mut doc = self.read_user_mcp_doc().await;
+        let mut removed = Self::string_set_field(&doc, "removedServers");
+        let mut disabled = Self::string_set_field(&doc, "disabledServers");
+        disabled.remove(id);
+
+        let root = doc
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("Invalid mcp_config.json root"))?;
+
+        let mut removed_from_user_map = false;
+        for map_key in ["mcpServers", "servers"] {
+            if let Some(map) = root.get_mut(map_key).and_then(|v| v.as_object_mut()) {
+                let matching_keys: Vec<String> = map
+                    .iter()
+                    .filter(|(k, v)| {
+                        v.get("id").and_then(|iv| iv.as_str()) == Some(id)
+                            || format!("discovered::{k}") == id
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in matching_keys {
+                    map.remove(&k);
+                    removed_from_user_map = true;
+                }
+            }
+        }
+
+        // If removing an externally discovered server (~/.mcp.json or plugin .mcp.json),
+        // record it in removedServers so discovery does not resurrect it on restart/update.
+        if !removed_from_user_map && id.starts_with("discovered::") {
+            removed.insert(id.to_string());
+        }
+
+        Self::set_string_array_field(root, "removedServers", &removed);
+        Self::set_string_array_field(root, "disabledServers", &disabled);
+        self.write_user_mcp_doc(&doc).await
+    }
+
+    async fn apply_loaded_server(&self, incoming: MCPServer, is_reload: bool) {
+        if is_reload {
+            let stale_connection = {
+                let servers = self.servers.read().await;
+                matches!(
+                    servers.get(&incoming.id),
+                    Some(existing)
+                        if format!("{:?}", existing.transport) != format!("{:?}", incoming.transport)
+                            && !matches!(existing.status, MCPServerStatus::Disconnected)
+                )
+            };
+            if stale_connection {
+                let _ = self.disconnect_server_internal(&incoming.id, false).await;
+            }
+        }
+
+        let mut servers = self.servers.write().await;
+        match servers.get_mut(&incoming.id) {
+            Some(existing) => {
+                existing.name = incoming.name;
+                existing.transport = incoming.transport;
+                existing.enabled = incoming.enabled;
+                existing.auto_start = incoming.auto_start;
+            }
+            None => {
+                servers.insert(incoming.id.clone(), incoming);
+            }
+        }
+    }
+
+    async fn load_servers_from_disk(
+        &self,
+        mcp_config: &crate::config::MCPConfig,
+        is_reload: bool,
+    ) {
+        // 1. User-owned ~/.supergravity/mcp_config.json (authoritative user data,
+        //    untouched by app updates or config.toml saves).
+        let user_doc = {
+            let _guard = self.user_config_lock.lock().await;
+            self.read_user_mcp_doc().await
+        };
+        let removed_ids = Self::string_set_field(&user_doc, "removedServers");
+        let disabled_ids = Self::string_set_field(&user_doc, "disabledServers");
+
+        let mut user_server_ids = std::collections::HashSet::new();
+        let mut user_server_names = std::collections::HashSet::new();
+        if let Some(map) = user_doc
+            .get("mcpServers")
+            .or_else(|| user_doc.get("servers"))
+            .and_then(|v| v.as_object())
+        {
+            for (name, def) in map {
+                if let Some(mut server) = Self::parse_mcp_server_entry(name, def, true) {
+                    if disabled_ids.contains(&server.id) {
+                        server.enabled = false;
+                    }
+                    user_server_ids.insert(server.id.clone());
+                    user_server_names.insert(server.name.clone());
+                    self.apply_loaded_server(server, is_reload).await;
+                }
+            }
+        }
+
+        // 2. Legacy servers stored in AppConfig (config.toml): load and migrate into
+        //    ~/.supergravity/mcp_config.json so existing users keep their servers
+        //    across future updates and settings saves.
+        let mut legacy_to_migrate = Vec::new();
+        for server_config in &mcp_config.servers {
+            if removed_ids.contains(&server_config.id)
+                || user_server_ids.contains(&server_config.id)
+                || user_server_names.contains(&server_config.name)
+            {
+                continue;
+            }
+            let server = MCPServer {
+                id: server_config.id.clone(),
+                name: server_config.name.clone(),
+                transport: server_config.transport.clone(),
+                enabled: server_config.enabled && !disabled_ids.contains(&server_config.id),
+                auto_start: server_config.auto_start,
+                status: MCPServerStatus::Disconnected,
+                tools: vec![],
+            };
+            user_server_ids.insert(server.id.clone());
+            user_server_names.insert(server.name.clone());
+            legacy_to_migrate.push(server.clone());
+            self.apply_loaded_server(server, is_reload).await;
+        }
+        for legacy in legacy_to_migrate {
+            if let Err(err) = self.upsert_server_in_user_config(&legacy).await {
+                tracing::warn!(
+                    server_id = %legacy.id,
+                    %err,
+                    "Failed to migrate legacy config.toml MCP server into ~/.supergravity/mcp_config.json"
+                );
+            }
+        }
+
+        // 3. External discovery (~/.supergravity/plugins/*/.mcp.json and ~/.mcp.json).
+        self.discover_external_mcp_configs(&removed_ids, &disabled_ids)
+            .await;
+    }
+
+    async fn discover_external_mcp_configs(
+        &self,
+        removed_ids: &std::collections::HashSet<String>,
+        disabled_ids: &std::collections::HashSet<String>,
+    ) {
+        let home = &self.home_dir;
         let mut config_files = Vec::new();
 
         // ~/.supergravity/plugins/*/.mcp.json
@@ -230,15 +644,10 @@ impl MCPClientManager {
             }
         }
 
-        // User MCP config files
-        for rel in [
-            ".supergravity/mcp_config.json",
-            ".mcp.json",
-        ] {
-            let p = home.join(rel);
-            if p.is_file() {
-                config_files.push(p);
-            }
+        // External user MCP config file (~/.mcp.json)
+        let ext_mcp = home.join(".mcp.json");
+        if ext_mcp.is_file() {
+            config_files.push(ext_mcp);
         }
 
         for path in config_files {
@@ -251,53 +660,22 @@ impl MCPClientManager {
 
                     if let Some(map) = mcp_servers {
                         for (name, def) in map {
-                            let id = format!("discovered::{}", name);
-                            let transport = if let Some(url) = def.get("url").and_then(|v| v.as_str()) {
-                                let headers = def.get("headers").and_then(|h| {
-                                    serde_json::from_value::<HashMap<String, String>>(h.clone()).ok()
-                                });
-                                MCPTransportConfig::SSE {
-                                    url: url.to_string(),
-                                    headers,
-                                }
-                            } else if let Some(cmd) = def.get("command").and_then(|v| v.as_str()) {
-                                let args = def
-                                    .get("args")
-                                    .and_then(|a| a.as_array())
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                let env = def.get("env").and_then(|e| {
-                                    serde_json::from_value::<HashMap<String, String>>(e.clone()).ok()
-                                });
-                                let cwd = def
-                                    .get("cwd")
-                                    .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string());
-                                MCPTransportConfig::Stdio {
-                                    command: cmd.to_string(),
-                                    args,
-                                    env,
-                                    cwd,
-                                }
-                            } else {
+                            let Some(mut server) = Self::parse_mcp_server_entry(name, def, false)
+                            else {
                                 continue;
                             };
-
-                            let server = MCPServer {
-                                id: id.clone(),
-                                name: name.clone(),
-                                transport,
-                                enabled: !def.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false),
-                                auto_start: false,
-                                status: MCPServerStatus::Disconnected,
-                                tools: vec![],
-                            };
+                            if removed_ids.contains(&server.id) {
+                                continue;
+                            }
+                            if disabled_ids.contains(&server.id) {
+                                server.enabled = false;
+                            }
                             let mut servers = self.servers.write().await;
-                            servers.entry(id).or_insert(server);
+                            let already_present = servers.contains_key(&server.id)
+                                || servers.values().any(|s| s.name == server.name);
+                            if !already_present {
+                                servers.insert(server.id.clone(), server);
+                            }
                         }
                     }
                 }
@@ -309,53 +687,12 @@ impl MCPClientManager {
         self.servers.read().await.values().cloned().collect()
     }
 
-    /// Re-scan AppConfig and MCP config files on disk (~/.supergravity/mcp_config.json,
-    /// ~/.mcp.json, ~/.supergravity/plugins/*/.mcp.json) without restarting the app.
+    /// Re-scan ~/.supergravity/mcp_config.json, legacy AppConfig, and external
+    /// MCP config files (~/.mcp.json, ~/.supergravity/plugins/*/.mcp.json)
+    /// without restarting the app.
     pub async fn reload_servers(self: &Arc<Self>) -> Result<Vec<MCPServer>> {
         let mcp_config = self.config.get_mcp_config().await;
-        for server_config in mcp_config.servers {
-            let id = server_config.id.clone();
-            // A live connection speaks the old transport; drop it before the
-            // definition changes so tool calls never hit a stale connection.
-            let stale_connection = {
-                let servers = self.servers.read().await;
-                matches!(
-                    servers.get(&id),
-                    Some(existing)
-                        if format!("{:?}", existing.transport) != format!("{:?}", server_config.transport)
-                            && !matches!(existing.status, MCPServerStatus::Disconnected)
-                )
-            };
-            if stale_connection {
-                let _ = self.disconnect_server(&id).await;
-            }
-
-            let mut servers = self.servers.write().await;
-            match servers.get_mut(&id) {
-                Some(existing) => {
-                    existing.name = server_config.name;
-                    existing.transport = server_config.transport;
-                    existing.enabled = server_config.enabled;
-                    existing.auto_start = server_config.auto_start;
-                }
-                None => {
-                    servers.insert(
-                        id,
-                        MCPServer {
-                            id: server_config.id,
-                            name: server_config.name,
-                            transport: server_config.transport,
-                            enabled: server_config.enabled,
-                            auto_start: server_config.auto_start,
-                            status: MCPServerStatus::Disconnected,
-                            tools: vec![],
-                        },
-                    );
-                }
-            }
-        }
-
-        self.discover_mcp_configs().await;
+        self.load_servers_from_disk(&mcp_config, true).await;
 
         let skip_auto = std::env::var("SUPERGRAVITY_OFFLINE_NO_DISCOVER")
             .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
@@ -414,15 +751,17 @@ impl MCPClientManager {
         };
 
         self.servers.write().await.insert(config.id.clone(), server.clone());
-        self.save_server_to_config(&server).await?;
+        self.upsert_server_in_user_config(&server).await?;
 
         Ok(server)
     }
 
     pub async fn remove_server(&self, id: &str) -> Result<()> {
-        let _ = self.disconnect_server(id).await;
+        let _ = self.disconnect_server_internal(id, false).await;
         self.servers.write().await.remove(id);
-        self.remove_server_from_config(id).await
+        self.remove_server_from_user_config(id).await?;
+        let _ = self.remove_server_from_config(id).await;
+        Ok(())
     }
 
     pub async fn connect_server(self: &Arc<Self>, id: &str) -> Result<MCPServer> {
@@ -433,6 +772,12 @@ impl MCPClientManager {
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("MCP server not found: {}", id))?
         };
+        if !server.enabled {
+            server.enabled = true;
+            if let Err(err) = self.persist_server_enabled_state(&server, true).await {
+                tracing::warn!(server_id = %id, %err, "Failed to persist MCP enabled state");
+            }
+        }
 
         server.status = MCPServerStatus::Connecting;
         self.servers.write().await.insert(id.to_string(), server.clone());
@@ -512,6 +857,10 @@ impl MCPClientManager {
     }
 
     pub async fn disconnect_server(&self, id: &str) -> Result<MCPServer> {
+        self.disconnect_server_internal(id, true).await
+    }
+
+    async fn disconnect_server_internal(&self, id: &str, persist_disabled: bool) -> Result<MCPServer> {
         if let Some(conn) = self.connections.write().await.remove(id) {
             match conn {
                 ActiveTransport::Stdio(stdio) => {
@@ -538,6 +887,12 @@ impl MCPClientManager {
 
         server.status = MCPServerStatus::Disconnected;
         server.tools = vec![];
+        if persist_disabled {
+            server.enabled = false;
+            if let Err(err) = self.persist_server_enabled_state(&server, false).await {
+                tracing::warn!(server_id = %id, %err, "Failed to persist MCP disabled state");
+            }
+        }
         self.servers.write().await.insert(id.to_string(), server.clone());
         Ok(server)
     }
@@ -1095,34 +1450,12 @@ impl MCPClientManager {
         out
     }
 
-    async fn save_server_to_config(&self, server: &MCPServer) -> Result<()> {
-        self.config
-            .update(|c| {
-                if let Some(idx) = c.mcp.servers.iter().position(|s| s.id == server.id) {
-                    c.mcp.servers[idx] = self.server_to_config(server);
-                } else {
-                    c.mcp.servers.push(self.server_to_config(server));
-                }
-            })
-            .await
-    }
-
     async fn remove_server_from_config(&self, id: &str) -> Result<()> {
         self.config
             .update(|c| {
                 c.mcp.servers.retain(|s| s.id != id);
             })
             .await
-    }
-
-    fn server_to_config(&self, server: &MCPServer) -> MCPServerConfig {
-        MCPServerConfig {
-            id: server.id.clone(),
-            name: server.name.clone(),
-            transport: server.transport.clone(),
-            enabled: server.enabled,
-            auto_start: server.auto_start,
-        }
     }
 }
 
@@ -1212,5 +1545,127 @@ mod tests {
         let entries: Vec<_> = std::env::split_paths(&path).collect();
         assert_eq!(entries.first(), Some(&PathBuf::from("/custom/bin")));
         assert!(entries.contains(&PathBuf::from("/opt/homebrew/bin")));
+    }
+
+    #[tokio::test]
+    async fn user_mcp_config_persists_across_restart_config_reset_and_disconnect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        tokio::fs::create_dir_all(&home).await.unwrap();
+
+        let cfg_path = tmp.path().join("config.toml");
+        let config = crate::config::ConfigManager::new_with_path(&cfg_path)
+            .await
+            .unwrap();
+        let mcp = MCPClientManager::new_with_home_offline(config.clone(), home.clone())
+            .await
+            .unwrap();
+
+        mcp.add_server(MCPServerConfig {
+            id: "mcp-chrome".to_string(),
+            name: "chrome-devtools".to_string(),
+            transport: MCPTransportConfig::Stdio {
+                command: "npx".to_string(),
+                args: vec!["-y".to_string(), "chrome-devtools-mcp@latest".to_string()],
+                env: None,
+                cwd: None,
+            },
+            enabled: true,
+            auto_start: true,
+        })
+        .await
+        .unwrap();
+
+        let user_json_path = home.join(".supergravity").join("mcp_config.json");
+        assert!(user_json_path.is_file(), "add_server must write ~/.supergravity/mcp_config.json");
+
+        // Even if config.toml is wiped/reset (or overwritten by a stale save),
+        // restarting MCPClientManager must still load the user's server intact.
+        config.set(crate::config::AppConfig::default()).await.unwrap();
+        let mcp_restarted = MCPClientManager::new_with_home_offline(config.clone(), home.clone())
+            .await
+            .unwrap();
+        let loaded = mcp_restarted
+            .get_server("mcp-chrome")
+            .await
+            .expect("server must survive restart and config.toml reset");
+        assert_eq!(loaded.name, "chrome-devtools");
+        assert!(loaded.enabled);
+        assert!(loaded.auto_start);
+
+        // Disconnecting persists disabled=true across the next restart.
+        mcp_restarted.disconnect_server("mcp-chrome").await.unwrap();
+        let mcp_after_disconnect = MCPClientManager::new_with_home_offline(config, home)
+            .await
+            .unwrap();
+        let disabled_server = mcp_after_disconnect.get_server("mcp-chrome").await.unwrap();
+        assert!(!disabled_server.enabled, "disconnect must persist disabled state");
+    }
+
+    #[tokio::test]
+    async fn removing_external_mcp_server_persists_and_legacy_config_migrates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        tokio::fs::create_dir_all(&home).await.unwrap();
+
+        // External ~/.mcp.json server
+        tokio::fs::write(
+            home.join(".mcp.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "mcpServers": {
+                    "ext-server": {
+                        "command": "echo",
+                        "args": ["hello"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        // Legacy server stored in config.toml
+        let cfg_path = tmp.path().join("config.toml");
+        let config = crate::config::ConfigManager::new_with_path(&cfg_path)
+            .await
+            .unwrap();
+        config
+            .update(|c| {
+                c.mcp.servers.push(MCPServerConfig {
+                    id: "legacy-1".to_string(),
+                    name: "legacy-jira".to_string(),
+                    transport: MCPTransportConfig::SSE {
+                        url: "http://127.0.0.1:9999/sse".to_string(),
+                        headers: None,
+                    },
+                    enabled: true,
+                    auto_start: true,
+                });
+            })
+            .await
+            .unwrap();
+
+        let mcp = MCPClientManager::new_with_home_offline(config.clone(), home.clone())
+            .await
+            .unwrap();
+        assert!(mcp.get_server("legacy-1").await.is_some());
+        assert!(mcp.get_server("discovered::ext-server").await.is_some());
+
+        // Remove external server, then clear config.toml and restart:
+        // external server must stay removed while migrated legacy server survives.
+        mcp.remove_server("discovered::ext-server").await.unwrap();
+        config.set(crate::config::AppConfig::default()).await.unwrap();
+
+        let mcp_restarted = MCPClientManager::new_with_home_offline(config, home)
+            .await
+            .unwrap();
+        assert!(
+            mcp_restarted.get_server("discovered::ext-server").await.is_none(),
+            "removed external server must stay removed across restart"
+        );
+        assert!(
+            mcp_restarted.get_server("legacy-1").await.is_some(),
+            "legacy config.toml server must survive after migrating to mcp_config.json"
+        );
     }
 }

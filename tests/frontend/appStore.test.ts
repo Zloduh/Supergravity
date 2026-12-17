@@ -393,4 +393,37 @@ describe('appStore', () => {
     assert.equal(afterRename?.name, 'Renamed');
     assert.equal(afterRename?.settings.require_command_approval, null);
   });
+
+  it('preserves backend-mutated config fields when saveConfig saves an unrelated partial update', async () => {
+    const backendConfig = structuredClone(DEFAULT_APP_CONFIG);
+    backendConfig.mcp.servers = [
+      {
+        id: 'mcp-chrome',
+        name: 'chrome-devtools',
+        transport: { type: 'stdio', command: 'npx', args: ['-y', 'chrome-devtools-mcp@latest'] },
+        enabled: true,
+        auto_start: true,
+      },
+    ];
+    backendConfig.agent.command_allowlist = ['git status'];
+
+    let writtenConfig: typeof DEFAULT_APP_CONFIG | null = null;
+    env.setHandler('get_config', () => structuredClone(backendConfig));
+    env.setHandler('set_config', (args) => {
+      writtenConfig = structuredClone(args.config);
+      return null;
+    });
+
+    // Frontend still holds stale DEFAULT_APP_CONFIG (empty mcp.servers & allowlist).
+    assert.equal(useAppStore.getState().config.mcp.servers.length, 0);
+    const saved = await useAppStore.getState().saveConfig({
+      ui: { theme: 'light' },
+    });
+
+    assert.equal(saved, true);
+    assert.equal(writtenConfig?.ui.theme, 'light');
+    assert.equal(writtenConfig?.mcp.servers.length, 1);
+    assert.equal(writtenConfig?.mcp.servers[0].id, 'mcp-chrome');
+    assert.deepEqual(writtenConfig?.agent.command_allowlist, ['git status']);
+  });
 });

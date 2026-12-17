@@ -824,7 +824,7 @@ export function SettingsModal() {
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <p className="text-xs text-gray-400">
-                  Discovered from ~/.supergravity/plugins/*/.mcp.json and ~/.supergravity/mcp_config.json.
+                  Saved to ~/.supergravity/mcp_config.json (persists across updates) and discovered from ~/.mcp.json and ~/.supergravity/plugins/*/.mcp.json.
                   {' '}Global auto-connect starts all enabled servers; per-server auto-start applies when it is off.
                 </p>
                 <button
