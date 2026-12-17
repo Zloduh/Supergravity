@@ -92,7 +92,8 @@ audit.
   duplicate `viewport_text` on fingerprint diffs, and mask superseded terminal
   tool observations older than the latest 5 frames in LLM requests while
   preserving full transcripts on disk.
-- Removed 10 unused npm/Rust dependencies and 4 unused Tauri plugins
+- Removed 10 unused npm/Rust dependencies (replacing unused `vite-plugin-tauri`
+  with direct `@tauri-apps/cli`) and 4 unused Tauri plugins
   (`tauri-plugin-fs`, `tauri-plugin-clipboard-manager`,
   `tauri-plugin-notification`, `tauri-plugin-positioner`) along with their
   unused WebView capabilities, reducing bundle size (~2.5 MiB smaller on macOS)
