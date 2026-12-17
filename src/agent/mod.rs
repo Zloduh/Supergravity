@@ -55,6 +55,108 @@ const RUN_COMMAND_MAX_OUTPUT_CHARS: usize = 30_000;
 const TERMINAL_OBSERVATION_WINDOW: usize = 5;
 const TERMINAL_OBSERVATION_MASK_MIN_CHARS: usize = 360;
 
+/// Number of most-recent verbose `SKILL.md` bodies kept verbatim in LLM
+/// context before older loaded skills are evicted to a 1-line stub.
+const SKILL_OBSERVATION_WINDOW: usize = 2;
+const SKILL_OBSERVATION_MASK_MIN_CHARS: usize = 400;
+
+/// Small-catalog pass-through ceiling for MCP tools: when total connected MCP
+/// tools are at or below this count, all schemas are attached directly.
+const MCP_FULL_LIST_THRESHOLD: usize = 12;
+/// Top-K request-matched MCP tools auto-injected when total MCP tools exceed
+/// `MCP_FULL_LIST_THRESHOLD`.
+const MCP_PROMPT_TOP_K: usize = 10;
+/// Maximum number of active MCP tool schemas attached per turn (LRU-bounded).
+const MAX_ACTIVE_MCP_TOOLS: usize = 15;
+/// Minimum BM25 score required for passive Turn-1 MCP auto-attachment
+/// (explicit `search_mcp_tools` calls keep full recall with `score > 0.0`).
+const PASSIVE_MCP_MIN_SCORE: f64 = 1.2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BuiltinToolPacks {
+    terminal: bool,
+    orchestration: bool,
+}
+
+fn is_terminal_pack_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_terminal"
+            | "wait_for_terminal_change"
+            | "terminal_selection"
+            | "get_terminal_screen"
+            | "highlight_terminal_region"
+            | "capture_terminal_image"
+            | "watch_terminal"
+            | "identify_terminal_app"
+            | "detect_terminal_mode"
+            | "extract_terminal_regions"
+            | "tui_registry_list"
+            | "tui_registry_add"
+            | "tui_registry_remove"
+            | "write_terminal"
+            | "terminal_selection_writeback"
+    )
+}
+
+fn is_orchestration_pack_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "invoke_subagent"
+            | "define_subagent"
+            | "send_message"
+            | "manage_subagents"
+            | "schedule"
+            | "swarm"
+    )
+}
+
+const TERMINAL_PACK_TRIGGERS: &[&str] = &[
+    "ansi", "btop", "copilot", "curses", "cursor", "decckm", "highlight", "htop", "k9s",
+    "keystroke", "keystrokes", "lazygit", "ncurses", "neovim", "nvim", "osc", "pane", "pty",
+    "screen", "selection", "snake", "terminal", "terminals", "tmux", "tui", "viewport", "vim",
+    "watch", "xterm",
+];
+
+const ORCHESTRATION_PACK_TRIGGERS: &[&str] = &[
+    "cron", "delegate", "delegation", "multiagent", "periodic", "recurring", "remind", "reminder",
+    "schedule", "scheduled", "subagent", "subagents", "swarm", "teamwork", "timer", "timers",
+    "worker", "workers",
+];
+
+fn resolve_builtin_packs(conv: &Conversation, has_terminal: bool) -> BuiltinToolPacks {
+    let Some(query) = latest_user_query(conv) else {
+        return BuiltinToolPacks {
+            terminal: true,
+            orchestration: true,
+        };
+    };
+    let tokens = crate::skills::retrieval::tokenize(query);
+
+    let used_terminal_tool = conv.messages.iter().any(|m| {
+        m.tool_name
+            .as_deref()
+            .is_some_and(|n| n == "open_terminal" || is_terminal_pack_tool(n))
+    });
+    let terminal_trigger = tokens
+        .iter()
+        .any(|t| TERMINAL_PACK_TRIGGERS.contains(&t.as_str()));
+
+    let used_orch_tool = conv.messages.iter().any(|m| {
+        m.tool_name
+            .as_deref()
+            .is_some_and(is_orchestration_pack_tool)
+    });
+    let orch_trigger = tokens
+        .iter()
+        .any(|t| ORCHESTRATION_PACK_TRIGGERS.contains(&t.as_str()));
+
+    BuiltinToolPacks {
+        terminal: has_terminal || used_terminal_tool || terminal_trigger,
+        orchestration: !conv.subagents.is_empty() || used_orch_tool || orch_trigger,
+    }
+}
+
 fn is_terminal_observation_tool(name: &str) -> bool {
     matches!(
         name,
@@ -112,23 +214,133 @@ fn summarize_masked_terminal_observation(tool_name: &str, content: &str) -> Stri
     )
 }
 
-/// Produce per-message LLM content with stale terminal observations older than
-/// `keep_recent` masked to a 1-line stub. Leaves persisted conversation history untouched.
+fn extract_frontmatter_skill_name(content: &str) -> Option<String> {
+    let trimmed = content.trim_start_matches('\u{feff}');
+    let rest = trimmed
+        .strip_prefix("---\n")
+        .or_else(|| trimmed.strip_prefix("---\r\n"))?;
+    let mut name: Option<String> = None;
+    let mut has_description = false;
+    for line in rest.lines() {
+        let t = line.trim();
+        if t == "---" {
+            break;
+        }
+        if let Some(val) = t.strip_prefix("name:") {
+            let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+            if !cleaned.is_empty() {
+                name = Some(cleaned.to_string());
+            }
+        } else if t.starts_with("description:") {
+            has_description = true;
+        }
+    }
+    if has_description {
+        name
+    } else {
+        None
+    }
+}
+
+fn skill_read_label(content: &str, path_hint: Option<&str>) -> Option<String> {
+    if let Some(path) = path_hint {
+        let normalized = path.replace('\\', "/");
+        let file_name = normalized.rsplit('/').next().unwrap_or("");
+        if !file_name.eq_ignore_ascii_case("SKILL.md") {
+            return None;
+        }
+        if let Some(fm_name) = extract_frontmatter_skill_name(content) {
+            return Some(fm_name);
+        }
+        let parent = normalized
+            .rsplit('/')
+            .nth(1)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("SKILL.md");
+        return Some(parent.to_string());
+    }
+    extract_frontmatter_skill_name(content)
+}
+
+fn collect_read_file_paths(messages: &[ConversationMessage]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for msg in messages {
+        let Some(calls) = msg.tool_calls.as_ref() else {
+            continue;
+        };
+        for tc in calls {
+            let Some(id) = tc.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let func = tc.get("function");
+            let name = func
+                .and_then(|f| f.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if name != "read_file" {
+                continue;
+            }
+            let args_str = func
+                .and_then(|f| f.get("arguments"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if let Ok(args) = serde_json::from_str::<serde_json::Value>(args_str) {
+                if let Some(path) = args
+                    .get("Path")
+                    .or_else(|| args.get("path"))
+                    .and_then(|v| v.as_str())
+                {
+                    map.insert(id.to_string(), path.to_string());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn summarize_evicted_skill_observation(skill_name: &str, content: &str) -> String {
+    format!(
+        "[older skill body evicted from active context: skill={skill_name}, {} chars omitted — re-read SKILL.md if still needed]",
+        content.len()
+    )
+}
+
+/// Produce per-message LLM content with:
+/// 1. Stale terminal observations older than `keep_recent` masked to a 1-line stub.
+/// 2. Stale `SKILL.md` `read_file` bodies older than `SKILL_OBSERVATION_WINDOW` evicted to a 1-line stub.
+/// Leaves persisted conversation history untouched.
 fn masked_contents_for_llm<'a>(
     messages: &'a [ConversationMessage],
     keep_recent: usize,
 ) -> Vec<std::borrow::Cow<'a, str>> {
-    let mut keep_indices = std::collections::HashSet::new();
-    let mut seen = 0usize;
+    let read_paths = collect_read_file_paths(messages);
+    let mut keep_terminal_indices = std::collections::HashSet::new();
+    let mut keep_skill_indices = std::collections::HashSet::new();
+    let mut skill_labels: HashMap<usize, String> = HashMap::new();
+    let mut seen_terminal = 0usize;
+    let mut seen_skills = 0usize;
+
     for (idx, m) in messages.iter().enumerate().rev() {
-        if m.role == "tool"
-            && m.tool_name
+        if m.role != "tool" {
+            continue;
+        }
+        let tool_name = m.tool_name.as_deref();
+        if tool_name.is_some_and(is_terminal_observation_tool) {
+            if seen_terminal < keep_recent {
+                keep_terminal_indices.insert(idx);
+                seen_terminal += 1;
+            }
+        } else if tool_name == Some("read_file") {
+            let path_hint = m
+                .tool_call_id
                 .as_deref()
-                .is_some_and(is_terminal_observation_tool)
-        {
-            if seen < keep_recent {
-                keep_indices.insert(idx);
-                seen += 1;
+                .and_then(|id| read_paths.get(id).map(String::as_str));
+            if let Some(label) = skill_read_label(&m.content, path_hint) {
+                skill_labels.insert(idx, label);
+                if seen_skills < SKILL_OBSERVATION_WINDOW {
+                    keep_skill_indices.insert(idx);
+                    seen_skills += 1;
+                }
             }
         }
     }
@@ -137,7 +349,7 @@ fn masked_contents_for_llm<'a>(
         .enumerate()
         .map(|(idx, m)| {
             if m.role == "tool"
-                && !keep_indices.contains(&idx)
+                && !keep_terminal_indices.contains(&idx)
                 && m.content.len() > TERMINAL_OBSERVATION_MASK_MIN_CHARS
             {
                 if let Some(tool_name) = m
@@ -151,9 +363,32 @@ fn masked_contents_for_llm<'a>(
                     ));
                 }
             }
+            if m.role == "tool"
+                && !keep_skill_indices.contains(&idx)
+                && m.content.len() > SKILL_OBSERVATION_MASK_MIN_CHARS
+            {
+                if let Some(skill_name) = skill_labels.get(&idx) {
+                    return std::borrow::Cow::Owned(summarize_evicted_skill_observation(
+                        skill_name,
+                        &m.content,
+                    ));
+                }
+            }
             std::borrow::Cow::Borrowed(m.content.as_str())
         })
         .collect()
+}
+
+fn latest_user_query(conv: &Conversation) -> Option<&str> {
+    conv.messages
+        .iter()
+        .rev()
+        .find(|m| {
+            m.role == "user"
+                && !m.content.trim().is_empty()
+                && !m.content.trim_start().starts_with("[System:")
+        })
+        .map(|m| m.content.as_str())
 }
 
 /// Shortest prefix of `s` that is at most `max_bytes` long and ends on a
@@ -478,6 +713,10 @@ struct AgentEngineInner {
     pending_approvals: Arc<Mutex<HashMap<String, PendingApprovalEntry>>>,
     steering_queues: Arc<Mutex<HashMap<String, Vec<ConversationMessage>>>>,
     steering_notifiers: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
+    /// Per-conversation LRU list of dynamically activated MCP tool keys
+    /// (`mcp__<server>__<tool>`), most-recently-used first, bounded by
+    /// `MAX_ACTIVE_MCP_TOOLS`.
+    active_mcp_tools: Arc<Mutex<HashMap<String, Vec<String>>>>,
     subagent_defs: Arc<RwLock<HashMap<String, SubagentDefinition>>>,
     subagents: Arc<RwLock<HashMap<String, SubagentInfo>>>,
     config: Arc<ConfigManager>,
@@ -541,6 +780,7 @@ impl AgentEngine {
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
             steering_queues: Arc::new(Mutex::new(HashMap::new())),
             steering_notifiers: Arc::new(Mutex::new(HashMap::new())),
+            active_mcp_tools: Arc::new(Mutex::new(HashMap::new())),
             subagent_defs: Arc::new(RwLock::new(default_defs)),
             subagents: Arc::new(RwLock::new(HashMap::new())),
             config,
@@ -1033,6 +1273,11 @@ impl AgentEngine {
 
     pub async fn delete_conversation(&self, conversation_id: &str) -> Result<()> {
         self.inner.conversations.write().await.remove(conversation_id);
+        self.inner
+            .active_mcp_tools
+            .lock()
+            .await
+            .remove(conversation_id);
         let dir = AgentEngineInner::brain_dir(conversation_id);
         if dir.exists() {
             let _ = tokio::fs::remove_dir_all(dir).await;
@@ -1828,8 +2073,30 @@ impl AgentEngineInner {
         }
     }
 
+    async fn conversation_has_terminal(&self, conversation_id: &str) -> bool {
+        self.terminal_manager
+            .list_terminals()
+            .await
+            .iter()
+            .any(|t| {
+                t.conversation_id.as_deref() == Some(conversation_id)
+                    || t.conversation_id.is_none()
+            })
+    }
+
     async fn build_system_prompt(&self, conv: &Conversation, extra: Option<&str>) -> String {
-        let skills_block = self.skill_manager.build_skills_prompt_block().await;
+        let query = latest_user_query(conv);
+        let has_terminal = self.conversation_has_terminal(&conv.id).await;
+        let packs = resolve_builtin_packs(conv, has_terminal);
+        let extra_hints: Vec<&str> = if packs.terminal {
+            vec!["terminal tui"]
+        } else {
+            vec![]
+        };
+        let skills_block = self
+            .skill_manager
+            .build_skills_prompt_block_for_query(query, &extra_hints)
+            .await;
         let rules_block = self
             .skill_manager
             .load_rules(conv.workspace_path.as_deref())
@@ -1846,22 +2113,28 @@ impl AgentEngineInner {
             Execution & Verification Rules:\n\
             1. Artifacts vs Workspace: Write artifacts (plan.md, task.md, walkthrough.md, reports) inside Artifact & Brain Directory, and write project source code/tests inside Active Workspace.\n\
             2. Plan-driven work: If a plan.md or task.md exists (or you create one), execute ONE stage/task at a time in order. After completing and verifying each stage, immediately update plan.md and task.md (mark completed items [x] and note status) with edit_file before starting the next stage.\n\
-            3. Mandatory User, Project & Rule Instructions: If a <user_instructions> section appears below, you MUST ALWAYS obey every instruction in it without exception (Conversation > Project > Global). If a task matches an available skill, read its SKILL.md with read_file before acting.\n\
+            3. Mandatory User, Project & Rule Instructions: If a <user_instructions> section appears below, you MUST ALWAYS obey every instruction in it without exception (Conversation > Project > Global). If a task matches an available skill, read its SKILL.md with read_file before acting. If you need a specialized skill or MCP tool not currently listed, call search_skills or search_mcp_tools to discover and activate it on demand.\n\
             4. Honesty & Verification: Only report file paths, symbol names, and test/command results you directly observed in tool output after your final edit.\n",
         );
-        prompt.push_str(
-            "\nInteractive terminals:\n\
-            When terminal output is needed, use read_terminal to consume the PTY output incrementally. \
-            When the current TUI screen is needed, use get_terminal_screen to inspect the live xterm active buffer, terminal modes, human_idle_ms, and OSC 133 shell_state (pass SinceFingerprint for compact row diffs or IncludeRowNumbers=true for indexed rows). \
-            When visual layout, color emphasis, or charts matter, call capture_terminal_image to render the live xterm viewport to a PNG image file. \
-            To point the user at specific lines or columns during co-op debugging (even in Watch read-only mode), call highlight_terminal_region. \
-            To react to the screen changing instead of polling it, call wait_for_terminal_change (set IncludeScreen=true to receive the updated screen in the same call). \
-            To wait at zero token cost for a long command to finish (OSC 133 exit code) or a persistent output/screen pattern to appear, call watch_terminal (do NOT use watch_terminal in tight interactive loops or for transient sub-second counters — use write_terminal with paced Wait:<ms> steps inside Keys and WaitForChangeMs + IncludeScreen=true instead). \
-            When asked about text the user highlighted, use terminal_selection to retrieve the current selection for the intended terminal. \
-            If asked to revise that excerpt, terminal_selection_writeback stages the result in the unsent composer only; it never types into a PTY or sends the message. \
-            Use write_terminal to send input to a TUI: prefer Keys (e.g. [\"Up\", \"Enter\", \"Ctrl+c\"]) over raw arrow escape codes so DECCKM/application-cursor mode is handled automatically, pass ExpectBuffer=\"alternate\" when driving a full-screen TUI so keys cannot leak into a shell if the TUI exits, and set WaitForChangeMs + IncludeScreen=true to send input and observe the updated screen in one call. Respect terminal Co-op modes (Watch blocks writes, Co-pilot asks user approval, Drive yields with human_took_control if the user types). Keep open_terminal for opening terminals or launching shell commands. \
-            These tools read terminal state internally; do not substitute screenshots or source-file/log searches for live terminal output.\n",
-        );
+        if packs.terminal {
+            prompt.push_str(
+                "\nInteractive terminals:\n\
+                When terminal output is needed, use read_terminal to consume the PTY output incrementally. \
+                When the current TUI screen is needed, use get_terminal_screen to inspect the live xterm active buffer, terminal modes, human_idle_ms, and OSC 133 shell_state (pass SinceFingerprint for compact row diffs or IncludeRowNumbers=true for indexed rows). \
+                When visual layout, color emphasis, or charts matter, call capture_terminal_image to render the live xterm viewport to a PNG image file. \
+                To point the user at specific lines or columns during co-op debugging (even in Watch read-only mode), call highlight_terminal_region. \
+                To react to the screen changing instead of polling it, call wait_for_terminal_change (set IncludeScreen=true to receive the updated screen in the same call). \
+                To wait at zero token cost for a long command to finish (OSC 133 exit code) or a persistent output/screen pattern to appear, call watch_terminal (do NOT use watch_terminal in tight interactive loops or for transient sub-second counters — use write_terminal with paced Wait:<ms> steps inside Keys and WaitForChangeMs + IncludeScreen=true instead). \
+                When asked about text the user highlighted, use terminal_selection to retrieve the current selection for the intended terminal. \
+                If asked to revise that excerpt, terminal_selection_writeback stages the result in the unsent composer only; it never types into a PTY or sends the message. \
+                Use write_terminal to send input to a TUI: prefer Keys (e.g. [\"Up\", \"Enter\", \"Ctrl+c\"]) over raw arrow escape codes so DECCKM/application-cursor mode is handled automatically, pass ExpectBuffer=\"alternate\" when driving a full-screen TUI so keys cannot leak into a shell if the TUI exits, and set WaitForChangeMs + IncludeScreen=true to send input and observe the updated screen in one call. Respect terminal Co-op modes (Watch blocks writes, Co-pilot asks user approval, Drive yields with human_took_control if the user types). Keep open_terminal for opening terminals or launching shell commands. \
+                These tools read terminal state internally; do not substitute screenshots or source-file/log searches for live terminal output.\n",
+            );
+        } else {
+            prompt.push_str(
+                "\nInteractive terminals: Call open_terminal to launch an interactive PTY/TUI session; full terminal inspection, screen-diff, watch, and TUI co-op tools activate automatically once a terminal is open or requested.\n",
+            );
+        }
         prompt.push_str(&format!("\nActive Workspace: {}\n", ws));
         prompt.push_str(&format!("Artifact & Brain Directory: {}\n", brain.to_string_lossy()));
 
@@ -1928,7 +2201,11 @@ impl AgentEngineInner {
             prompt.push_str("\n\n");
             prompt.push_str(&skills_block);
         }
-        prompt.push_str(&self.build_tool_inventory_block().await);
+        if query.is_none() {
+            prompt.push_str(&self.build_tool_inventory_block().await);
+        } else {
+            prompt.push_str(&self.build_compact_tool_inventory_block(packs).await);
+        }
 
         // Include acceptance criteria in the system prompt so they persist across compaction
         if !conv.acceptance_criteria.is_empty() {
@@ -2042,8 +2319,46 @@ impl AgentEngineInner {
                 out.push_str(&format!("- {name}\n"));
             }
         }
-        out.push_str("\nMCP tools, when present, are named mcp__<server>__<tool>.\n");
+        out.push_str("\nMCP tools, when present, are named mcp__<server>__<tool>. When many MCP tools are configured, only the top request-matched and activated tools are attached; call search_mcp_tools to discover and activate additional ones.\n");
         out.push_str("</tool_inventory>");
+        out
+    }
+
+    async fn build_compact_tool_inventory_block(&self, packs: BuiltinToolPacks) -> String {
+        let mut read_only = self.build_tool_definitions(false, false).await;
+        let mut write_tools = self.build_tool_definitions(true, false).await;
+        Self::filter_builtin_tools_for_packs(&mut read_only, packs);
+        Self::filter_builtin_tools_for_packs(&mut write_tools, packs);
+        let read_only_names: Vec<String> = read_only
+            .iter()
+            .map(|t| t.function.name.clone())
+            .collect();
+        let write_only_names: Vec<String> = write_tools
+            .iter()
+            .map(|t| t.function.name.clone())
+            .filter(|name| !read_only_names.contains(name))
+            .collect();
+
+        let mut out = format!(
+            "\n\n<tool_inventory>\nActive built-in tools: {}{}",
+            read_only_names.join(", "),
+            if write_only_names.is_empty() {
+                String::new()
+            } else {
+                format!("; write-enabled: {}", write_only_names.join(", "))
+            }
+        );
+        let mut deferred = Vec::new();
+        if !packs.terminal {
+            deferred.push("Terminal/TUI co-op tools (auto-activate when a terminal opens or is requested)");
+        }
+        if !packs.orchestration {
+            deferred.push("Subagent/Swarm/Schedule tools (auto-activate on delegation or scheduling requests)");
+        }
+        if !deferred.is_empty() {
+            out.push_str(&format!("\nOn-demand built-in packs: {}.", deferred.join("; ")));
+        }
+        out.push_str("\nMCP tools use mcp__<server>__<tool>; call search_mcp_tools to discover and activate additional ones.\n</tool_inventory>");
         out
     }
 
@@ -2345,6 +2660,31 @@ impl AgentEngineInner {
                     "required": ["questions"]
                 }),
             ),
+            Self::tool_def(
+                "search_skills",
+                "Search installed skills by keyword or task description and return matching skill names, descriptions, and SKILL.md paths so you can load the right one with read_file.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "Query": { "type": "string", "description": "Keywords or task description to match against installed skills." },
+                        "Limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 6, "description": "Maximum number of matching skills to return." }
+                    },
+                    "required": ["Query"]
+                }),
+            ),
+            Self::tool_def(
+                "search_mcp_tools",
+                "Search connected MCP server tools by keyword, server ID, or capability and dynamically activate the top matches into your active tool list for subsequent turns.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "Query": { "type": "string", "description": "Keywords or capability description to match against connected MCP tools." },
+                        "Server": { "type": "string", "description": "Optional MCP server ID or name filter." },
+                        "Limit": { "type": "integer", "minimum": 1, "maximum": 10, "default": 8, "description": "Maximum number of matching MCP tools to return and activate." }
+                    },
+                    "required": ["Query"]
+                }),
+            ),
         ];
 
         if enable_write {
@@ -2607,6 +2947,253 @@ impl AgentEngineInner {
                 parameters,
             },
         }
+    }
+
+    fn mcp_tool_key(tool: &crate::mcp::MCPTool) -> String {
+        format!("mcp__{}__{}", tool.server_id, tool.name)
+    }
+
+    fn mcp_tool_parameter_names(tool: &crate::mcp::MCPTool) -> Vec<String> {
+        let mut names: Vec<String> = tool
+            .input_schema
+            .get("properties")
+            .and_then(|p| p.as_object())
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    fn rank_mcp_tools(
+        all_tools: &[crate::mcp::MCPTool],
+        query: &str,
+        server_filter: Option<&str>,
+        limit: usize,
+    ) -> Vec<(usize, f64)> {
+        if all_tools.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let filter_norm = server_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase());
+        let candidates: Vec<(usize, &crate::mcp::MCPTool)> = all_tools
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                let Some(ref sf) = filter_norm else {
+                    return true;
+                };
+                let sid = t.server_id.to_lowercase();
+                sid == *sf || sid.contains(sf.as_str())
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        if query.trim().is_empty() {
+            return if filter_norm.is_some() {
+                candidates
+                    .into_iter()
+                    .take(limit)
+                    .map(|(idx, _)| (idx, 1.0))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        }
+        let tag_strings: Vec<String> = candidates
+            .iter()
+            .map(|(_, tool)| {
+                let params = Self::mcp_tool_parameter_names(tool).join(" ");
+                format!(
+                    "{} mcp__{}__{} {}",
+                    tool.server_id, tool.server_id, tool.name, params
+                )
+            })
+            .collect();
+        let docs: Vec<crate::skills::retrieval::RetrievalDoc<'_>> = candidates
+            .iter()
+            .zip(tag_strings.iter())
+            .map(|((_, tool), tags)| crate::skills::retrieval::RetrievalDoc {
+                title: tool.name.as_str(),
+                tags: tags.as_str(),
+                body: tool.description.as_str(),
+            })
+            .collect();
+        crate::skills::retrieval::rank_documents(query, &docs, limit)
+            .into_iter()
+            .map(|m| (candidates[m.index].0, m.score))
+            .collect()
+    }
+
+    /// Select the MCP tools to attach for this turn:
+    /// - Small catalogs (`<= MCP_FULL_LIST_THRESHOLD`): attach all tools directly.
+    /// - Large catalogs (`> MCP_FULL_LIST_THRESHOLD`): combine recently activated
+    ///   tools (LRU, guaranteed up to 8 hot slots so explicit `search_mcp_tools`
+    ///   activations stay available) + top request-matched tools (up to
+    ///   `MCP_PROMPT_TOP_K`), bounded at `MAX_ACTIVE_MCP_TOOLS` and sorted
+    ///   deterministically for KV-cache prefix stability.
+    fn select_mcp_tools_for_request<'a>(
+        all_tools: &'a [crate::mcp::MCPTool],
+        query: Option<&str>,
+        active_lru: &[String],
+    ) -> Vec<&'a crate::mcp::MCPTool> {
+        if all_tools.len() <= MCP_FULL_LIST_THRESHOLD {
+            let mut out: Vec<&'a crate::mcp::MCPTool> = all_tools.iter().collect();
+            out.sort_by(|a, b| (&a.server_id, &a.name).cmp(&(&b.server_id, &b.name)));
+            return out;
+        }
+        let trimmed_query = query.map(str::trim).filter(|s| !s.is_empty());
+        if trimmed_query.is_none() && active_lru.is_empty() {
+            let mut out: Vec<&'a crate::mcp::MCPTool> = all_tools.iter().collect();
+            out.sort_by(|a, b| (&a.server_id, &a.name).cmp(&(&b.server_id, &b.name)));
+            return out;
+        }
+
+        let key_to_idx: HashMap<String, usize> = all_tools
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| (Self::mcp_tool_key(t), idx))
+            .collect();
+
+        let mut selected_indices: Vec<usize> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+
+        // 1. Reserve up to 8 hot LRU slots so explicitly discovered/recent MCP tools
+        //    are never crowded out on the immediate next turn.
+        const GUARANTEED_HOT_LRU_SLOTS: usize = 8;
+        for key in active_lru.iter().take(GUARANTEED_HOT_LRU_SLOTS) {
+            if let Some(&idx) = key_to_idx.get(key) {
+                if seen.insert(idx) {
+                    selected_indices.push(idx);
+                }
+            }
+        }
+
+        // 2. Add top request-matched MCP tools up to MCP_PROMPT_TOP_K (respecting MAX_ACTIVE_MCP_TOOLS).
+        //    Strip generic conversational/CRUD words and enforce a passive score floor so
+        //    unrelated prompts (e.g. "list sections of my base prompt") do not pull in
+        //    false-positive MCP schemas.
+        if let Some(q) = trimmed_query {
+            let passive_query = crate::skills::retrieval::filter_passive_query(q);
+            if !passive_query.is_empty() {
+                for (idx, score) in Self::rank_mcp_tools(all_tools, &passive_query, None, MCP_PROMPT_TOP_K) {
+                    if score < PASSIVE_MCP_MIN_SCORE {
+                        continue;
+                    }
+                    if selected_indices.len() >= MAX_ACTIVE_MCP_TOOLS {
+                        break;
+                    }
+                    if seen.insert(idx) {
+                        selected_indices.push(idx);
+                    }
+                }
+            }
+        }
+
+        // 3. Fill any remaining slots up to MAX_ACTIVE_MCP_TOOLS from remaining LRU entries.
+        for key in active_lru.iter().skip(GUARANTEED_HOT_LRU_SLOTS) {
+            if selected_indices.len() >= MAX_ACTIVE_MCP_TOOLS {
+                break;
+            }
+            if let Some(&idx) = key_to_idx.get(key) {
+                if seen.insert(idx) {
+                    selected_indices.push(idx);
+                }
+            }
+        }
+
+        let mut out: Vec<&'a crate::mcp::MCPTool> = selected_indices
+            .into_iter()
+            .map(|idx| &all_tools[idx])
+            .collect();
+        // Deterministic ordering preserves prompt-prefix KV-cache reuse across turns.
+        out.sort_by(|a, b| (&a.server_id, &a.name).cmp(&(&b.server_id, &b.name)));
+        out
+    }
+
+    async fn touch_active_mcp_tools(&self, conversation_id: &str, keys: &[String]) -> usize {
+        if keys.is_empty() {
+            return self
+                .active_mcp_tools
+                .lock()
+                .await
+                .get(conversation_id)
+                .map_or(0, Vec::len);
+        }
+        let mut guard = self.active_mcp_tools.lock().await;
+        let entry = guard.entry(conversation_id.to_string()).or_default();
+        // Insert new keys at front in order (most recently activated first).
+        let mut next: Vec<String> = Vec::with_capacity(MAX_ACTIVE_MCP_TOOLS);
+        for key in keys {
+            if !next.contains(key) {
+                next.push(key.clone());
+            }
+        }
+        for existing in entry.iter() {
+            if next.len() >= MAX_ACTIVE_MCP_TOOLS {
+                break;
+            }
+            if !next.contains(existing) {
+                next.push(existing.clone());
+            }
+        }
+        next.truncate(MAX_ACTIVE_MCP_TOOLS);
+        let len = next.len();
+        *entry = next;
+        len
+    }
+
+    fn filter_builtin_tools_for_packs(tools: &mut Vec<ToolDefinition>, packs: BuiltinToolPacks) {
+        tools.retain(|tool| {
+            let name = tool.function.name.as_str();
+            if !packs.terminal && is_terminal_pack_tool(name) {
+                return false;
+            }
+            if !packs.orchestration && is_orchestration_pack_tool(name) {
+                return false;
+            }
+            true
+        });
+    }
+
+    async fn build_tool_definitions_for_request(
+        &self,
+        enable_write: bool,
+        enable_mcp: bool,
+        conversation: &Conversation,
+    ) -> (Vec<ToolDefinition>, usize, usize) {
+        let mut tools = self.build_tool_definitions(enable_write, false).await;
+        let has_terminal = self.conversation_has_terminal(&conversation.id).await;
+        let packs = resolve_builtin_packs(conversation, has_terminal);
+        Self::filter_builtin_tools_for_packs(&mut tools, packs);
+        if !enable_mcp {
+            return (tools, 0, 0);
+        }
+        let all_mcp = self.mcp_client.list_tools(None).await;
+        let total_mcp = all_mcp.len();
+        if total_mcp == 0 {
+            return (tools, 0, 0);
+        }
+        let query = latest_user_query(conversation);
+        let active_lru = self
+            .active_mcp_tools
+            .lock()
+            .await
+            .get(&conversation.id)
+            .cloned()
+            .unwrap_or_default();
+        let selected = Self::select_mcp_tools_for_request(&all_mcp, query, &active_lru);
+        let attached_mcp = selected.len();
+        for mt in selected {
+            tools.push(Self::tool_def(
+                &Self::mcp_tool_key(mt),
+                &mt.description,
+                mt.input_schema.clone(),
+            ));
+        }
+        (tools, attached_mcp, total_mcp)
     }
 
     async fn steering_notifier(&self, conversation_id: &str) -> Arc<tokio::sync::Notify> {
@@ -2959,12 +3546,14 @@ impl AgentEngineInner {
 
         let agent_config = self.config.get_agent_config().await;
         let llm_config = self.config.get_llm_config().await;
+        let (mut tool_defs, mut attached_mcp, mut total_mcp) = self
+            .build_tool_definitions_for_request(enable_write, enable_mcp, &conversation)
+            .await;
         let mut sys_prompt = self
             .build_system_prompt(&conversation, system_prompt_extra.as_deref())
             .await;
-        self.append_mcp_availability_prompt(&mut sys_prompt, enable_mcp)
+        self.append_mcp_availability_prompt(&mut sys_prompt, enable_mcp, attached_mcp, total_mcp)
             .await;
-        let tool_defs = self.build_tool_definitions(enable_write, enable_mcp).await;
         let effective_provider_id = provider_id.or_else(|| conversation.provider_id.clone());
         let mut edits_since_plan_update: usize = 0;
         let mut empty_response_retries: u32 = 0;
@@ -3001,10 +3590,16 @@ impl AgentEngineInner {
                     true,
                 )
                 .await;
+            let (refreshed_tools, refreshed_attached, refreshed_total) = self
+                .build_tool_definitions_for_request(enable_write, enable_mcp, &conversation)
+                .await;
+            tool_defs = refreshed_tools;
+            attached_mcp = refreshed_attached;
+            total_mcp = refreshed_total;
             sys_prompt = self
                 .build_system_prompt(&conversation, system_prompt_extra.as_deref())
                 .await;
-            self.append_mcp_availability_prompt(&mut sys_prompt, enable_mcp)
+            self.append_mcp_availability_prompt(&mut sys_prompt, enable_mcp, attached_mcp, total_mcp)
                 .await;
             let after_tokens =
                 Self::estimate_prompt_tokens(&sys_prompt, &tool_defs, &conversation.messages);
@@ -3032,6 +3627,24 @@ impl AgentEngineInner {
                     .insert(conversation_id.clone(), conversation.clone());
                 let _ = self.persist_conversation(&conversation).await;
                 self.emit_conversation(&conversation).await;
+
+                // Re-match skills and MCP tools against the follow-up prompt.
+                let (refreshed_tools, refreshed_attached, refreshed_total) = self
+                    .build_tool_definitions_for_request(enable_write, enable_mcp, &conversation)
+                    .await;
+                tool_defs = refreshed_tools;
+                attached_mcp = refreshed_attached;
+                total_mcp = refreshed_total;
+                sys_prompt = self
+                    .build_system_prompt(&conversation, system_prompt_extra.as_deref())
+                    .await;
+                self.append_mcp_availability_prompt(
+                    &mut sys_prompt,
+                    enable_mcp,
+                    attached_mcp,
+                    total_mcp,
+                )
+                .await;
             } else {
                 // Compact and stop: record confirmation in `archived_messages` so it renders
                 // in the chat transcript while leaving `conversation.messages` empty for a
@@ -3089,7 +3702,7 @@ impl AgentEngineInner {
         let mut iteration_limit: u32 = effective_max_iterations;
         while iteration < iteration_limit {
             // Pick up any mid-turn steering messages before building the next LLM request.
-            let _ = self
+            if self
                 .drain_steering_messages(
                     &conversation_id,
                     &mut conversation,
@@ -3097,7 +3710,25 @@ impl AgentEngineInner {
                     &mut iteration_limit,
                     effective_max_iterations,
                 )
+                .await
+            {
+                let (refreshed_tools, refreshed_attached, refreshed_total) = self
+                    .build_tool_definitions_for_request(enable_write, enable_mcp, &conversation)
+                    .await;
+                tool_defs = refreshed_tools;
+                attached_mcp = refreshed_attached;
+                total_mcp = refreshed_total;
+                sys_prompt = self
+                    .build_system_prompt(&conversation, system_prompt_extra.as_deref())
+                    .await;
+                self.append_mcp_availability_prompt(
+                    &mut sys_prompt,
+                    enable_mcp,
+                    attached_mcp,
+                    total_mcp,
+                )
                 .await;
+            }
 
             // Check cancellation (both cooperative token and task status)
             if cancel_token.is_cancelled()
@@ -3210,8 +3841,13 @@ impl AgentEngineInner {
                 sys_prompt = self
                     .build_system_prompt(&conversation, system_prompt_extra.as_deref())
                     .await;
-                self.append_mcp_availability_prompt(&mut sys_prompt, enable_mcp)
-                    .await;
+                self.append_mcp_availability_prompt(
+                    &mut sys_prompt,
+                    enable_mcp,
+                    attached_mcp,
+                    total_mcp,
+                )
+                .await;
                 self.conversations
                     .write()
                     .await
@@ -3587,6 +4223,22 @@ impl AgentEngineInner {
                     )
                     .await
                 {
+                    let (refreshed_tools, refreshed_attached, refreshed_total) = self
+                        .build_tool_definitions_for_request(enable_write, enable_mcp, &conversation)
+                        .await;
+                    tool_defs = refreshed_tools;
+                    attached_mcp = refreshed_attached;
+                    total_mcp = refreshed_total;
+                    sys_prompt = self
+                        .build_system_prompt(&conversation, system_prompt_extra.as_deref())
+                        .await;
+                    self.append_mcp_availability_prompt(
+                        &mut sys_prompt,
+                        enable_mcp,
+                        attached_mcp,
+                        total_mcp,
+                    )
+                    .await;
                     iteration += 1;
                     continue;
                 }
@@ -3627,6 +4279,7 @@ impl AgentEngineInner {
             // Execute each tool call, checking the runtime stop gate before
             // every single queued call so a mid-batch cancel halts immediately.
             let tool_timeout = std::time::Duration::from_secs(agent_config.tool_timeout_seconds.max(1));
+            let mut refresh_dynamic_surface = false;
             for tc in tool_calls {
                 if cancel_token.is_cancelled()
                     || self
@@ -3637,6 +4290,13 @@ impl AgentEngineInner {
                         .is_some_and(|t| t.status == AgentTaskStatus::Cancelled)
                 {
                     return Ok("Cancelled".to_string());
+                }
+                if tc.function.name == "search_mcp_tools"
+                    || tc.function.name == "open_terminal"
+                    || is_terminal_pack_tool(&tc.function.name)
+                    || is_orchestration_pack_tool(&tc.function.name)
+                {
+                    refresh_dynamic_surface = true;
                 }
                 let parsed_args = serde_json::from_str::<serde_json::Value>(&tc.function.arguments);
                 let result_str = match parsed_args {
@@ -3668,7 +4328,10 @@ impl AgentEngineInner {
                                     tc.function.name
                                 );
                             }
-                            if !enable_mcp && tc.function.name.starts_with("mcp__") {
+                            if !enable_mcp
+                                && (tc.function.name.starts_with("mcp__")
+                                    || tc.function.name == "search_mcp_tools")
+                            {
                                 return format!(
                                     "Error: tool '{}' is disabled for this subagent (no MCP access).",
                                     tc.function.name
@@ -3765,6 +4428,24 @@ impl AgentEngineInner {
                     .insert(conversation_id.clone(), conversation.clone());
                 let _ = self.persist_conversation(&conversation).await;
                 self.emit_conversation(&conversation).await;
+            }
+            if refresh_dynamic_surface {
+                let (refreshed_tools, refreshed_attached, refreshed_total) = self
+                    .build_tool_definitions_for_request(enable_write, enable_mcp, &conversation)
+                    .await;
+                tool_defs = refreshed_tools;
+                attached_mcp = refreshed_attached;
+                total_mcp = refreshed_total;
+                sys_prompt = self
+                    .build_system_prompt(&conversation, system_prompt_extra.as_deref())
+                    .await;
+                self.append_mcp_availability_prompt(
+                    &mut sys_prompt,
+                    enable_mcp,
+                    attached_mcp,
+                    total_mcp,
+                )
+                .await;
             }
             iteration += 1;
         }
@@ -5252,7 +5933,93 @@ impl AgentEngineInner {
                     .unwrap_or_default();
                 serde_json::to_string_pretty(&criteria).unwrap_or_default()
             }
+            "search_skills" => {
+                let query = args
+                    .get("Query")
+                    .or_else(|| args.get("query"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let limit = args
+                    .get("Limit")
+                    .or_else(|| args.get("limit"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).clamp(1, 20))
+                    .unwrap_or(6);
+                let (total_installed, matches) = self.skill_manager.search_skills(query, limit).await;
+                let items: Vec<serde_json::Value> = matches
+                    .into_iter()
+                    .map(|(skill, score)| {
+                        serde_json::json!({
+                            "name": skill.name,
+                            "description": skill.description,
+                            "location": skill.path.to_string_lossy(),
+                            "score": (score * 100.0).round() / 100.0,
+                        })
+                    })
+                    .collect();
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "query": query,
+                    "total_installed": total_installed,
+                    "matches": items,
+                    "hint": "Call read_file on a skill's location to load its full instructions.",
+                }))
+                .unwrap_or_default()
+            }
+            "search_mcp_tools" => {
+                let query = args
+                    .get("Query")
+                    .or_else(|| args.get("query"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let server_filter = args
+                    .get("Server")
+                    .or_else(|| args.get("server"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let limit = args
+                    .get("Limit")
+                    .or_else(|| args.get("limit"))
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).clamp(1, 10))
+                    .unwrap_or(8);
+                let all_tools = self.mcp_client.list_tools(None).await;
+                let ranked = Self::rank_mcp_tools(&all_tools, query, server_filter, limit);
+                let mut activated_keys: Vec<String> = Vec::with_capacity(ranked.len());
+                let mut items: Vec<serde_json::Value> = Vec::with_capacity(ranked.len());
+                for (idx, score) in ranked {
+                    let tool = &all_tools[idx];
+                    let key = Self::mcp_tool_key(tool);
+                    activated_keys.push(key.clone());
+                    items.push(serde_json::json!({
+                        "tool_name": key,
+                        "server_id": tool.server_id,
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": Self::mcp_tool_parameter_names(tool),
+                        "score": (score * 100.0).round() / 100.0,
+                    }));
+                }
+                let active_count = self
+                    .touch_active_mcp_tools(conversation_id, &activated_keys)
+                    .await;
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "query": query,
+                    "server_filter": server_filter,
+                    "total_connected_tools": all_tools.len(),
+                    "activated": items,
+                    "active_count": active_count,
+                    "max_active_tools": MAX_ACTIVE_MCP_TOOLS,
+                    "hint": "Activated MCP tools are attached to your tool list on the next turn.",
+                }))
+                .unwrap_or_default()
+            }
             other if other.starts_with("mcp__") => {
+                let _ = self
+                    .touch_active_mcp_tools(conversation_id, &[other.to_string()])
+                    .await;
                 let rest = &other["mcp__".len()..];
                 if let Some((server_id, tool_name)) = rest.split_once("__") {
                     match self
@@ -5906,7 +6673,13 @@ impl AgentEngineInner {
         digest
     }
 
-    async fn append_mcp_availability_prompt(&self, sys_prompt: &mut String, enable_mcp: bool) {
+    async fn append_mcp_availability_prompt(
+        &self,
+        sys_prompt: &mut String,
+        enable_mcp: bool,
+        attached_mcp_tools: usize,
+        total_mcp_tools: usize,
+    ) {
         if !enable_mcp {
             return;
         }
@@ -5921,6 +6694,11 @@ impl AgentEngineInner {
             If a configured server is unavailable, explain its reported status rather \
             than claiming its tools are available.\n",
         );
+        if total_mcp_tools > MCP_FULL_LIST_THRESHOLD {
+            mcp_block.push_str(&format!(
+                "Dynamic MCP tool loading is active: {attached_mcp_tools} of {total_mcp_tools} connected MCP tools are currently attached (capped at {MAX_ACTIVE_MCP_TOOLS} active tools). Call `search_mcp_tools` with keywords or a server ID to discover and activate additional tools on demand.\n"
+            ));
+        }
         for server in available_servers {
             let (status, error) = match &server.status {
                 crate::mcp::MCPServerStatus::Connected => ("connected", None),
@@ -7529,6 +8307,7 @@ mod tests {
 
     #[tokio::test]
     async fn check_file_boundary_denies_when_no_roots_configured() {
+        let _lock = TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let (_home_restore, _home) = isolate_home(&temp).await;
         let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
@@ -7566,6 +8345,7 @@ mod tests {
 
     #[tokio::test]
     async fn check_file_boundary_tmp_prefix_sibling_is_denied() {
+        let _lock = TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let (_home_restore, _home) = isolate_home(&temp).await;
         let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
@@ -7596,6 +8376,7 @@ mod tests {
 
     #[tokio::test]
     async fn subagent_inherits_parent_project() {
+        let _lock = TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let (_home_restore, _home) = isolate_home(&temp).await;
         let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
@@ -7720,6 +8501,7 @@ mod tests {
 
     #[tokio::test]
     async fn check_file_boundary_blocks_outside_root() {
+        let _lock = TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let (_home_restore, _home) = isolate_home(&temp).await;
         let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
@@ -7777,6 +8559,7 @@ mod tests {
 
     #[tokio::test]
     async fn check_file_boundary_blocks_ssh_and_allows_tmp() {
+        let _lock = TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let (_home_restore, _home) = isolate_home(&temp).await;
         let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
@@ -7818,6 +8601,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_command_scope_check_applies_even_when_approved() {
+        let _lock = TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let (_home_restore, _home) = isolate_home(&temp).await;
         let workspace = temp.path().join("project");
@@ -7897,6 +8681,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_command_denylist_matches_full_command_line() {
+        let _lock = TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let (_home_restore, _home) = isolate_home(&temp).await;
         let workspace = temp.path().join("project");
@@ -7940,6 +8725,7 @@ mod tests {
 
     #[tokio::test]
     async fn search_files_respects_file_boundary() {
+        let _lock = TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let (_home_restore, _home) = isolate_home(&temp).await;
         let workspace = temp.path().join("project");
@@ -7982,6 +8768,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_agent_task_rejects_concurrent_turn_on_same_conversation() {
+        let _lock = TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let (_home_restore, _home) = isolate_home(&temp).await;
         let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
@@ -8118,6 +8905,7 @@ mod tests {
 
     #[tokio::test]
     async fn allowlist_exempts_command_under_always_ask_preset_but_not_denylist_or_chaining() {
+        let _lock = TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let (_home_restore, _home) = isolate_home(&temp).await;
         let workspace = temp.path().join("project");
@@ -8208,6 +8996,7 @@ mod tests {
 
     #[tokio::test]
     async fn approval_timeout_sets_turn_flag_and_suppresses_immediate_reask() {
+        let _lock = TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let (_home_restore, _home) = isolate_home(&temp).await;
         let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
@@ -8243,6 +9032,7 @@ mod tests {
 
     #[tokio::test]
     async fn approve_command_persists_always_allow_pattern_and_is_idempotent_when_expired() {
+        let _lock = TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let (_home_restore, _home) = isolate_home(&temp).await;
         let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
@@ -8282,6 +9072,7 @@ mod tests {
 
     #[tokio::test]
     async fn subagent_approval_resolves_to_root_parent_conversation_with_source_label() {
+        let _lock = TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let (_home_restore, _home) = isolate_home(&temp).await;
         let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
@@ -8326,6 +9117,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_agent_task_cancels_child_tokens_retires_approvals_and_acknowledges() {
+        let _lock = TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let (_home_restore, _home) = isolate_home(&temp).await;
         let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
@@ -8859,6 +9651,336 @@ mod tests {
         assert_eq!(limit, 18);
 
         let _ = terminals.kill_terminal(&term.id).await;
+    }
+
+    fn make_mcp_tool(server_id: &str, name: &str, description: &str, param: &str) -> crate::mcp::MCPTool {
+        crate::mcp::MCPTool {
+            server_id: server_id.to_string(),
+            name: name.to_string(),
+            description: description.to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    param: { "type": "string" }
+                }
+            }),
+        }
+    }
+
+    #[test]
+    fn dynamic_mcp_selection_passes_small_catalog_and_filters_large_catalog_with_lru_and_sorting() {
+        // Small catalog (<= MCP_FULL_LIST_THRESHOLD) passes through completely.
+        let small: Vec<_> = (0..6)
+            .map(|i| make_mcp_tool("demo", &format!("tool_{i}"), "demo tool", "id"))
+            .collect();
+        let small_selected = AgentEngineInner::select_mcp_tools_for_request(
+            &small,
+            Some("completely unrelated"),
+            &[],
+        );
+        assert_eq!(small_selected.len(), 6);
+
+        // Large catalog (24 tools across 3 servers) filters down to request matches.
+        let mut large = Vec::new();
+        for i in 0..8 {
+            large.push(make_mcp_tool(
+                "atlassian",
+                &format!("jira_issue_{i}"),
+                "Search and update Jira sprint tickets",
+                "issue_key",
+            ));
+        }
+        for i in 0..8 {
+            large.push(make_mcp_tool(
+                "github",
+                &format!("pull_request_{i}"),
+                "Review GitHub pull requests and diff comments",
+                "pr_number",
+            ));
+        }
+        for i in 0..8 {
+            large.push(make_mcp_tool(
+                "postgres",
+                &format!("sql_query_{i}"),
+                "Execute PostgreSQL analytics queries and explain plans",
+                "sql",
+            ));
+        }
+
+        let matched = AgentEngineInner::select_mcp_tools_for_request(
+            &large,
+            Some("inspect jira issue_key ticket"),
+            &[],
+        );
+        assert_eq!(matched.len(), 8);
+        assert!(matched.iter().all(|t| t.server_id == "atlassian"));
+
+        // Explicit LRU-activated tools (e.g. from search_mcp_tools) survive alongside
+        // query matches, bounded by MAX_ACTIVE_MCP_TOOLS, and stay deterministically sorted.
+        let hot_lru: Vec<String> = (0..10)
+            .map(|i| format!("mcp__postgres__sql_query_{}", i % 8))
+            .take(8)
+            .collect();
+        let combined = AgentEngineInner::select_mcp_tools_for_request(
+            &large,
+            Some("review github pull request pr_number"),
+            &hot_lru,
+        );
+        assert!(combined.len() <= MAX_ACTIVE_MCP_TOOLS);
+        assert_eq!(combined.len(), MAX_ACTIVE_MCP_TOOLS);
+        assert!(combined.iter().any(|t| t.server_id == "postgres"));
+        assert!(combined.iter().any(|t| t.server_id == "github"));
+        // Verify deterministic sort order for prompt KV-cache prefix stability.
+        let keys: Vec<String> = combined
+            .iter()
+            .map(|t| AgentEngineInner::mcp_tool_key(t))
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+    }
+
+    #[tokio::test]
+    async fn active_mcp_tools_lru_evicts_oldest_past_cap() {
+        let _lock = TEST_ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&temp).await;
+        let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = MCPClientManager::new(config.clone()).await.unwrap();
+        let skills = SkillManager::new(config.clone()).await.unwrap();
+        let terminals = TerminalManager::new(config.clone()).await.unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals)
+            .await
+            .unwrap();
+
+        let batch_a: Vec<String> = (0..12)
+            .map(|i| format!("mcp__srv__tool_{i:02}"))
+            .collect();
+        let count_a = engine.inner.touch_active_mcp_tools("conv-lru", &batch_a).await;
+        assert_eq!(count_a, 12);
+
+        // Touch 6 more tools -> total capped at MAX_ACTIVE_MCP_TOOLS (15), evicting oldest 3.
+        let batch_b: Vec<String> = (12..18)
+            .map(|i| format!("mcp__srv__tool_{i:02}"))
+            .collect();
+        let count_b = engine.inner.touch_active_mcp_tools("conv-lru", &batch_b).await;
+        assert_eq!(count_b, MAX_ACTIVE_MCP_TOOLS);
+
+        let lru = engine
+            .inner
+            .active_mcp_tools
+            .lock()
+            .await
+            .get("conv-lru")
+            .cloned()
+            .unwrap();
+        assert_eq!(lru.len(), MAX_ACTIVE_MCP_TOOLS);
+        assert_eq!(lru.first().map(String::as_str), Some("mcp__srv__tool_12"));
+        assert!(!lru.contains(&"mcp__srv__tool_11".to_string()));
+        assert!(!lru.contains(&"mcp__srv__tool_10".to_string()));
+        assert!(!lru.contains(&"mcp__srv__tool_09".to_string()));
+        assert!(lru.contains(&"mcp__srv__tool_08".to_string()));
+    }
+
+    #[test]
+    fn skill_observation_eviction_keeps_recent_two_and_preserves_regular_files() {
+        let long_body = "Detailed workflow instructions. ".repeat(25);
+        let make_skill_msg = |idx: usize, name: &str| {
+            let call_id = format!("call_skill_{idx}");
+            let assistant = ConversationMessage {
+                id: format!("a_{idx}"),
+                role: "assistant".to_string(),
+                content: String::new(),
+                images: vec![],
+                reasoning_content: None,
+                created_at: Utc::now(),
+                tool_calls: Some(vec![serde_json::json!({
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": serde_json::json!({ "Path": format!("/skills/{name}/SKILL.md") }).to_string()
+                    }
+                })]),
+                tool_call_id: None,
+                tool_name: None,
+            };
+            let tool = ConversationMessage {
+                id: format!("t_{idx}"),
+                role: "tool".to_string(),
+                content: format!("---\nname: {name}\ndescription: test skill\n---\n\n{long_body}"),
+                images: vec![],
+                reasoning_content: None,
+                created_at: Utc::now(),
+                tool_calls: None,
+                tool_call_id: Some(call_id),
+                tool_name: Some("read_file".to_string()),
+            };
+            (assistant, tool)
+        };
+
+        let (a0, t0) = make_skill_msg(0, "alpha-skill");
+        let (a1, t1) = make_skill_msg(1, "beta-skill");
+        let (a2, t2) = make_skill_msg(2, "gamma-skill");
+        let regular_assistant = ConversationMessage {
+            id: "a_reg".to_string(),
+            role: "assistant".to_string(),
+            content: String::new(),
+            images: vec![],
+            reasoning_content: None,
+            created_at: Utc::now(),
+            tool_calls: Some(vec![serde_json::json!({
+                "id": "call_reg",
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "arguments": "{\"Path\":\"/repo/docs/post.md\"}"
+                }
+            })]),
+            tool_call_id: None,
+            tool_name: None,
+        };
+        let regular_tool = ConversationMessage {
+            id: "t_reg".to_string(),
+            role: "tool".to_string(),
+            content: format!("---\nname: blog-post\ndescription: not a skill\n---\n\n{long_body}"),
+            images: vec![],
+            reasoning_content: None,
+            created_at: Utc::now(),
+            tool_calls: None,
+            tool_call_id: Some("call_reg".to_string()),
+            tool_name: Some("read_file".to_string()),
+        };
+
+        let messages = vec![a0, t0, regular_assistant, regular_tool, a1, t1, a2, t2];
+        let masked = masked_contents_for_llm(&messages, TERMINAL_OBSERVATION_WINDOW);
+
+        // Oldest SKILL.md (index 1) must be evicted to a compact 1-line stub.
+        assert!(masked[1].contains("older skill body evicted"));
+        assert!(masked[1].contains("alpha-skill"));
+        // Regular non-SKILL.md file with frontmatter (index 3) must NOT be evicted.
+        assert!(masked[3].contains("Detailed workflow instructions."));
+        // Two most recent SKILL.md reads (indices 5 and 7) stay verbatim.
+        assert!(masked[5].contains("Detailed workflow instructions."));
+        assert!(masked[7].contains("Detailed workflow instructions."));
+    }
+
+    #[test]
+    fn passive_mcp_matching_rejects_generic_prompts_and_activates_on_real_domain_terms() {
+        // Simulate a 20-tool single-server browser MCP catalog (like chrome-devtools)
+        // where generic words like "list", "get", "message", "size" appear in tool names/descriptions.
+        let mut chrome_tools = vec![
+            make_mcp_tool(
+                "chrome-devtools",
+                "list_console_messages",
+                "List console messages from the active browser page",
+                "pageId",
+            ),
+            make_mcp_tool(
+                "chrome-devtools",
+                "list_network_requests",
+                "List network requests captured for the current page",
+                "urlFilter",
+            ),
+            make_mcp_tool(
+                "chrome-devtools",
+                "get_css_styles",
+                "Get computed CSS styles and box size for a DOM element",
+                "selector",
+            ),
+        ];
+        for i in 0..17 {
+            chrome_tools.push(make_mcp_tool(
+                "chrome-devtools",
+                &format!("browser_action_{i}"),
+                "Inspect and manipulate DOM nodes in Chrome DevTools",
+                "nodeId",
+            ));
+        }
+
+        // Unrelated prompt containing generic words ("measure", "base", "prompt", "list", "size", "message")
+        // must attach ZERO chrome-devtools schemas.
+        let unrelated = AgentEngineInner::select_mcp_tools_for_request(
+            &chrome_tools,
+            Some("measure your base prompt and list every section size and message count"),
+            &[],
+        );
+        assert!(
+            unrelated.is_empty(),
+            "unrelated prompt must not passively attach browser MCP tools, got: {:?}",
+            unrelated.iter().map(|t| &t.name).collect::<Vec<_>>()
+        );
+
+        // Domain-specific prompt ("chrome", "css", "console") must attach relevant tools
+        // even in a single-server catalog where server-name IDF is near zero.
+        let browser = AgentEngineInner::select_mcp_tools_for_request(
+            &chrome_tools,
+            Some("inspect chrome console errors and css styles"),
+            &[],
+        );
+        assert!(!browser.is_empty());
+        assert!(browser.iter().any(|t| t.name == "get_css_styles"));
+        assert!(browser.iter().any(|t| t.name == "list_console_messages"));
+    }
+
+    #[test]
+    fn builtin_tool_packs_defer_terminal_and_orchestration_until_needed() {
+        let now = Utc::now();
+        let make_conv = |prompt: &str| Conversation {
+            id: "pack-test".to_string(),
+            title: "Pack test".to_string(),
+            messages: vec![ConversationMessage {
+                id: "u1".to_string(),
+                role: "user".to_string(),
+                content: prompt.to_string(),
+                images: vec![],
+                reasoning_content: None,
+                created_at: now,
+                tool_calls: None,
+                tool_call_id: None,
+                tool_name: None,
+            }],
+            archived_messages: vec![],
+            created_at: now,
+            updated_at: now,
+            system_prompt: None,
+            provider_id: None,
+            model: None,
+            workspace_path: None,
+            project_id: None,
+            worktree_mode: None,
+            worktree_paths: vec![],
+            files_changed: vec![],
+            subagents: vec![],
+            background_tasks: vec![],
+            acceptance_criteria: vec![],
+            compacted_summary: None,
+        };
+
+        // Plain prompt with no open terminal -> neither pack active.
+        let plain = resolve_builtin_packs(&make_conv("measure your base prompt size"), false);
+        assert!(!plain.terminal);
+        assert!(!plain.orchestration);
+
+        // Open terminal activates Terminal/TUI pack regardless of user prompt text.
+        let with_term = resolve_builtin_packs(&make_conv("what is happening here?"), true);
+        assert!(with_term.terminal);
+        assert!(!with_term.orchestration);
+
+        // Terminal keyword activates Terminal/TUI pack even before open_terminal is called.
+        let term_intent = resolve_builtin_packs(&make_conv("help me navigate k9s in the terminal"), false);
+        assert!(term_intent.terminal);
+        assert!(!term_intent.orchestration);
+
+        // Orchestration keyword activates subagent/swarm/schedule pack.
+        let orch_intent = resolve_builtin_packs(&make_conv("spawn a subagent and schedule a cron check"), false);
+        assert!(!orch_intent.terminal);
+        assert!(orch_intent.orchestration);
     }
 }
 

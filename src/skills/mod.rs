@@ -17,6 +17,13 @@ use walkdir::WalkDir;
 
 use crate::config::ConfigManager;
 
+pub mod retrieval;
+
+/// Catalog size at or below which all skills are listed directly in `<skills>`.
+pub const SKILL_PROMPT_FULL_LIST_THRESHOLD: usize = 8;
+/// Maximum query-matched skills injected into `<skills>` when the catalog exceeds the threshold.
+pub const SKILL_PROMPT_TOP_K: usize = 6;
+
 const LEGACY_BUILTIN_SKILL_DIRS: &[&str] = &[
     "a11y-debugging",
     "agy-customizations",
@@ -349,21 +356,113 @@ impl SkillManager {
     }
 
     /// Build the `<skills>` block for injection into the system prompt.
+    /// Rank all discovered skills against `query` using field-weighted BM25.
+    /// Returns `(total_skills, ranked_matches)`.
+    pub async fn search_skills(&self, query: &str, limit: usize) -> (usize, Vec<(Skill, f64)>) {
+        let skills = self.list_skills(None, None).await;
+        let total = skills.len();
+        if total == 0 || query.trim().is_empty() {
+            return (total, Vec::new());
+        }
+        let docs: Vec<retrieval::RetrievalDoc<'_>> = skills
+            .iter()
+            .map(|s| retrieval::RetrievalDoc {
+                title: &s.name,
+                tags: &s.id,
+                body: &s.description,
+            })
+            .collect();
+        let ranked = retrieval::rank_documents(query, &docs, limit.clamp(1, 20));
+        let matches = ranked
+            .into_iter()
+            .filter_map(|m| skills.get(m.index).cloned().map(|s| (s, m.score)))
+            .collect();
+        (total, matches)
+    }
+
     pub async fn build_skills_prompt_block(&self) -> String {
+        self.build_skills_prompt_block_for_query(None, &[]).await
+    }
+
+    /// Build the `<skills>` discovery block for a turn.
+    ///
+    /// Small catalogs (`<= SKILL_PROMPT_FULL_LIST_THRESHOLD`) list every skill directly.
+    /// Larger catalogs inject only the top-K request-matched skills plus a 1-line
+    /// pointer to `search_skills` so prompt size stays bounded as skills accumulate.
+    pub async fn build_skills_prompt_block_for_query(
+        &self,
+        query: Option<&str>,
+        extra_hints: &[&str],
+    ) -> String {
         let skills = self.list_skills(None, None).await;
         if skills.is_empty() {
             return String::new();
         }
 
+        let trimmed_query = query.map(str::trim).filter(|s| !s.is_empty());
+        let use_dynamic =
+            skills.len() > SKILL_PROMPT_FULL_LIST_THRESHOLD && trimmed_query.is_some();
+
+        if !use_dynamic {
+            let mut out = String::from(
+                "<skills>\nOptional specialized skills are listed below. Only call `read_file` on a SKILL.md path when the user's request specifically asks for that skill's domain — never load skills for greetings, simple questions, or unrelated tasks.\n\nAvailable skills:\n",
+            );
+            for skill in skills {
+                out.push_str(&format!(
+                    "- {} ({}): {}\n",
+                    skill.name,
+                    skill.path.to_string_lossy(),
+                    skill.description.replace('\n', " ").trim()
+                ));
+            }
+            out.push_str("</skills>");
+            return out;
+        }
+
+        let mut search_text = trimmed_query.unwrap_or_default().to_string();
+        for hint in extra_hints {
+            if !hint.trim().is_empty() {
+                search_text.push(' ');
+                search_text.push_str(hint.trim());
+            }
+        }
+        let docs: Vec<retrieval::RetrievalDoc<'_>> = skills
+            .iter()
+            .map(|s| retrieval::RetrievalDoc {
+                title: &s.name,
+                tags: &s.id,
+                body: &s.description,
+            })
+            .collect();
+        let ranked = retrieval::rank_documents(&search_text, &docs, SKILL_PROMPT_TOP_K);
+        let total = skills.len();
+
+        if ranked.is_empty() {
+            return format!(
+                "<skills>\n{} optional specialized skills are installed, but none matched this request. Call `search_skills` if you need a specialized workflow.\n</skills>",
+                total
+            );
+        }
+
+        let shown = ranked.len();
+        let hidden = total.saturating_sub(shown);
         let mut out = String::from(
-            "<skills>\nOptional specialized skills are listed below. Only call `read_file` on a SKILL.md path when the user's request specifically asks for that skill's domain — never load skills for greetings, simple questions, or unrelated tasks.\n\nAvailable skills:\n",
+            "<skills>\nMatched specialized skills for this request (only call `read_file` on a SKILL.md path when actually needed):\n\n",
         );
-        for skill in skills {
+        for m in ranked {
+            if let Some(skill) = skills.get(m.index) {
+                out.push_str(&format!(
+                    "- {} ({}): {}\n",
+                    skill.name,
+                    skill.path.to_string_lossy(),
+                    skill.description.replace('\n', " ").trim()
+                ));
+            }
+        }
+        if hidden > 0 {
             out.push_str(&format!(
-                "- {} ({}): {}\n",
-                skill.name,
-                skill.path.to_string_lossy(),
-                skill.description.replace('\n', " ").trim()
+                "\n({} more skills installed — call `search_skills` with a topic query to discover others.)\n",
+                hidden
             ));
         }
         out.push_str("</skills>");
@@ -859,5 +958,93 @@ mod tests {
         .await
         .expect_err("PreToolUse hook timing out must fail closed");
         assert!(timeout_err.contains("timed out"));
+    }
+
+    fn make_skill(name: &str, description: &str) -> Skill {
+        Skill {
+            id: format!("{name}::/tmp/{name}/SKILL.md"),
+            name: name.to_string(),
+            description: description.to_string(),
+            version: "1.0.0".to_string(),
+            path: PathBuf::from(format!("/tmp/{name}/SKILL.md")),
+            skill_type: SkillType::User,
+            schema: None,
+            loaded: false,
+            source: SkillSource::AgentsSkills,
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_skill_prompt_passes_through_small_catalog_and_filters_large_catalog() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = ConfigManager::new_with_path(tmp.path().join("config.json"))
+            .await
+            .unwrap();
+
+        // Small catalog (<= SKILL_PROMPT_FULL_LIST_THRESHOLD) always injects every skill.
+        let mut small_map = HashMap::new();
+        for idx in 0..4 {
+            let s = make_skill(&format!("skill-{idx}"), &format!("Helper number {idx}"));
+            small_map.insert(s.id.clone(), s);
+        }
+        let small_mgr = SkillManager {
+            skills: RwLock::new(small_map),
+            config: config.clone(),
+        };
+        let small_block = small_mgr
+            .build_skills_prompt_block_for_query(Some("unrelated kubernetes query"), &[])
+            .await;
+        assert!(small_block.contains("skill-0"));
+        assert!(small_block.contains("skill-3"));
+        assert!(!small_block.contains("search_skills"));
+
+        // Large catalog (> SKILL_PROMPT_FULL_LIST_THRESHOLD) injects only top-K matched skills
+        // plus a discovery pointer.
+        let mut large_map = HashMap::new();
+        let specs = [
+            ("k9s-pods", "Inspect Kubernetes pods, logs, and deployments in k9s"),
+            ("helm-charts", "Manage Helm chart releases and values on clusters"),
+            ("docker-compose", "Run local Docker containers and compose stacks"),
+            ("postgres-tuning", "Analyze PostgreSQL slow queries and indexes"),
+            ("redis-cache", "Debug Redis keys, TTLs, and cluster replication"),
+            ("stripe-billing", "Integrate Stripe webhooks, invoices, and subscriptions"),
+            ("react-testing", "Write Vitest and React Testing Library component specs"),
+            ("rust-profiling", "Profile Rust binaries with flamegraphs and perf"),
+            ("jira-triage", "Search Jira tickets and transition sprint issues"),
+            ("confluence-docs", "Publish architecture notes to Confluence pages"),
+            ("terraform-aws", "Plan and apply Terraform modules for AWS IAM and VPC"),
+            ("terminal-operator", "Drive interactive TUI apps inside the terminal pane"),
+        ];
+        for (name, desc) in specs {
+            let s = make_skill(name, desc);
+            large_map.insert(s.id.clone(), s);
+        }
+        let large_mgr = SkillManager {
+            skills: RwLock::new(large_map),
+            config,
+        };
+
+        let matched_block = large_mgr
+            .build_skills_prompt_block_for_query(Some("debug kubernetes pod logs in k9s"), &[])
+            .await;
+        assert!(matched_block.contains("k9s-pods"), "matched skill must appear");
+        assert!(!matched_block.contains("stripe-billing"), "unrelated skill must be omitted");
+        assert!(
+            matched_block.contains("search_skills"),
+            "discovery pointer must tell model how to reach hidden skills"
+        );
+
+        // Unrelated query with 0 matches returns compact pointer block without dumping all skills.
+        let zero_match_block = large_mgr
+            .build_skills_prompt_block_for_query(Some("quantum entanglement poetry"), &[])
+            .await;
+        assert!(zero_match_block.contains("12 optional specialized skills are installed"));
+        assert!(zero_match_block.contains("search_skills"));
+        assert!(!zero_match_block.contains("stripe-billing"));
+
+        // Direct search_skills API ranks the expected skill first.
+        let (total, results) = large_mgr.search_skills("stripe webhook invoice", 3).await;
+        assert_eq!(total, 12);
+        assert_eq!(results.first().map(|(s, _)| s.name.as_str()), Some("stripe-billing"));
     }
 }

@@ -17,7 +17,10 @@ Tools split into two sets:
 - **Write-enabled** — present only when the conversation has write tools enabled.
 
 MCP tools, when a server is connected, are named `mcp__<server>__<tool>` and are
-not part of the built-in set below.
+not part of the built-in set below. When more than 12 MCP tools are connected,
+only the top request-matched and recently activated tools (up to 15 active in
+LRU order) are attached per turn; call `search_mcp_tools` to discover and
+activate additional MCP tools on demand.
 
 ## Always available
 
@@ -26,6 +29,8 @@ not part of the built-in set below.
 - `search_files` — Search for text patterns or file names in a directory using ripgrep/ignore rules.
 - `search_web` — Search the web using a configured SearXNG instance. Returns the top results as markdown (title, URL, snippet).
 - `fetch_url` — Fetch content from a URL. HTML pages are converted to readable markdown with the page title and source URL; other content types are returned as-is. Respects internet_access_policy (deny/ask/allow).
+- `search_skills` — Search installed skills by keyword or task description and return matching skill names, descriptions, and `SKILL.md` paths for on-demand loading via `read_file`.
+- `search_mcp_tools` — Search connected MCP server tools by keyword, server ID, or capability and dynamically activate the top matches into the active tool list for subsequent turns.
 
 ### Terminal and TUI co-presence
 - `read_terminal` — Read incremental output from a terminal owned by this conversation. Without TerminalId, resolves the UI-focused terminal and reports the resolution; if several candidates exist without focus, returns them instead of guessing. Since accepts "last" or a byte offset; WaitMs is bounded to 10000 and Match is literal.

@@ -5,6 +5,73 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.26] - 2026-12-17
+
+### Summary
+
+Introduces dynamic request-matched activation, on-demand discovery, and automatic
+context eviction across Skills, MCP tools, and heavy built-in tool packs — cutting
+idle Turn-1 base prompt overhead by up to ~82% on multi-server setups while
+keeping every capability immediately activatable on demand.
+
+### Added
+
+- **Local field-weighted BM25 retrieval (`src/skills/retrieval.rs`):** Zero-dependency,
+  sub-millisecond identifier-aware tokenizer (`camelCase`, `snake_case`, `kebab-case`,
+  paths) and Okapi BM25 ranker weighting titles (`3.0×`), server IDs / schema parameter
+  names (`2.0×`), and descriptions (`1.0×`) with 4-character prefix stemming and
+  single-server tag boosts.
+- **Dynamic skill discovery & automatic eviction:** Catalogs with `> 8` skills now
+  inject only the top-6 request-matched skills plus a 1-line discovery pointer into
+  `<skills>` (small setups `≤ 8` pass through unchanged). Agents can discover hidden
+  skills on demand via the new read-only `search_skills` tool, and older `SKILL.md`
+  reads beyond the **2 most recent** are automatically evicted to 1-line stubs during
+  prompt assembly without modifying persisted transcripts.
+- **Dynamic MCP tool activation & LRU eviction:** Connected MCP catalogs with `> 12`
+  tools now attach only request-matched and recently activated schemas (up to **15**
+  active tools in per-conversation LRU order with **8** guaranteed hot slots, sorted
+  deterministically by `(server_id, name)` to preserve KV-cache prefix reuse). Agents
+  can discover and activate additional MCP tools mid-turn via the new read-only
+  `search_mcp_tools` tool (`Query`, optional `Server`, optional `Limit`), with
+  automatic mid-loop tool-list refresh on search, steering, and compaction.
+- **Passive match precision gating:** Turn-1 passive MCP auto-attachment strips
+  generic conversational/CRUD words (`list`, `get`, `show`, `read`, `size`,
+  `message`, `prompt`, etc.) and enforces a `1.2` confidence floor so neutral prompts
+  attach `0` unrelated MCP schemas, while explicit `search_mcp_tools` calls retain
+  full recall.
+- **Contextual gating for heavy built-in tool packs:** The 15-tool Terminal/TUI
+  co-op cluster (plus its verbose preamble paragraph) and the 6-tool Orchestration
+  cluster (`invoke_subagent`, `define_subagent`, `send_message`, `manage_subagents`,
+  `schedule`, `swarm`) now stay deferred on neutral turns while `open_terminal`
+  remains always available, activating automatically the moment a terminal opens,
+  `open_terminal` runs, or the user's request mentions terminal/TUI or delegation
+  work.
+- **Vendor-neutral architecture paper:** Added
+  `docs/DYNAMIC_SKILL_MCP_ACTIVATION_STUDY.md` documenting the 2024–2026 research
+  foundations, unified 3-stage lifecycle, exact algorithms, and iterative live
+  measurements.
+
+### Changed
+
+- Built-in static tool manifest (`internal-tools/SKILL.md` and
+  `supergravity/references/tools.md`) updated from 32 to **34** static tools (20
+  always available including `search_skills` and `search_mcp_tools`, 14
+  `enable_write`).
+- Subagents with `enable_mcp = false` now reject `search_mcp_tools` at runtime
+  dispatch alongside `mcp__*` calls.
+- Live turns render a compact `<tool_inventory>` listing active built-in tools plus
+  on-demand pack notes instead of repeating all 34 static tool names on every turn.
+
+### Upgrade and compatibility notes
+
+- None. Existing skills, MCP server configs, and conversation histories work with
+  zero migration; small setups (`≤ 8` skills and `≤ 12` MCP tools) pass through
+  unfiltered automatically.
+
+### Known issues
+
+- None.
+
 ## [0.1.25] - 2026-12-17
 
 ### Summary
