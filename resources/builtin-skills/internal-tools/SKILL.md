@@ -7,12 +7,12 @@ description: >-
 
 # Internal agent tools
 
-This manifest covers the 29 static tools defined by
+This manifest covers the 32 static tools defined by
 `build_tool_definitions` in `src/agent/mod.rs`. Parameters preserve the exact
 schema casing. `[]` marks fields on each array item; a dot marks fields of a
 nested object. Required status applies to the object containing that field.
 
-## Always available (15)
+## Always available (18)
 
 | Tool | Required parameters | Optional parameters | Available when |
 | --- | --- | --- | --- |
@@ -21,9 +21,12 @@ nested object. Required status applies to the object containing that field.
 | `search_web` | `query` | `domain` | `always` |
 | `fetch_url` | `url` | `max_chars` | `always` |
 | `read_terminal` | — | `TerminalId`, `Since`, `WaitMs`, `Match`, `MaxChars` | `always` |
-| `wait_for_terminal_change` | — | `TerminalId`, `TimeoutMs` | `always` |
+| `wait_for_terminal_change` | — | `TerminalId`, `TimeoutMs`, `IncludeScreen`, `MaxChars` | `always` |
 | `terminal_selection` | — | `TerminalId` | `always` |
-| `get_terminal_screen` | — | `TerminalId`, `MaxChars` | `always` |
+| `get_terminal_screen` | — | `TerminalId`, `MaxChars`, `SinceFingerprint`, `IncludeRowNumbers`, `TrimTrailingSpaces` | `always` |
+| `highlight_terminal_region` | `RowStart`, `RowEnd` | `TerminalId`, `ColStart`, `ColEnd`, `Label`, `DurationMs` | `always` |
+| `capture_terminal_image` | — | `TerminalId`, `IncludeRuler` | `always` |
+| `watch_terminal` | — | `TerminalId`, `WaitFor`, `Pattern`, `TimeoutMs`, `IncludeScreen`, `MaxChars` | `always` |
 | `identify_terminal_app` | — | `TerminalId`, `MaxChars` | `always` |
 | `detect_terminal_mode` | — | `TerminalId`, `MaxChars` | `always` |
 | `extract_terminal_regions` | — | `TerminalId`, `MaxChars` | `always` |
@@ -40,7 +43,7 @@ nested object. Required status applies to the object containing that field.
 | `edit_file` | `Path`, `Target`, `Replacement` | — | `enable_write` |
 | `run_command` | `CommandLine`, `WaitMsBeforeAsync`, `toolSummary` | `IsDaemon` | `enable_write` |
 | `manage_task` | `Action` | `TaskId`, `Input` | `enable_write` |
-| `write_terminal` | `Data` | `TerminalId` | `enable_write` |
+| `write_terminal` | — | `TerminalId`, `Data`, `Keys`, `ExpectBuffer`, `WaitForChangeMs`, `IncludeScreen`, `MaxChars`, `SinceFingerprint`, `IncludeRowNumbers` | `enable_write` |
 | `terminal_selection_writeback` | `Replacement`, `Mode` | `TerminalId` | `enable_write` |
 | `open_terminal` | — | `Command`, `Cwd`, `TerminalId` | `enable_write` |
 | `invoke_subagent` | `TypeName`, `Role`, `Prompt` | `Model`, `Workspace` | `enable_write` |
@@ -67,7 +70,7 @@ result was complete.
 
 `mcp__<server>__<tool>` entries are added dynamically only when `enable_mcp` is
 true. Their names and parameter schemas come from the configured MCP servers,
-so they are not part of the 29 static tools above.
+so they are not part of the 32 static tools above.
 
 ## Subagent tool availability
 

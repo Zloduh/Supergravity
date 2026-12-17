@@ -4,6 +4,8 @@ export type TerminalStatus =
   | { exited: number }
   | 'closed';
 
+export type TerminalCoopMode = 'watch' | 'co_pilot' | 'drive';
+
 export interface Terminal {
   id: string;
   conversation_id?: string | null;
@@ -14,6 +16,7 @@ export interface Terminal {
   cols: number;
   rows: number;
   status: TerminalStatus;
+  coop_mode?: TerminalCoopMode;
   created_at: string;
   last_activity: string;
 }
@@ -88,11 +91,15 @@ export interface TerminalStateRequestEvent {
   conversation_id: string;
   terminal_id: string;
   terminal_shell?: string | null;
-  request_type: 'screen' | 'selection' | 'draft_writeback';
+  request_type: 'screen' | 'selection' | 'draft_writeback' | 'image';
   max_chars: number;
   selected_text?: string | null;
   replacement_text?: string | null;
   writeback_mode?: TerminalDraftWritebackMode | null;
+  since_fingerprint?: string | null;
+  include_row_numbers?: boolean;
+  trim_trailing_spaces?: boolean;
+  include_ruler?: boolean;
 }
 
 export interface TerminalSelectionSnapshot {
@@ -109,6 +116,38 @@ export interface TerminalSelectionSnapshot {
   reason: string | null;
 }
 
+export interface TerminalModes {
+  application_cursor_keys: boolean;
+  application_keypad: boolean;
+  bracketed_paste: boolean;
+  alternate_buffer: boolean;
+  mouse_tracking: 'none' | 'x10' | 'vt200' | 'drag' | 'any';
+}
+
+export type TerminalShellPhase =
+  | 'unknown'
+  | 'prompt'
+  | 'input'
+  | 'running'
+  | 'command_finished';
+
+export interface TerminalShellState {
+  phase: TerminalShellPhase;
+  last_exit_code: number | null;
+  command_count: number;
+}
+
+export interface TerminalChangedRow {
+  row: number;
+  text: string;
+}
+
+export interface TerminalHighlightedRow {
+  row: number;
+  text: string;
+  style: 'inverse' | 'bg';
+}
+
 export interface TerminalScreenSnapshot {
   status: 'available' | 'unavailable';
   bridge_reached: boolean;
@@ -122,16 +161,70 @@ export interface TerminalScreenSnapshot {
   viewport_colors: string[];
   cursor_x: number | null;
   cursor_y: number | null;
+  cursor_line?: string | null;
   selection: string | null;
   active_buffer: string | null;
+  modes?: TerminalModes;
+  fingerprint?: string;
+  diff_applied?: boolean;
+  changed_rows?: TerminalChangedRow[];
+  highlighted_rows?: TerminalHighlightedRow[];
+  elapsed_ms?: number | null;
+  human_idle_ms?: number | null;
+  shell_state?: TerminalShellState;
   truncated: boolean;
   reason: string | null;
+}
+
+export interface TerminalImageSnapshot {
+  status: 'available' | 'unavailable';
+  bridge_reached: boolean;
+  terminal_id: string;
+  resolution: TerminalTargetResolution;
+  candidates: string[];
+  captured_at: string;
+  width: number;
+  height: number;
+  rows: number;
+  cols: number;
+  active_buffer: string | null;
+  mime_type: string;
+  data_base64: string | null;
+  reason: string | null;
+}
+
+export interface TerminalCoopModeEvent {
+  terminal_id: string;
+  coop_mode: TerminalCoopMode;
+}
+
+export interface TerminalAgentInputEvent {
+  terminal_id: string;
+  summary: string;
+  bytes_written: number;
+  timestamp_ms: number;
+}
+
+export interface TerminalHighlightEvent {
+  terminal_id: string;
+  row_start: number;
+  row_end: number;
+  col_start?: number | null;
+  col_end?: number | null;
+  label?: string | null;
+  duration_ms: number;
+}
+
+export interface TerminalWatchStateEvent {
+  terminal_id: string;
+  watching: boolean;
 }
 
 export type TerminalStateResponse =
   | { kind: 'screen'; snapshot: TerminalScreenSnapshot }
   | { kind: 'selection'; selection: TerminalSelectionSnapshot }
-  | { kind: 'draft_writeback'; result: TerminalDraftWritebackResult };
+  | { kind: 'draft_writeback'; result: TerminalDraftWritebackResult }
+  | { kind: 'image'; image: TerminalImageSnapshot };
 
 export interface ParsedTerminalStatus {
   kind: 'starting' | 'running' | 'exited' | 'closed';

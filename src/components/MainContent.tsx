@@ -2100,14 +2100,26 @@ export function MainContent() {
                     Stopping…
                   </button>
                 ) : isStreaming || activeTaskId ? (
-                  <button
-                    type="button"
-                    onClick={() => void stopActiveConversation(activeConversationId)}
-                    className="flex items-center gap-1.5 px-3 py-1.5 bg-red-600/85 hover:bg-red-500 text-white text-xs font-medium rounded-lg transition-colors"
-                  >
-                    <Square className="w-3 h-3 fill-current" />
-                    Stop
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    {(input.trim() || attachments.length > 0) && (
+                      <button
+                        type="submit"
+                        title="Send a live steering message without stopping the running agent"
+                        className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium rounded-lg transition-colors"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        Steer
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void stopActiveConversation(activeConversationId)}
+                      className="flex items-center gap-1.5 px-3 py-1.5 bg-red-600/85 hover:bg-red-500 text-white text-xs font-medium rounded-lg transition-colors"
+                    >
+                      <Square className="w-3 h-3 fill-current" />
+                      Stop
+                    </button>
+                  </div>
                 ) : (
                   <button
                     type="submit"

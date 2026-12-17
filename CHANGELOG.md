@@ -5,6 +5,118 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.25] - 2026-12-17
+
+### Summary
+
+Delivers full Human + AI Co-op Terminal support (per-terminal Watch / Co-pilot /
+Drive modes, DECCKM-aware semantic keys with millisecond-paced timing, universal
+TUI selection highlight tracking, cross-platform terminal PNG screenshots,
+zero-token `watch_terminal`, one-hotkey `Cmd/Ctrl+Shift+L` screen handoff, live
+mid-turn steering, and `M = 5` terminal observation masking) together with all
+security, reliability, and lean-codebase fixes from the 2026-12-17 repository
+audit.
+
+### Added
+
+- **Co-op Terminal modes & live collaboration HUD:** Per-terminal **Watch**
+  (read-only), **Co-pilot** (approval-gated writes), and **Drive** (autonomous
+  with 1.5 s human-always-wins preemption) controls in both the Aux Pane and
+  Terminal Drawer headers, a live agent keystroke HUD, and
+  `highlight_terminal_region` overlays (usable even in Watch mode).
+- **DECCKM-aware semantic keys & compound terminal writes:** `write_terminal`
+  now supports semantic `Keys` (arrows, function keys, Ctrl/Alt chords, and
+  millisecond-precision `Wait:<ms>` paced steps), an `ExpectBuffer` guard
+  (`normal` vs `alternate`), and compound `WaitForChangeMs` + `IncludeScreen` +
+  `SinceFingerprint` + `IncludeRowNumbers` observation in a single turn.
+- **Universal TUI selection & cursor grounding:** `get_terminal_screen` and
+  `write_terminal(IncludeScreen: true)` now detect inverse-video and
+  distinct-background selection bars (`highlighted_rows`), return the active
+  line text at the cursor (`cursor_line`), and report `elapsed_ms` since the
+  prior cached frame so agents can track selected rows and navigate any TUI
+  table or menu without per-app hardcoding.
+- **Cross-platform terminal visual capture ("Eyes"):** `capture_terminal_image`
+  renders the live xterm buffer onto an auto-scaling 2D canvas PNG (with
+  optional 0-based row/column rulers, no OS screen-recording permission needed).
+- **Zero-token async `watch_terminal` & one-hotkey handoff:** `watch_terminal`
+  wakes on OSC 133 shell command completion (`command_exit` / `non_zero_exit`),
+  ANSI-stripped output patterns, or live rendered TUI screen matches (with
+  immediate on-screen pre-check). Press `Cmd/Ctrl+Shift+L` (or click **Ask
+  screen**) to hand the live terminal view and selection straight to chat.
+- **Live mid-turn steering:** Send chat messages or `Cmd/Ctrl+Shift+L` terminal
+  selections via the **Steer** button beside **Stop** while a turn is running —
+  waking any sleeping `watch_terminal` immediately, injecting your message
+  before the next step, and refreshing the turn's remaining iteration budget
+  instead of locking the composer.
+- **Bundled `coop-terminal` built-in skill:** Goal-by-goal TUI co-op playbook
+  seeded automatically (20 bundled skills, 32 static agent tools documented in
+  `internal-tools/SKILL.md`).
+
+### Fixed
+
+- `open_terminal` now enforces the same workspace `Cwd` boundary,
+  `command_denylist`, sandbox scope, and command approval rules as
+  `run_command`, and newly opened agent terminals default to **Co-pilot** mode
+  when command approval (`always_ask` / `require_command_approval`) is enabled.
+- Co-pilot terminal approval now pins the exact terminal ID shown in the
+  approval card so changing focus during the prompt cannot redirect approved
+  keystrokes into a different terminal.
+- Terminal screen-change notifications now enforce a 200 ms `maxWait` ceiling so
+  fast-redrawing TUIs cannot starve debounced change events.
+- MCP Server-Sent Events (SSE) connections now use a dedicated streaming HTTP
+  client without the 15-second total request timeout (preventing silent
+  disconnects after 15 s) and cap per-message SSE buffering at 4 MiB.
+- `fetch_url` now blocks non-HTTP(S) schemes and cloud metadata endpoints,
+  requires explicit approval for localhost/private-network URLs (and blocks
+  public-to-private redirects), and streams response bodies with a 2 MiB RAM
+  cap before conversion.
+- Encryption keys (`~/.supergravity/brain/key`), conversation files, and
+  `config.toml` are now written atomically with owner-only (`0600`) permissions
+  on Unix; `tui_registry.json` and `skills-manifest.json` also save atomically
+  via sibling temp file + rename so crashes mid-write cannot corrupt state.
+- Tool lifecycle hooks (`PreToolUse` / `PostToolUse`) now enforce a 15-second
+  timeout with process cleanup, use `cmd /C` on Windows instead of hard-coded
+  `bash`, and fail closed on spawn errors or timeouts for `PreToolUse` hooks.
+- Stopping a running task now always clears the terminal **Watching** badge
+  (even when the watch future is aborted), dismisses open `ask_question` and
+  plan-review cards in the UI, and unblocks `ask_question`, plan review, and
+  terminal screen-change waits immediately on task cancellation.
+- Recursive folder listing (`list_dir`) is now capped at 10,000 entries with a
+  `truncated` flag, and `capture_terminal_image` rejects oversized PNG payloads
+  (> 6 MiB) and prunes old captures to the 20 newest files per conversation.
+
+### Changed
+
+- **Terminal token diet & `M = 5` observation masking:** Screen snapshots now
+  trim trailing spaces by default, omit redundant `viewport_colors` and
+  duplicate `viewport_text` on fingerprint diffs, and mask superseded terminal
+  tool observations older than the latest 5 frames in LLM requests while
+  preserving full transcripts on disk.
+- Removed 10 unused npm/Rust dependencies and 4 unused Tauri plugins
+  (`tauri-plugin-fs`, `tauri-plugin-clipboard-manager`,
+  `tauri-plugin-notification`, `tauri-plugin-positioner`) along with their
+  unused WebView capabilities, reducing bundle size (~2.5 MiB smaller on macOS)
+  and WebView permission surface.
+- Split `src/agent/mod.rs` (`policy.rs`, `storage.rs`, `web.rs`) and
+  `src/terminal/mod.rs` (`bridge.rs`, `watcher.rs`) by responsibility and
+  deduplicated internet-access authorization across `search_web` and
+  `fetch_url`.
+
+### Upgrade and compatibility notes
+
+- When `always_ask` / `require_command_approval` is enabled, newly created agent
+  terminals start in **Co-pilot** mode instead of **Drive**; switch a terminal
+  to **Drive** in its header bar whenever you want uninterrupted agent input.
+- Existing `config.toml`, `tui_registry.json`, and encrypted conversations load
+  without migration; permissions on newly saved `config.toml` and brain key
+  files tighten to `0600` on Unix automatically.
+
+### Known issues
+
+- Live `btop` binary capture and Windows/Linux `--screenshot` exit behavior are
+  verified via unit/fixture tests locally; full cross-platform bundle checks run
+  in the tag-triggered Release workflow.
+
 ## [0.1.24] - 2026-12-17
 
 ### Summary

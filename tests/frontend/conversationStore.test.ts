@@ -796,4 +796,40 @@ describe('conversationStore', () => {
     assert.equal(useConversationStore.getState().isStopping, false);
     assert.equal(useConversationStore.getState().pendingApprovals.length, 0);
   });
+
+  it('sendMessage steers an active streaming task via steer_agent_task instead of blocking', async () => {
+    const conv = {
+      id: 'conv-steer',
+      title: 'Live Co-op',
+      messages: [],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+    useConversationStore.setState({
+      conversations: [conv],
+      activeConversationId: 'conv-steer',
+      activeConversation: conv,
+      activeTaskId: 'task-live-1',
+      isStreaming: true,
+      error: null,
+    });
+    env.setHandler('steer_agent_task', () => true);
+
+    await useConversationStore
+      .getState()
+      .sendMessage('conv-steer', 'What is this pod error?');
+
+    const steerCall = env.invocations.find((i) => i.cmd === 'steer_agent_task');
+    assert.deepEqual(steerCall?.args, {
+      conversation_id: 'conv-steer',
+      prompt: 'What is this pod error?',
+      images: [],
+    });
+    assert.equal(
+      env.invocations.some((i) => i.cmd === 'start_agent_task'),
+      false
+    );
+    assert.equal(useConversationStore.getState().error, null);
+    assert.equal(useConversationStore.getState().isStreaming, true);
+  });
 });

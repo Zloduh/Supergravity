@@ -17,6 +17,25 @@ use uuid::Uuid;
 use crate::config::ConfigManager;
 
 pub mod app_registry;
+mod bridge;
+pub mod input;
+mod watcher;
+
+pub use input::{
+    encode_semantic_key, encode_semantic_keys, format_agent_input_summary,
+    split_semantic_key_steps, strip_ansi_escapes, TerminalInputStep, TerminalModeTracker,
+    TerminalModes, TerminalShellEvent, TerminalShellEventKind, TerminalShellPhase,
+    TerminalShellState,
+};
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalCoopMode {
+    Watch,
+    CoPilot,
+    #[default]
+    Drive,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Terminal {
@@ -31,6 +50,8 @@ pub struct Terminal {
     pub cols: u16,
     pub rows: u16,
     pub status: TerminalStatus,
+    #[serde(default)]
+    pub coop_mode: TerminalCoopMode,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub last_activity: chrono::DateTime<chrono::Utc>,
 }
@@ -123,9 +144,26 @@ pub struct TerminalReadResult {
 #[serde(rename_all = "snake_case")]
 pub enum TerminalWriteStatus {
     Written,
+    BufferMismatch,
+    ReadOnly,
+    HumanTookControl,
+    Cancelled,
     Missing,
     Ambiguous,
     Error,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TerminalWriteOptions<'a> {
+    pub data: Option<&'a str>,
+    pub keys: Option<&'a [String]>,
+    pub expect_buffer: Option<&'a str>,
+    pub wait_for_change_ms: Option<u64>,
+    pub include_screen: bool,
+    pub max_chars: usize,
+    pub since_fingerprint: Option<&'a str>,
+    pub include_row_numbers: bool,
+    pub cancel_token: Option<tokio_util::sync::CancellationToken>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +174,16 @@ pub struct TerminalWriteResult {
     pub candidates: Vec<String>,
     pub bytes_written: usize,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_buffer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_idle_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_changed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<TerminalScreenSnapshot>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -144,6 +192,108 @@ pub enum TerminalStateRequestType {
     Screen,
     Selection,
     DraftWriteback,
+    Image,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TerminalScreenOptions<'a> {
+    pub max_chars: usize,
+    pub since_fingerprint: Option<&'a str>,
+    pub include_row_numbers: bool,
+    pub trim_trailing_spaces: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalChangedRow {
+    pub row: u16,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalHighlightedRow {
+    pub row: u16,
+    pub text: String,
+    pub style: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalImageSnapshot {
+    pub status: TerminalScreenStatus,
+    pub bridge_reached: bool,
+    pub terminal_id: String,
+    pub resolution: TerminalTargetResolution,
+    pub candidates: Vec<String>,
+    pub captured_at: String,
+    pub width: u32,
+    pub height: u32,
+    pub rows: u16,
+    pub cols: u16,
+    pub active_buffer: Option<String>,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalHighlightEvent {
+    pub terminal_id: String,
+    pub row_start: u16,
+    pub row_end: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col_start: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col_end: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalHighlightResult {
+    pub terminal_id: Option<String>,
+    pub status: String,
+    pub resolution: TerminalTargetResolution,
+    pub candidates: Vec<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalWatchTarget {
+    CommandExit,
+    NonZeroExit,
+    Pattern,
+    Any,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalWatchStatus {
+    CommandExited,
+    Matched,
+    Timeout,
+    Cancelled,
+    Missing,
+    Ambiguous,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalWatchResult {
+    pub terminal_id: Option<String>,
+    pub status: TerminalWatchStatus,
+    pub resolution: TerminalTargetResolution,
+    pub candidates: Vec<String>,
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_line: Option<String>,
+    #[serde(default)]
+    pub shell_state: TerminalShellState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<TerminalScreenSnapshot>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -185,6 +335,14 @@ pub struct TerminalStateRequestEvent {
     pub replacement_text: Option<String>,
     #[serde(default)]
     pub writeback_mode: Option<TerminalDraftWritebackMode>,
+    #[serde(default)]
+    pub since_fingerprint: Option<String>,
+    #[serde(default)]
+    pub include_row_numbers: bool,
+    #[serde(default)]
+    pub trim_trailing_spaces: bool,
+    #[serde(default)]
+    pub include_ruler: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,6 +356,9 @@ pub enum TerminalStateResponse {
     },
     DraftWriteback {
         result: TerminalDraftWritebackResult,
+    },
+    Image {
+        image: TerminalImageSnapshot,
     },
 }
 
@@ -232,6 +393,8 @@ pub struct TerminalScreenChangeWaitResult {
     pub reason: Option<String>,
     pub fingerprint: Option<String>,
     pub changed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<TerminalScreenSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,19 +403,54 @@ pub struct TerminalScreenSnapshot {
     pub bridge_reached: bool,
     pub terminal_id: String,
     pub resolution: TerminalTargetResolution,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<String>,
     pub captured_at: String,
     pub rows: u16,
     pub cols: u16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub viewport_text: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub viewport_colors: Vec<String>,
     pub cursor_x: Option<u16>,
     pub cursor_y: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<String>,
     pub active_buffer: Option<String>,
+    #[serde(default)]
+    pub modes: TerminalModes,
+    #[serde(default)]
+    pub fingerprint: String,
+    #[serde(default)]
+    pub diff_applied: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_rows: Vec<TerminalChangedRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlighted_rows: Vec<TerminalHighlightedRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_idle_ms: Option<u64>,
+    #[serde(default)]
+    pub shell_state: TerminalShellState,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+impl TerminalScreenSnapshot {
+    /// Strip high-token redundant fields before serializing a screen snapshot
+    /// into an LLM tool result (`viewport_colors` is consumed internally by
+    /// `identify_terminal_app`, and `viewport_text` duplicates `changed_rows`
+    /// when `diff_applied` is true).
+    pub fn compact_for_llm(&mut self) {
+        self.viewport_colors.clear();
+        if self.diff_applied {
+            self.viewport_text.clear();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -423,6 +621,8 @@ const MAX_CLOSED_TERMINAL_IDS: usize = 512;
 const MAX_TERMINAL_INPUT_BYTES: usize = 16_000;
 const MAX_PENDING_TERMINAL_ECHOES: usize = 8;
 const MAX_SCREEN_CHANGE_CHANNEL_CAPACITY: usize = 64;
+const MAX_SHELL_EVENT_CHANNEL_CAPACITY: usize = 64;
+const HUMAN_PREEMPT_COOLDOWN_MS: u64 = 1_500;
 
 fn decode_terminal_escapes(data: &str) -> std::result::Result<String, String> {
     let mut chars = data.chars().peekable();
@@ -535,9 +735,37 @@ fn unavailable_screen(terminal_id: &str, reason: &str) -> TerminalScreenSnapshot
         viewport_colors: Vec::new(),
         cursor_x: None,
         cursor_y: None,
+        cursor_line: None,
         selection: None,
         active_buffer: None,
+        modes: TerminalModes::default(),
+        fingerprint: String::new(),
+        diff_applied: false,
+        changed_rows: Vec::new(),
+        highlighted_rows: Vec::new(),
+        elapsed_ms: None,
+        human_idle_ms: None,
+        shell_state: TerminalShellState::default(),
         truncated: false,
+        reason: Some(reason.to_string()),
+    }
+}
+
+fn unavailable_image(terminal_id: &str, reason: &str) -> TerminalImageSnapshot {
+    TerminalImageSnapshot {
+        status: TerminalScreenStatus::Unavailable,
+        bridge_reached: false,
+        terminal_id: terminal_id.to_string(),
+        resolution: TerminalTargetResolution::Missing,
+        candidates: Vec::new(),
+        captured_at: chrono::Utc::now().to_rfc3339(),
+        width: 0,
+        height: 0,
+        rows: 0,
+        cols: 0,
+        active_buffer: None,
+        mime_type: "image/png".to_string(),
+        data_base64: None,
         reason: Some(reason.to_string()),
     }
 }
@@ -583,6 +811,9 @@ fn unavailable_terminal_state(
                 },
             }
         }
+        TerminalStateRequestType::Image => TerminalStateResponse::Image {
+            image: unavailable_image(terminal_id, reason),
+        },
     }
 }
 
@@ -604,6 +835,10 @@ fn set_terminal_state_resolution(
             result.resolution = resolution;
             result.candidates = candidates.to_vec();
         }
+        TerminalStateResponse::Image { image } => {
+            image.resolution = resolution;
+            image.candidates = candidates.to_vec();
+        }
     }
 }
 
@@ -617,6 +852,9 @@ fn set_terminal_state_bridge_reached(response: &mut TerminalStateResponse, reach
         }
         TerminalStateResponse::DraftWriteback { result } => {
             result.bridge_reached = reached;
+        }
+        TerminalStateResponse::Image { image } => {
+            image.bridge_reached = reached;
         }
     }
 }
@@ -701,6 +939,9 @@ pub struct TerminalManager {
     output_updates: Arc<RwLock<HashMap<String, watch::Sender<u64>>>>,
     screen_changes: Arc<RwLock<HashMap<String, broadcast::Sender<TerminalScreenChangeEvent>>>>,
     latest_screen_changes: Arc<RwLock<HashMap<String, TerminalScreenChangeEvent>>>,
+    terminal_modes: Arc<RwLock<HashMap<String, TerminalModeTracker>>>,
+    shell_events: Arc<RwLock<HashMap<String, broadcast::Sender<TerminalShellEvent>>>>,
+    last_human_input: Arc<RwLock<HashMap<String, std::time::Instant>>>,
     ui_ready_updates: Arc<RwLock<HashMap<String, watch::Sender<bool>>>>,
     terminal_owners: Arc<RwLock<HashMap<String, String>>>,
     ui_focused_terminal: Arc<RwLock<Option<(String, String)>>>,
@@ -722,6 +963,9 @@ impl TerminalManager {
             output_updates: Arc::new(RwLock::new(HashMap::new())),
             screen_changes: Arc::new(RwLock::new(HashMap::new())),
             latest_screen_changes: Arc::new(RwLock::new(HashMap::new())),
+            terminal_modes: Arc::new(RwLock::new(HashMap::new())),
+            shell_events: Arc::new(RwLock::new(HashMap::new())),
+            last_human_input: Arc::new(RwLock::new(HashMap::new())),
             ui_ready_updates: Arc::new(RwLock::new(HashMap::new())),
             terminal_owners: Arc::new(RwLock::new(HashMap::new())),
             ui_focused_terminal: Arc::new(RwLock::new(None)),
@@ -785,6 +1029,7 @@ impl TerminalManager {
             cols,
             rows,
             status: TerminalStatus::Running,
+            coop_mode: TerminalCoopMode::Drive,
             created_at: now,
             last_activity: now,
         };
@@ -812,6 +1057,15 @@ impl TerminalManager {
             .write()
             .await
             .insert(id.clone(), screen_change_tx);
+        self.terminal_modes
+            .write()
+            .await
+            .insert(id.clone(), TerminalModeTracker::default());
+        let (shell_event_tx, _) = broadcast::channel(MAX_SHELL_EVENT_CHANNEL_CAPACITY);
+        self.shell_events
+            .write()
+            .await
+            .insert(id.clone(), shell_event_tx);
         let (ui_ready_tx, _) = watch::channel(false);
         self.ui_ready_updates
             .write()
@@ -1002,126 +1256,745 @@ impl TerminalManager {
         Ok(())
     }
 
+    pub async fn get_terminal_modes(&self, terminal_id: &str) -> TerminalModes {
+        self.terminal_modes
+            .read()
+            .await
+            .get(terminal_id)
+            .map(TerminalModeTracker::modes)
+            .unwrap_or_default()
+    }
+
+    pub async fn get_terminal_shell_state(&self, terminal_id: &str) -> TerminalShellState {
+        self.terminal_modes
+            .read()
+            .await
+            .get(terminal_id)
+            .map(TerminalModeTracker::shell_state)
+            .unwrap_or_default()
+    }
+
+    pub async fn record_human_input(&self, terminal_id: &str) {
+        self.last_human_input
+            .write()
+            .await
+            .insert(terminal_id.to_string(), std::time::Instant::now());
+    }
+
+    pub async fn human_idle_ms(&self, terminal_id: &str) -> Option<u64> {
+        self.last_human_input
+            .read()
+            .await
+            .get(terminal_id)
+            .map(|instant| instant.elapsed().as_millis().min(u64::MAX as u128) as u64)
+    }
+
+    pub async fn set_terminal_coop_mode(
+        &self,
+        terminal_id: &str,
+        mode: TerminalCoopMode,
+    ) -> Result<Terminal> {
+        let updated = {
+            let mut terminals = self.terminals.write().await;
+            let Some(terminal) = terminals.get_mut(terminal_id) else {
+                return Err(anyhow::anyhow!("Terminal not found: {terminal_id}"));
+            };
+            terminal.coop_mode = mode;
+            terminal.clone()
+        };
+        if let Some(handle) = self.app_handle.read().await.as_ref() {
+            let _ = handle.emit(
+                "terminal-coop-mode",
+                serde_json::json!({
+                    "terminal_id": terminal_id,
+                    "coop_mode": mode,
+                }),
+            );
+        }
+        Ok(updated)
+    }
+
+    pub async fn get_terminal_coop_mode(
+        &self,
+        conversation_id: &str,
+        terminal_id: Option<&str>,
+    ) -> Option<(String, TerminalCoopMode)> {
+        let target = self
+            .resolve_terminal_target(conversation_id, terminal_id)
+            .await;
+        let tid = target.terminal_id?;
+        if target.resolution == TerminalTargetResolution::Ambiguous || target.reason.is_some() {
+            return None;
+        }
+        let mode = self
+            .terminals
+            .read()
+            .await
+            .get(&tid)
+            .map(|t| t.coop_mode)?;
+        Some((tid, mode))
+    }
+
+    pub async fn highlight_terminal_region(
+        &self,
+        conversation_id: &str,
+        terminal_id: Option<&str>,
+        row_start: u16,
+        row_end: u16,
+        col_start: Option<u16>,
+        col_end: Option<u16>,
+        label: Option<String>,
+        duration_ms: u64,
+    ) -> TerminalHighlightResult {
+        let target = self
+            .resolve_terminal_target(conversation_id, terminal_id)
+            .await;
+        if target.resolution == TerminalTargetResolution::Ambiguous {
+            return TerminalHighlightResult {
+                terminal_id: None,
+                status: "ambiguous".to_string(),
+                resolution: target.resolution,
+                candidates: target.candidates,
+                reason: target.reason,
+            };
+        }
+        let Some(tid) = target.terminal_id.clone() else {
+            return TerminalHighlightResult {
+                terminal_id: None,
+                status: "missing".to_string(),
+                resolution: target.resolution,
+                candidates: target.candidates,
+                reason: target.reason,
+            };
+        };
+        if let Some(reason) = target.reason {
+            return TerminalHighlightResult {
+                terminal_id: Some(tid),
+                status: "error".to_string(),
+                resolution: target.resolution,
+                candidates: target.candidates,
+                reason: Some(reason),
+            };
+        }
+        let (norm_row_start, norm_row_end) = if row_start <= row_end {
+            (row_start, row_end)
+        } else {
+            (row_end, row_start)
+        };
+        let (norm_col_start, norm_col_end) = match (col_start, col_end) {
+            (Some(a), Some(b)) if a > b => (Some(b), Some(a)),
+            other => other,
+        };
+        let clamped_duration = duration_ms.clamp(500, 30_000);
+        let bounded_label = label.map(|l| {
+            let mut t = false;
+            truncate_chars(&l, 120, &mut t)
+        });
+        let event = TerminalHighlightEvent {
+            terminal_id: tid.clone(),
+            row_start: norm_row_start,
+            row_end: norm_row_end,
+            col_start: norm_col_start,
+            col_end: norm_col_end,
+            label: bounded_label,
+            duration_ms: clamped_duration,
+        };
+        if let Some(handle) = self.app_handle.read().await.as_ref() {
+            let _ = handle.emit("terminal-highlight", &event);
+        }
+        TerminalHighlightResult {
+            terminal_id: Some(tid),
+            status: "highlighted".to_string(),
+            resolution: target.resolution,
+            candidates: target.candidates,
+            reason: None,
+        }
+    }
+
     pub async fn write_terminal_for_conversation(
         &self,
         conversation_id: &str,
         terminal_id: Option<&str>,
         data: &str,
     ) -> TerminalWriteResult {
+        self.write_terminal_with_options(
+            conversation_id,
+            terminal_id,
+            TerminalWriteOptions {
+                data: Some(data),
+                ..TerminalWriteOptions::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn write_terminal_with_options(
+        &self,
+        conversation_id: &str,
+        terminal_id: Option<&str>,
+        options: TerminalWriteOptions<'_>,
+    ) -> TerminalWriteResult {
+        let make_err = |tid: Option<String>,
+                        status: TerminalWriteStatus,
+                        resolution: TerminalTargetResolution,
+                        candidates: Vec<String>,
+                        reason: Option<String>,
+                        active_buffer: Option<String>,
+                        human_idle_ms: Option<u64>| TerminalWriteResult {
+            terminal_id: tid,
+            status,
+            resolution,
+            candidates,
+            bytes_written: 0,
+            reason,
+            active_buffer,
+            human_idle_ms,
+            screen_changed: None,
+            fingerprint: None,
+            screen: None,
+        };
+
         let target = self
             .resolve_terminal_target(conversation_id, terminal_id)
             .await;
         if target.resolution == TerminalTargetResolution::Ambiguous {
-            return TerminalWriteResult {
-                terminal_id: None,
-                status: TerminalWriteStatus::Ambiguous,
-                resolution: target.resolution,
-                candidates: target.candidates,
-                bytes_written: 0,
-                reason: target.reason,
-            };
+            return make_err(
+                None,
+                TerminalWriteStatus::Ambiguous,
+                target.resolution,
+                target.candidates,
+                target.reason,
+                None,
+                None,
+            );
         }
         let Some(terminal_id) = target.terminal_id.clone() else {
-            return TerminalWriteResult {
-                terminal_id: None,
-                status: TerminalWriteStatus::Missing,
-                resolution: target.resolution,
-                candidates: target.candidates,
-                bytes_written: 0,
-                reason: target.reason,
-            };
+            return make_err(
+                None,
+                TerminalWriteStatus::Missing,
+                target.resolution,
+                target.candidates,
+                target.reason,
+                None,
+                None,
+            );
         };
         if let Some(reason) = target.reason {
-            return TerminalWriteResult {
-                terminal_id: Some(terminal_id),
-                status: TerminalWriteStatus::Error,
-                resolution: target.resolution,
-                candidates: target.candidates,
-                bytes_written: 0,
-                reason: Some(reason),
-            };
+            return make_err(
+                Some(terminal_id),
+                TerminalWriteStatus::Error,
+                target.resolution,
+                target.candidates,
+                Some(reason),
+                None,
+                None,
+            );
         }
-        if data.is_empty() {
-            return TerminalWriteResult {
-                terminal_id: Some(terminal_id),
-                status: TerminalWriteStatus::Error,
-                resolution: target.resolution,
-                candidates: target.candidates,
-                bytes_written: 0,
-                reason: Some("No keystrokes were provided".to_string()),
-            };
+
+        let modes = self.get_terminal_modes(&terminal_id).await;
+        let actual_buffer = modes.active_buffer_name().to_string();
+        let idle_ms = self.human_idle_ms(&terminal_id).await;
+
+        // Enforce terminal Co-op Mode (Watch = hard read-only).
+        let coop_mode = self
+            .terminals
+            .read()
+            .await
+            .get(&terminal_id)
+            .map(|t| t.coop_mode)
+            .unwrap_or(TerminalCoopMode::Drive);
+        if coop_mode == TerminalCoopMode::Watch {
+            return make_err(
+                Some(terminal_id),
+                TerminalWriteStatus::ReadOnly,
+                target.resolution,
+                target.candidates,
+                Some(
+                    "Terminal is in Watch (read-only) mode; the user must switch to Co-pilot or Drive before the agent can send input."
+                        .to_string(),
+                ),
+                Some(actual_buffer),
+                idle_ms,
+            );
         }
-        let decoded = match decode_terminal_escapes(data) {
-            Ok(decoded) => decoded,
-            Err(reason) => {
-                return TerminalWriteResult {
-                    terminal_id: Some(terminal_id),
-                    status: TerminalWriteStatus::Error,
-                    resolution: target.resolution,
-                    candidates: target.candidates,
-                    bytes_written: 0,
-                    reason: Some(reason),
-                };
+
+        // Human-always-wins preemption: if the user typed recently, yield immediately.
+        if let Some(idle) = idle_ms.filter(|ms| *ms < HUMAN_PREEMPT_COOLDOWN_MS) {
+            return make_err(
+                Some(terminal_id),
+                TerminalWriteStatus::HumanTookControl,
+                target.resolution,
+                target.candidates,
+                Some(format!(
+                    "Human typed in this terminal {idle} ms ago (preemption window: {HUMAN_PREEMPT_COOLDOWN_MS} ms). Wait and re-inspect the screen before sending input."
+                )),
+                Some(actual_buffer),
+                Some(idle),
+            );
+        }
+
+        if let Some(expected_buffer) = options.expect_buffer {
+            if !matches!(expected_buffer, "alternate" | "normal") {
+                return make_err(
+                    Some(terminal_id),
+                    TerminalWriteStatus::Error,
+                    target.resolution,
+                    target.candidates,
+                    Some(format!(
+                        "Invalid ExpectBuffer {expected_buffer:?}; expected \"alternate\" or \"normal\""
+                    )),
+                    Some(actual_buffer),
+                    idle_ms,
+                );
             }
+            if expected_buffer != actual_buffer {
+                return make_err(
+                    Some(terminal_id),
+                    TerminalWriteStatus::BufferMismatch,
+                    target.resolution,
+                    target.candidates,
+                    Some(format!(
+                        "Refused write: expected {expected_buffer} buffer, but terminal is in {actual_buffer} buffer"
+                    )),
+                    Some(actual_buffer),
+                    idle_ms,
+                );
+            }
+        }
+
+        let has_data = options.data.is_some_and(|d| !d.is_empty());
+        let has_keys = options.keys.is_some_and(|k| !k.is_empty());
+        if !has_data && !has_keys {
+            return make_err(
+                Some(terminal_id),
+                TerminalWriteStatus::Error,
+                target.resolution,
+                target.candidates,
+                Some("No keystrokes were provided".to_string()),
+                Some(actual_buffer),
+                idle_ms,
+            );
+        }
+
+        let mut initial_data = String::new();
+        if let Some(data) = options.data.filter(|d| !d.is_empty()) {
+            match decode_terminal_escapes(data) {
+                Ok(part) => initial_data.push_str(&part),
+                Err(reason) => {
+                    return make_err(
+                        Some(terminal_id),
+                        TerminalWriteStatus::Error,
+                        target.resolution,
+                        target.candidates,
+                        Some(reason),
+                        Some(actual_buffer),
+                        idle_ms,
+                    );
+                }
+            }
+        }
+
+        let key_steps = if let Some(keys) = options.keys.filter(|k| !k.is_empty()) {
+            let remaining = MAX_TERMINAL_INPUT_BYTES.saturating_sub(initial_data.len());
+            match split_semantic_key_steps(keys, &modes, remaining) {
+                Ok(steps) => steps,
+                Err(reason) => {
+                    return make_err(
+                        Some(terminal_id),
+                        TerminalWriteStatus::Error,
+                        target.resolution,
+                        target.candidates,
+                        Some(reason),
+                        Some(actual_buffer),
+                        idle_ms,
+                    );
+                }
+            }
+        } else {
+            Vec::new()
         };
-        let expected_echo = expected_terminal_echo(&decoded);
-        let echo_start_offset = if expected_echo.is_some() {
+
+        // Combine leading `Data` with the first `Keys` batch when there is no
+        // preceding `Wait:` step so `Data: ":pods", Keys: ["Enter"]` stays one
+        // atomic write.
+        enum ExecChunk {
+            Payload {
+                raw_prefix: String,
+                keys: Vec<String>,
+                hud: String,
+            },
+            WaitMs(u64),
+        }
+
+        let mut plan: Vec<ExecChunk> = Vec::new();
+        let mut step_iter = key_steps.into_iter().peekable();
+        if !initial_data.is_empty() {
+            if let Some(TerminalInputStep::Keys(first_keys)) = step_iter.peek().cloned() {
+                step_iter.next();
+                let hud = format_agent_input_summary(options.data, Some(&first_keys));
+                plan.push(ExecChunk::Payload {
+                    raw_prefix: initial_data,
+                    keys: first_keys,
+                    hud,
+                });
+            } else {
+                let hud = format_agent_input_summary(options.data, None);
+                plan.push(ExecChunk::Payload {
+                    raw_prefix: initial_data,
+                    keys: Vec::new(),
+                    hud,
+                });
+            }
+        }
+        for step in step_iter {
+            match step {
+                TerminalInputStep::Keys(k) => {
+                    let hud = format_agent_input_summary(None, Some(&k));
+                    plan.push(ExecChunk::Payload {
+                        raw_prefix: String::new(),
+                        keys: k,
+                        hud,
+                    });
+                }
+                TerminalInputStep::WaitMs(ms) => plan.push(ExecChunk::WaitMs(ms)),
+            }
+        }
+
+        if plan.is_empty() {
+            return make_err(
+                Some(terminal_id),
+                TerminalWriteStatus::Error,
+                target.resolution,
+                target.candidates,
+                Some("No keystrokes were provided".to_string()),
+                Some(actual_buffer),
+                idle_ms,
+            );
+        }
+
+        let last_payload_idx = plan
+            .iter()
+            .rposition(|chunk| matches!(chunk, ExecChunk::Payload { .. }));
+        let wait_ms = options.wait_for_change_ms.map(|ms| ms.min(10_000));
+        let mut screen_change_rx = None;
+        let mut total_bytes_written: usize = 0;
+
+        for (idx, chunk) in plan.into_iter().enumerate() {
+            match chunk {
+                ExecChunk::WaitMs(ms) => {
+                    if let Some(token) = options.cancel_token.as_ref() {
+                        tokio::select! {
+                            biased;
+                            _ = token.cancelled() => {
+                                let buf = self.get_terminal_modes(&terminal_id).await.active_buffer_name().to_string();
+                                let idle = self.human_idle_ms(&terminal_id).await;
+                                return TerminalWriteResult {
+                                    terminal_id: Some(terminal_id),
+                                    status: TerminalWriteStatus::Cancelled,
+                                    resolution: target.resolution,
+                                    candidates: target.candidates,
+                                    bytes_written: total_bytes_written,
+                                    reason: Some("Paced terminal key sequence cancelled by user".to_string()),
+                                    active_buffer: Some(buf),
+                                    human_idle_ms: idle,
+                                    screen_changed: None,
+                                    fingerprint: None,
+                                    screen: None,
+                                };
+                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
+                        }
+                    } else {
+                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    }
+                }
+                ExecChunk::Payload {
+                    raw_prefix,
+                    keys,
+                    hud,
+                } => {
+                    // Re-check co-op guards before every post-wait step so human
+                    // preemption, Watch toggle, Stop, or TUI exit aborts cleanly.
+                    if idx > 0 {
+                        if options
+                            .cancel_token
+                            .as_ref()
+                            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+                        {
+                            let buf = self.get_terminal_modes(&terminal_id).await.active_buffer_name().to_string();
+                            let idle = self.human_idle_ms(&terminal_id).await;
+                            return TerminalWriteResult {
+                                terminal_id: Some(terminal_id),
+                                status: TerminalWriteStatus::Cancelled,
+                                resolution: target.resolution,
+                                candidates: target.candidates,
+                                bytes_written: total_bytes_written,
+                                reason: Some("Paced terminal key sequence cancelled by user".to_string()),
+                                active_buffer: Some(buf),
+                                human_idle_ms: idle,
+                                screen_changed: None,
+                                fingerprint: None,
+                                screen: None,
+                            };
+                        }
+                        let cur_mode = self
+                            .terminals
+                            .read()
+                            .await
+                            .get(&terminal_id)
+                            .map(|t| t.coop_mode)
+                            .unwrap_or(TerminalCoopMode::Drive);
+                        if cur_mode == TerminalCoopMode::Watch {
+                            let buf = self.get_terminal_modes(&terminal_id).await.active_buffer_name().to_string();
+                            let idle = self.human_idle_ms(&terminal_id).await;
+                            return TerminalWriteResult {
+                                terminal_id: Some(terminal_id),
+                                status: TerminalWriteStatus::ReadOnly,
+                                resolution: target.resolution,
+                                candidates: target.candidates,
+                                bytes_written: total_bytes_written,
+                                reason: Some(
+                                    "Aborted remaining paced keys: terminal switched to Watch (read-only) mode."
+                                        .to_string(),
+                                ),
+                                active_buffer: Some(buf),
+                                human_idle_ms: idle,
+                                screen_changed: None,
+                                fingerprint: None,
+                                screen: None,
+                            };
+                        }
+                        let cur_idle = self.human_idle_ms(&terminal_id).await;
+                        if let Some(idle) = cur_idle.filter(|ms| *ms < HUMAN_PREEMPT_COOLDOWN_MS) {
+                            let buf = self.get_terminal_modes(&terminal_id).await.active_buffer_name().to_string();
+                            return TerminalWriteResult {
+                                terminal_id: Some(terminal_id),
+                                status: TerminalWriteStatus::HumanTookControl,
+                                resolution: target.resolution,
+                                candidates: target.candidates,
+                                bytes_written: total_bytes_written,
+                                reason: Some(format!(
+                                    "Aborted remaining paced keys: human typed {idle} ms ago."
+                                )),
+                                active_buffer: Some(buf),
+                                human_idle_ms: Some(idle),
+                                screen_changed: None,
+                                fingerprint: None,
+                                screen: None,
+                            };
+                        }
+                    }
+
+                    // Re-read live modes so DECCKM/buffer checks reflect state right now.
+                    let live_modes = self.get_terminal_modes(&terminal_id).await;
+                    let live_buffer = live_modes.active_buffer_name().to_string();
+                    if let Some(expected_buffer) = options.expect_buffer {
+                        if expected_buffer != live_buffer {
+                            let idle = self.human_idle_ms(&terminal_id).await;
+                            return TerminalWriteResult {
+                                terminal_id: Some(terminal_id),
+                                status: TerminalWriteStatus::BufferMismatch,
+                                resolution: target.resolution,
+                                candidates: target.candidates,
+                                bytes_written: total_bytes_written,
+                                reason: Some(format!(
+                                    "Refused write: expected {expected_buffer} buffer, but terminal is in {live_buffer} buffer"
+                                )),
+                                active_buffer: Some(live_buffer),
+                                human_idle_ms: idle,
+                                screen_changed: None,
+                                fingerprint: None,
+                                screen: None,
+                            };
+                        }
+                    }
+
+                    let mut decoded = raw_prefix;
+                    if !keys.is_empty() {
+                        let remaining = MAX_TERMINAL_INPUT_BYTES.saturating_sub(decoded.len());
+                        match encode_semantic_keys(&keys, &live_modes, remaining) {
+                            Ok(part) => decoded.push_str(&part),
+                            Err(reason) => {
+                                let idle = self.human_idle_ms(&terminal_id).await;
+                                return TerminalWriteResult {
+                                    terminal_id: Some(terminal_id),
+                                    status: TerminalWriteStatus::Error,
+                                    resolution: target.resolution,
+                                    candidates: target.candidates,
+                                    bytes_written: total_bytes_written,
+                                    reason: Some(reason),
+                                    active_buffer: Some(live_buffer),
+                                    human_idle_ms: idle,
+                                    screen_changed: None,
+                                    fingerprint: None,
+                                    screen: None,
+                                };
+                            }
+                        }
+                    }
+
+                    let expected_echo = expected_terminal_echo(&decoded);
+                    let echo_start_offset = if expected_echo.is_some() {
+                        Some(
+                            self.output_history
+                                .read()
+                                .await
+                                .get(&terminal_id)
+                                .map(|history| history.next_offset)
+                                .unwrap_or_default(),
+                        )
+                    } else {
+                        None
+                    };
+
+                    // Subscribe to screen changes BEFORE writing the final payload chunk
+                    // so fast TUI redraws cannot race ahead of the waiter.
+                    if Some(idx) == last_payload_idx && wait_ms.is_some_and(|ms| ms > 0) {
+                        screen_change_rx = self
+                            .screen_changes
+                            .read()
+                            .await
+                            .get(&terminal_id)
+                            .map(|sender| sender.subscribe());
+                    }
+
+                    if let Err(error) = self
+                        .write_terminal(WriteTerminalRequest {
+                            terminal_id: terminal_id.clone(),
+                            data: decoded.clone(),
+                        })
+                        .await
+                    {
+                        let idle = self.human_idle_ms(&terminal_id).await;
+                        return TerminalWriteResult {
+                            terminal_id: Some(terminal_id),
+                            status: TerminalWriteStatus::Error,
+                            resolution: target.resolution,
+                            candidates: target.candidates,
+                            bytes_written: total_bytes_written,
+                            reason: Some(error.to_string()),
+                            active_buffer: Some(live_buffer),
+                            human_idle_ms: idle,
+                            screen_changed: None,
+                            fingerprint: None,
+                            screen: None,
+                        };
+                    }
+
+                    total_bytes_written = total_bytes_written.saturating_add(decoded.len());
+
+                    if let Some(handle) = self.app_handle.read().await.as_ref() {
+                        let _ = handle.emit(
+                            "terminal-agent-input",
+                            serde_json::json!({
+                                "terminal_id": terminal_id,
+                                "summary": hud,
+                                "bytes_written": decoded.len(),
+                                "timestamp_ms": chrono::Utc::now().timestamp_millis().max(0) as u64,
+                            }),
+                        );
+                    }
+
+                    if let (Some(expected), Some(start_offset)) =
+                        (expected_echo, echo_start_offset)
+                    {
+                        let key = (conversation_id.to_string(), terminal_id.clone());
+                        let mut pending = self.pending_terminal_echoes.lock().await;
+                        let echoes = pending.entry(key).or_default();
+                        if let Some(previous) = echoes
+                            .back_mut()
+                            .filter(|echo| echo.start_offset == start_offset)
+                        {
+                            previous.expected.push_str(&expected);
+                        } else {
+                            if echoes.len() == MAX_PENDING_TERMINAL_ECHOES {
+                                echoes.pop_front();
+                            }
+                            echoes.push_back(PendingTerminalEcho {
+                                start_offset,
+                                expected,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Handle wait-only plan (WaitForChangeMs after a trailing Wait) cleanly.
+        if last_payload_idx.is_none() && wait_ms.is_some_and(|ms| ms > 0) {
+            screen_change_rx = self
+                .screen_changes
+                .read()
+                .await
+                .get(&terminal_id)
+                .map(|sender| sender.subscribe());
+        }
+
+        let (screen_changed, fingerprint) = if let Some(ms) = wait_ms.filter(|ms| *ms > 0) {
+            if let Some(rx) = screen_change_rx.as_mut() {
+                let wait_fut = tokio::time::timeout(std::time::Duration::from_millis(ms), rx.recv());
+                if let Some(token) = options.cancel_token.as_ref() {
+                    tokio::select! {
+                        _ = token.cancelled() => (Some(false), None),
+                        res = wait_fut => match res {
+                            Ok(Ok(event)) => (Some(true), Some(event.fingerprint)),
+                            _ => (Some(false), None),
+                        },
+                    }
+                } else {
+                    match wait_fut.await {
+                        Ok(Ok(event)) => (Some(true), Some(event.fingerprint)),
+                        _ => (Some(false), None),
+                    }
+                }
+            } else {
+                (Some(false), None)
+            }
+        } else {
+            (None, None)
+        };
+
+        let screen = if options.include_screen {
+            let max_chars = if options.max_chars == 0 {
+                16_000
+            } else {
+                options.max_chars.min(40_000)
+            };
             Some(
-                self.output_history
-                    .read()
-                    .await
-                    .get(&terminal_id)
-                    .map(|history| history.next_offset)
-                    .unwrap_or_default(),
+                self.request_terminal_screen_with_options(
+                    conversation_id,
+                    Some(&terminal_id),
+                    TerminalScreenOptions {
+                        max_chars,
+                        since_fingerprint: options.since_fingerprint,
+                        include_row_numbers: options.include_row_numbers,
+                        trim_trailing_spaces: true,
+                    },
+                )
+                .await,
             )
         } else {
             None
         };
 
-        match self
-            .write_terminal(WriteTerminalRequest {
-                terminal_id: terminal_id.clone(),
-                data: decoded.clone(),
-            })
+        let latest_buffer = self
+            .get_terminal_modes(&terminal_id)
             .await
-        {
-            Ok(()) => {
-                if let (Some(expected), Some(start_offset)) = (expected_echo, echo_start_offset) {
-                    let key = (conversation_id.to_string(), terminal_id.clone());
-                    let mut pending = self.pending_terminal_echoes.lock().await;
-                    let echoes = pending.entry(key).or_default();
-                    if let Some(previous) = echoes
-                        .back_mut()
-                        .filter(|echo| echo.start_offset == start_offset)
-                    {
-                        previous.expected.push_str(&expected);
-                    } else {
-                        if echoes.len() == MAX_PENDING_TERMINAL_ECHOES {
-                            echoes.pop_front();
-                        }
-                        echoes.push_back(PendingTerminalEcho {
-                            start_offset,
-                            expected,
-                        });
-                    }
-                }
-                TerminalWriteResult {
-                    terminal_id: Some(terminal_id),
-                    status: TerminalWriteStatus::Written,
-                    resolution: target.resolution,
-                    candidates: target.candidates,
-                    bytes_written: decoded.len(),
-                    reason: None,
-                }
-            }
-            Err(error) => TerminalWriteResult {
-                terminal_id: Some(terminal_id),
-                status: TerminalWriteStatus::Error,
-                resolution: target.resolution,
-                candidates: target.candidates,
-                bytes_written: 0,
-                reason: Some(error.to_string()),
-            },
+            .active_buffer_name()
+            .to_string();
+
+        TerminalWriteResult {
+            terminal_id: Some(terminal_id),
+            status: TerminalWriteStatus::Written,
+            resolution: target.resolution,
+            candidates: target.candidates,
+            bytes_written: total_bytes_written,
+            reason: None,
+            active_buffer: Some(latest_buffer),
+            human_idle_ms: idle_ms,
+            screen_changed,
+            fingerprint,
+            screen,
         }
     }
 
@@ -1341,6 +2214,9 @@ impl TerminalManager {
         }
         self.screen_changes.write().await.remove(terminal_id);
         self.latest_screen_changes.write().await.remove(terminal_id);
+        self.terminal_modes.write().await.remove(terminal_id);
+        self.shell_events.write().await.remove(terminal_id);
+        self.last_human_input.write().await.remove(terminal_id);
         self.ui_ready_updates.write().await.remove(terminal_id);
 
         Ok(())
@@ -1899,543 +2775,6 @@ impl TerminalManager {
         }
     }
 
-    pub async fn request_terminal_screen(
-        &self,
-        conversation_id: &str,
-        terminal_id: Option<&str>,
-        max_chars: usize,
-    ) -> TerminalScreenSnapshot {
-        match self
-            .request_terminal_state(
-                conversation_id,
-                terminal_id,
-                TerminalStateRequestType::Screen,
-                max_chars,
-            )
-            .await
-        {
-            TerminalStateResponse::Screen { snapshot } => snapshot,
-            TerminalStateResponse::Selection { .. }
-            | TerminalStateResponse::DraftWriteback { .. } => unavailable_screen(
-                terminal_id.unwrap_or_default(),
-                "Terminal screen request returned a selection response",
-            ),
-        }
-    }
-
-    pub async fn request_terminal_selection(
-        &self,
-        conversation_id: &str,
-        terminal_id: Option<&str>,
-    ) -> TerminalSelectionSnapshot {
-        match self
-            .request_terminal_state(
-                conversation_id,
-                terminal_id,
-                TerminalStateRequestType::Selection,
-                16_000,
-            )
-            .await
-        {
-            TerminalStateResponse::Selection { selection } => selection,
-            TerminalStateResponse::Screen { .. }
-            | TerminalStateResponse::DraftWriteback { .. } => unavailable_selection(
-                terminal_id.unwrap_or_default(),
-                "Terminal selection request returned a screen response",
-            ),
-        }
-    }
-
-    pub async fn request_terminal_selection_writeback(
-        &self,
-        conversation_id: &str,
-        terminal_id: Option<&str>,
-        replacement_text: &str,
-        mode: TerminalDraftWritebackMode,
-    ) -> TerminalDraftWritebackResult {
-        if replacement_text.chars().count() > 16_000 {
-            return TerminalDraftWritebackResult {
-                terminal_id: terminal_id.unwrap_or_default().to_string(),
-                bridge_reached: false,
-                status: TerminalDraftWritebackStatus::Unavailable,
-                resolution: TerminalTargetResolution::Missing,
-                candidates: Vec::new(),
-                mode: Some(mode),
-                reason: Some("Replacement exceeds the 16000-character limit".to_string()),
-            };
-        }
-
-        let selection = self
-            .request_terminal_selection(conversation_id, terminal_id)
-            .await;
-        if selection.status == TerminalScreenStatus::Unavailable {
-            return TerminalDraftWritebackResult {
-                terminal_id: selection.terminal_id,
-                bridge_reached: selection.bridge_reached,
-                status: TerminalDraftWritebackStatus::Unavailable,
-                resolution: selection.resolution,
-                candidates: selection.candidates,
-                mode: Some(mode),
-                reason: selection.reason,
-            };
-        }
-        if selection.has_selection == Some(false) {
-            return TerminalDraftWritebackResult {
-                terminal_id: selection.terminal_id,
-                bridge_reached: selection.bridge_reached,
-                status: TerminalDraftWritebackStatus::NoSelection,
-                resolution: selection.resolution,
-                candidates: selection.candidates,
-                mode: Some(mode),
-                reason: Some("The terminal has no current selection".to_string()),
-            };
-        }
-        let Some(selected_text) = selection.selection.clone() else {
-            return TerminalDraftWritebackResult {
-                terminal_id: selection.terminal_id,
-                bridge_reached: selection.bridge_reached,
-                status: TerminalDraftWritebackStatus::Unavailable,
-                resolution: selection.resolution,
-                candidates: selection.candidates,
-                mode: Some(mode),
-                reason: Some("The terminal selection state is unknown".to_string()),
-            };
-        };
-        if selection.has_selection != Some(true) {
-            return TerminalDraftWritebackResult {
-                terminal_id: selection.terminal_id,
-                bridge_reached: selection.bridge_reached,
-                status: TerminalDraftWritebackStatus::Unavailable,
-                resolution: selection.resolution,
-                candidates: selection.candidates,
-                mode: Some(mode),
-                reason: Some("The terminal selection state is unknown".to_string()),
-            };
-        }
-        if selection.truncated {
-            return TerminalDraftWritebackResult {
-                terminal_id: selection.terminal_id,
-                bridge_reached: selection.bridge_reached,
-                status: TerminalDraftWritebackStatus::Unavailable,
-                resolution: selection.resolution,
-                candidates: selection.candidates,
-                mode: Some(mode),
-                reason: Some(
-                    "The selection exceeded the safe write-back limit and was truncated"
-                        .to_string(),
-                ),
-            };
-        }
-
-        let terminal_id = selection.terminal_id.clone();
-        let mut response = self
-            .request_terminal_state_with_payload(
-                conversation_id,
-                Some(&terminal_id),
-                TerminalStateRequestType::DraftWriteback,
-                16_000,
-                Some(TerminalDraftWritebackPayload {
-                    selected_text,
-                    replacement_text: replacement_text.to_string(),
-                    mode,
-                }),
-            )
-            .await;
-        match &mut response {
-            TerminalStateResponse::DraftWriteback { result } => {
-                result.resolution = selection.resolution;
-                result.candidates = selection.candidates;
-                result.mode = Some(mode);
-                result.clone()
-            }
-            TerminalStateResponse::Screen { .. } | TerminalStateResponse::Selection { .. } => {
-                TerminalDraftWritebackResult {
-                    terminal_id,
-                    bridge_reached: false,
-                    status: TerminalDraftWritebackStatus::Unavailable,
-                    resolution: selection.resolution,
-                    candidates: selection.candidates,
-                    mode: Some(mode),
-                    reason: Some("Terminal state bridge returned the wrong response type".into()),
-                }
-            }
-        }
-    }
-
-    async fn request_terminal_state(
-        &self,
-        conversation_id: &str,
-        terminal_id: Option<&str>,
-        request_type: TerminalStateRequestType,
-        max_chars: usize,
-    ) -> TerminalStateResponse {
-        self.request_terminal_state_with_payload(
-            conversation_id,
-            terminal_id,
-            request_type,
-            max_chars,
-            None,
-        )
-        .await
-    }
-
-    async fn request_terminal_state_with_payload(
-        &self,
-        conversation_id: &str,
-        terminal_id: Option<&str>,
-        request_type: TerminalStateRequestType,
-        max_chars: usize,
-        writeback_payload: Option<TerminalDraftWritebackPayload>,
-    ) -> TerminalStateResponse {
-        let target = self
-            .resolve_terminal_target(conversation_id, terminal_id)
-            .await;
-        let Some(terminal_id) = target.terminal_id.clone() else {
-            return target.unavailable_state_response(request_type);
-        };
-        if target.resolution == TerminalTargetResolution::Ambiguous
-            || target.resolution == TerminalTargetResolution::Missing
-            || target.reason.is_some()
-        {
-            return target.unavailable_state_response(request_type);
-        }
-        let Some(terminal) = self.get_terminal(&terminal_id).await else {
-            return unavailable_terminal_state_with_resolution(
-                request_type,
-                &terminal_id,
-                "Terminal is closed or unavailable",
-                target.resolution,
-                &target.candidates,
-            );
-        };
-        if request_type == TerminalStateRequestType::DraftWriteback && writeback_payload.is_none() {
-            return unavailable_terminal_state_with_resolution(
-                request_type,
-                &terminal_id,
-                "Draft write-back request is missing its payload",
-                target.resolution,
-                &target.candidates,
-            );
-        }
-
-        let request_id = Uuid::new_v4().to_string();
-        let max_chars = match request_type {
-            TerminalStateRequestType::Screen => max_chars.clamp(1, 40_000),
-            TerminalStateRequestType::Selection | TerminalStateRequestType::DraftWriteback => {
-                max_chars.clamp(1, 16_000)
-            }
-        };
-        let (sender, receiver) = oneshot::channel();
-        let writeback_mode = writeback_payload.as_ref().map(|payload| payload.mode);
-        self.pending_terminal_state_requests.lock().await.insert(
-            request_id.clone(),
-            PendingTerminalStateRequest {
-                terminal_id: terminal_id.clone(),
-                request_type,
-                resolution: target.resolution,
-                candidates: target.candidates.clone(),
-                max_chars,
-                writeback_mode,
-                sender,
-            },
-        );
-
-        let handle = self.app_handle.read().await.clone();
-        let Some(handle) = handle else {
-            self.pending_terminal_state_requests
-                .lock()
-                .await
-                .remove(&request_id);
-            return unavailable_terminal_state_with_resolution(
-                request_type,
-                &terminal_id,
-                "Terminal-state bridge is unavailable because the frontend handle is missing",
-                target.resolution,
-                &target.candidates,
-            );
-        };
-        let event = TerminalStateRequestEvent {
-            request_id: request_id.clone(),
-            conversation_id: conversation_id.to_string(),
-            terminal_id: terminal_id.clone(),
-            terminal_shell: Some(terminal.shell.clone()),
-            request_type,
-            max_chars,
-            selected_text: writeback_payload
-                .as_ref()
-                .map(|payload| payload.selected_text.clone()),
-            replacement_text: writeback_payload
-                .as_ref()
-                .map(|payload| payload.replacement_text.clone()),
-            writeback_mode,
-        };
-        if let Err(error) = handle.emit("terminal-state-request", event) {
-            self.pending_terminal_state_requests
-                .lock()
-                .await
-                .remove(&request_id);
-            return unavailable_terminal_state_with_resolution(
-                request_type,
-                &terminal_id,
-                &format!("Terminal-state bridge could not reach the frontend: {error}"),
-                target.resolution,
-                &target.candidates,
-            );
-        }
-
-        match tokio::time::timeout(std::time::Duration::from_millis(1_500), receiver).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(_)) => {
-                self.pending_terminal_state_requests
-                    .lock()
-                    .await
-                    .remove(&request_id);
-                unavailable_terminal_state_with_resolution(
-                    request_type,
-                    &terminal_id,
-                    "Terminal state request was cancelled",
-                    target.resolution,
-                    &target.candidates,
-                )
-            }
-            Err(_) => {
-                self.pending_terminal_state_requests
-                    .lock()
-                    .await
-                    .remove(&request_id);
-                unavailable_terminal_state_with_resolution(
-                    request_type,
-                    &terminal_id,
-                    "Terminal-state bridge could not reach the frontend within 1500 ms",
-                    target.resolution,
-                    &target.candidates,
-                )
-            }
-        }
-    }
-
-    /// Record a debounced screen-change event reported by the frontend xterm
-    /// bridge. The event becomes the terminal's latest change (so a late
-    /// subscriber can still see it) and is broadcast to current subscribers.
-    /// Returns `false` when the terminal is unknown. The frontend is the
-    /// source of screen changes, so nothing is emitted back to it.
-    pub async fn report_terminal_screen_change(&self, event: TerminalScreenChangeEvent) -> bool {
-        if !self.terminals.read().await.contains_key(&event.terminal_id) {
-            return false;
-        }
-        self.latest_screen_changes
-            .write()
-            .await
-            .insert(event.terminal_id.clone(), event.clone());
-        if let Some(sender) = self.screen_changes.read().await.get(&event.terminal_id) {
-            let _ = sender.send(event);
-        }
-        true
-    }
-
-    /// Wait for the next debounced screen-change event on a terminal owned by
-    /// `conversation_id`. Mirrors `read_terminal`'s target resolution and
-    /// ownership filtering: an unowned or missing terminal reports
-    /// `Missing`, several candidates without focus report `Ambiguous`. Returns
-    /// as soon as a change event arrives after subscription, or an honest
-    /// `Timeout` once `timeout_ms` (capped at 10 s) elapses. The result is a
-    /// signal only — fetch the screen with `request_terminal_screen`.
-    pub async fn wait_for_terminal_change(
-        &self,
-        conversation_id: &str,
-        terminal_id: Option<&str>,
-        timeout_ms: u64,
-    ) -> TerminalScreenChangeWaitResult {
-        let target = self
-            .resolve_terminal_target(conversation_id, terminal_id)
-            .await;
-        if target.resolution == TerminalTargetResolution::Ambiguous {
-            return TerminalScreenChangeWaitResult {
-                terminal_id: None,
-                status: TerminalScreenChangeStatus::Ambiguous,
-                resolution: target.resolution,
-                candidates: target.candidates,
-                reason: target.reason,
-                fingerprint: None,
-                changed_at_ms: None,
-            };
-        }
-        let Some(terminal_id) = target.terminal_id.clone() else {
-            return TerminalScreenChangeWaitResult {
-                terminal_id: None,
-                status: TerminalScreenChangeStatus::Missing,
-                resolution: target.resolution,
-                candidates: target.candidates,
-                reason: target.reason,
-                fingerprint: None,
-                changed_at_ms: None,
-            };
-        };
-
-        let wait_duration = std::time::Duration::from_millis(timeout_ms.min(10_000));
-        let mut receiver = match self
-            .screen_changes
-            .read()
-            .await
-            .get(&terminal_id)
-            .map(|sender| sender.subscribe())
-        {
-            Some(receiver) => receiver,
-            None => {
-                return TerminalScreenChangeWaitResult {
-                    terminal_id: Some(terminal_id),
-                    status: TerminalScreenChangeStatus::Missing,
-                    resolution: target.resolution,
-                    candidates: target.candidates,
-                    reason: Some("Terminal has no screen-change channel".to_string()),
-                    fingerprint: None,
-                    changed_at_ms: None,
-                }
-            }
-        };
-
-        match tokio::time::timeout(wait_duration, receiver.recv()).await {
-            Ok(Ok(event)) => TerminalScreenChangeWaitResult {
-                terminal_id: Some(terminal_id),
-                status: TerminalScreenChangeStatus::Changed,
-                resolution: target.resolution,
-                candidates: target.candidates,
-                reason: None,
-                fingerprint: Some(event.fingerprint),
-                changed_at_ms: Some(event.changed_at_ms),
-            },
-            Ok(Err(_)) => TerminalScreenChangeWaitResult {
-                terminal_id: Some(terminal_id),
-                status: TerminalScreenChangeStatus::Missing,
-                resolution: target.resolution,
-                candidates: target.candidates,
-                reason: Some("Terminal screen-change channel closed".to_string()),
-                fingerprint: None,
-                changed_at_ms: None,
-            },
-            Err(_) => TerminalScreenChangeWaitResult {
-                terminal_id: Some(terminal_id),
-                status: TerminalScreenChangeStatus::Timeout,
-                resolution: target.resolution,
-                candidates: target.candidates,
-                reason: Some(format!(
-                    "No screen change within {} ms",
-                    wait_duration.as_millis()
-                )),
-                fingerprint: None,
-                changed_at_ms: None,
-            },
-        }
-    }
-
-    pub async fn resolve_terminal_state_request(
-        &self,
-        request_id: &str,
-        mut response: TerminalStateResponse,
-    ) -> bool {
-        let pending = self
-            .pending_terminal_state_requests
-            .lock()
-            .await
-            .remove(request_id);
-        let Some(pending) = pending else {
-            return false;
-        };
-        let (response_type, terminal_id) = match &response {
-            TerminalStateResponse::Screen { snapshot } => {
-                (TerminalStateRequestType::Screen, &snapshot.terminal_id)
-            }
-            TerminalStateResponse::Selection { selection } => {
-                (TerminalStateRequestType::Selection, &selection.terminal_id)
-            }
-            TerminalStateResponse::DraftWriteback { result } => {
-                (TerminalStateRequestType::DraftWriteback, &result.terminal_id)
-            }
-        };
-        if response_type != pending.request_type || terminal_id != &pending.terminal_id {
-            let mut unavailable = unavailable_terminal_state_with_resolution(
-                pending.request_type,
-                &pending.terminal_id,
-                "Terminal state response did not match its request",
-                pending.resolution,
-                &pending.candidates,
-            );
-            set_terminal_state_bridge_reached(&mut unavailable, true);
-            if let TerminalStateResponse::DraftWriteback { result } = &mut unavailable {
-                result.mode = pending.writeback_mode;
-            }
-            let _ = pending.sender.send(unavailable);
-            return false;
-        }
-
-        match &mut response {
-            TerminalStateResponse::Screen { snapshot } => {
-                snapshot.viewport_text = truncate_chars(
-                    &snapshot.viewport_text,
-                    pending.max_chars,
-                    &mut snapshot.truncated,
-                );
-                snapshot.captured_at =
-                    truncate_chars(&snapshot.captured_at, 64, &mut snapshot.truncated);
-                if let Some(reason) = snapshot.reason.as_mut() {
-                    *reason = truncate_chars(reason, 512, &mut snapshot.truncated);
-                }
-                if let Some(active_buffer) = snapshot.active_buffer.as_mut() {
-                    *active_buffer = truncate_chars(active_buffer, 32, &mut snapshot.truncated);
-                }
-                if let Some(selection) = snapshot.selection.as_mut() {
-                    if selection.chars().count() > 4_096 {
-                        *selection = truncate_chars(selection, 4_096, &mut snapshot.truncated);
-                    }
-                }
-            }
-            TerminalStateResponse::Selection { selection } => {
-                if let Some(selected_text) = selection.selection.as_ref() {
-                    selection.selection = Some(truncate_chars(
-                        selected_text,
-                        pending.max_chars,
-                        &mut selection.truncated,
-                    ));
-                }
-                selection.captured_at =
-                    truncate_chars(&selection.captured_at, 64, &mut selection.truncated);
-                if let Some(shell) = selection.terminal_shell.as_mut() {
-                    *shell = truncate_chars(shell, 128, &mut selection.truncated);
-                }
-                if let Some(reason) = selection.reason.as_mut() {
-                    *reason = truncate_chars(reason, 512, &mut selection.truncated);
-                }
-                if selection.status == TerminalScreenStatus::Unavailable {
-                    selection.selection = None;
-                    selection.has_selection = None;
-                } else if let Some(selected_text) = selection.selection.as_ref() {
-                    selection.has_selection = Some(!selected_text.is_empty());
-                } else {
-                    selection.status = TerminalScreenStatus::Unavailable;
-                    selection.has_selection = None;
-                    selection.reason = Some(
-                        "Frontend did not provide the current selection state".to_string(),
-                    );
-                }
-            }
-            TerminalStateResponse::DraftWriteback { result } => {
-                result.bridge_reached = true;
-                if let Some(reason) = result.reason.as_mut() {
-                    let mut truncated = false;
-                    *reason = truncate_chars(reason, 512, &mut truncated);
-                }
-                result.mode = pending.writeback_mode.or(result.mode);
-            }
-        }
-        set_terminal_state_resolution(
-            &mut response,
-            pending.resolution,
-            &pending.candidates,
-        );
-        set_terminal_state_bridge_reached(&mut response, true);
-        pending.sender.send(response).is_ok()
-    }
-
     pub async fn send_output(&self, terminal_id: &str, data: &str) -> Result<()> {
         self.clone_inner().emit_terminal_output(terminal_id, data).await
     }
@@ -2446,6 +2785,8 @@ impl TerminalManager {
             sessions: Arc::clone(&self.sessions),
             output_history: Arc::clone(&self.output_history),
             output_updates: Arc::clone(&self.output_updates),
+            terminal_modes: Arc::clone(&self.terminal_modes),
+            shell_events: Arc::clone(&self.shell_events),
             app_handle: Arc::clone(&self.app_handle),
         }
     }
@@ -2457,6 +2798,8 @@ struct TerminalManagerInner {
     sessions: Arc<RwLock<HashMap<String, TerminalSessionControl>>>,
     output_history: Arc<RwLock<HashMap<String, OutputHistory>>>,
     output_updates: Arc<RwLock<HashMap<String, watch::Sender<u64>>>>,
+    terminal_modes: Arc<RwLock<HashMap<String, TerminalModeTracker>>>,
+    shell_events: Arc<RwLock<HashMap<String, broadcast::Sender<TerminalShellEvent>>>>,
     app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
 }
 
@@ -2712,7 +3055,21 @@ impl TerminalManagerInner {
                 entry.start_offset = entry.start_offset.saturating_add(drain_len as u64);
             }
         }
+        let shell_events = {
+            let mut modes = self.terminal_modes.write().await;
+            modes
+                .entry(terminal_id.to_string())
+                .or_default()
+                .feed(data)
+        };
         drop(terminals);
+        if !shell_events.is_empty() {
+            if let Some(sender) = self.shell_events.read().await.get(terminal_id) {
+                for event in shell_events {
+                    let _ = sender.send(event);
+                }
+            }
+        }
         if let Some(sender) = self.output_updates.read().await.get(terminal_id) {
             sender.send_modify(|revision| *revision = revision.wrapping_add(1));
         }
@@ -2918,8 +3275,9 @@ mod tests {
                 assert!(selection.truncated);
                 assert!(selection.bridge_reached);
             }
-            TerminalStateResponse::Screen { .. } => panic!("expected selection response"),
-            TerminalStateResponse::DraftWriteback { .. } => {
+            TerminalStateResponse::Screen { .. }
+            | TerminalStateResponse::DraftWriteback { .. }
+            | TerminalStateResponse::Image { .. } => {
                 panic!("expected selection response")
             }
         }
@@ -2972,8 +3330,9 @@ mod tests {
                 assert_eq!(selection.has_selection, None);
                 assert_eq!(selection.selection, None);
             }
-            TerminalStateResponse::Screen { .. } => panic!("expected unavailable selection"),
-            TerminalStateResponse::DraftWriteback { .. } => {
+            TerminalStateResponse::Screen { .. }
+            | TerminalStateResponse::DraftWriteback { .. }
+            | TerminalStateResponse::Image { .. } => {
                 panic!("expected unavailable selection")
             }
         }
@@ -3025,7 +3384,9 @@ mod tests {
                 assert_eq!(result.mode, Some(TerminalDraftWritebackMode::Append));
                 assert!(result.bridge_reached);
             }
-            TerminalStateResponse::Screen { .. } | TerminalStateResponse::Selection { .. } => {
+            TerminalStateResponse::Screen { .. }
+            | TerminalStateResponse::Selection { .. }
+            | TerminalStateResponse::Image { .. } => {
                 panic!("expected draft write-back response")
             }
         }
@@ -3099,7 +3460,8 @@ mod tests {
                 assert_eq!(selection.selection.as_deref(), Some("selected"));
             }
             TerminalStateResponse::Screen { .. }
-            | TerminalStateResponse::DraftWriteback { .. } => {
+            | TerminalStateResponse::DraftWriteback { .. }
+            | TerminalStateResponse::Image { .. } => {
                 panic!("expected surviving selection response")
             }
         }
@@ -3358,5 +3720,853 @@ mod tests {
         assert_eq!(unowned.status, TerminalScreenChangeStatus::Missing);
 
         manager.kill_terminal(&terminal.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_terminal_expect_buffer_enforces_active_buffer_guard() {
+        let (manager, temp) = test_manager().await;
+        let terminal = manager
+            .spawn_terminal(SpawnTerminalRequest {
+                shell: Some("/bin/sh".to_string()),
+                args: Some(vec!["-c".to_string(), "cat".to_string()]),
+                cwd: Some(temp.path().to_string_lossy().to_string()),
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+        manager
+            .assign_terminal_to_conversation(&terminal.id, "conversation-a")
+            .await
+            .unwrap();
+
+        let refused = manager
+            .write_terminal_with_options(
+                "conversation-a",
+                Some(&terminal.id),
+                TerminalWriteOptions {
+                    keys: Some(&["Up".to_string()]),
+                    expect_buffer: Some("alternate"),
+                    ..TerminalWriteOptions::default()
+                },
+            )
+            .await;
+        assert_eq!(refused.status, TerminalWriteStatus::BufferMismatch);
+        assert_eq!(refused.bytes_written, 0);
+        assert_eq!(refused.active_buffer.as_deref(), Some("normal"));
+
+        // Enter alternate buffer via PTY output tracking.
+        manager
+            .clone_inner()
+            .emit_terminal_output(&terminal.id, "\x1b[?1049h\x1b[?1h")
+            .await
+            .unwrap();
+
+        let allowed = manager
+            .write_terminal_with_options(
+                "conversation-a",
+                Some(&terminal.id),
+                TerminalWriteOptions {
+                    keys: Some(&["Up".to_string()]),
+                    expect_buffer: Some("alternate"),
+                    ..TerminalWriteOptions::default()
+                },
+            )
+            .await;
+        assert_eq!(allowed.status, TerminalWriteStatus::Written);
+        assert_eq!(allowed.bytes_written, 3);
+        assert_eq!(allowed.active_buffer.as_deref(), Some("alternate"));
+
+        let refused_normal = manager
+            .write_terminal_with_options(
+                "conversation-a",
+                Some(&terminal.id),
+                TerminalWriteOptions {
+                    data: Some("ls\r"),
+                    expect_buffer: Some("normal"),
+                    ..TerminalWriteOptions::default()
+                },
+            )
+            .await;
+        assert_eq!(refused_normal.status, TerminalWriteStatus::BufferMismatch);
+        assert_eq!(refused_normal.bytes_written, 0);
+
+        manager.kill_terminal(&terminal.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_terminal_wait_for_change_subscribes_before_write() {
+        let (manager, temp) = test_manager().await;
+        let terminal = manager
+            .spawn_terminal(SpawnTerminalRequest {
+                shell: Some("/bin/sh".to_string()),
+                args: Some(vec!["-c".to_string(), "cat".to_string()]),
+                cwd: Some(temp.path().to_string_lossy().to_string()),
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+        manager
+            .assign_terminal_to_conversation(&terminal.id, "conversation-a")
+            .await
+            .unwrap();
+
+        let reporter = {
+            let manager = manager.clone();
+            let terminal_id = terminal.id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                manager
+                    .report_terminal_screen_change(TerminalScreenChangeEvent {
+                        terminal_id,
+                        conversation_id: "conversation-a".to_string(),
+                        fingerprint: "fp-after-write".to_string(),
+                        changed_at_ms: 42,
+                    })
+                    .await
+            })
+        };
+
+        let result = manager
+            .write_terminal_with_options(
+                "conversation-a",
+                Some(&terminal.id),
+                TerminalWriteOptions {
+                    data: Some("hi"),
+                    keys: Some(&["Enter".to_string()]),
+                    wait_for_change_ms: Some(1_500),
+                    ..TerminalWriteOptions::default()
+                },
+            )
+            .await;
+        assert!(reporter.await.unwrap());
+        assert_eq!(result.status, TerminalWriteStatus::Written);
+        assert_eq!(result.bytes_written, 3);
+        assert_eq!(result.screen_changed, Some(true));
+        assert_eq!(result.fingerprint.as_deref(), Some("fp-after-write"));
+
+        let timed_out = manager
+            .write_terminal_with_options(
+                "conversation-a",
+                Some(&terminal.id),
+                TerminalWriteOptions {
+                    keys: Some(&["Space".to_string()]),
+                    wait_for_change_ms: Some(60),
+                    ..TerminalWriteOptions::default()
+                },
+            )
+            .await;
+        assert_eq!(timed_out.status, TerminalWriteStatus::Written);
+        assert_eq!(timed_out.screen_changed, Some(false));
+        assert_eq!(timed_out.fingerprint, None);
+
+        manager.kill_terminal(&terminal.id).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_terminal_semantic_keys_delivers_curses_arrows_under_decckm() {
+        let python = match std::process::Command::new("python3")
+            .arg("-c")
+            .arg("import curses")
+            .status()
+        {
+            Ok(status) if status.success() => "python3",
+            _ => return,
+        };
+
+        let (manager, temp) = test_manager().await;
+        let script = r#"import curses
+s = curses.initscr()
+s.keypad(True)
+curses.noecho()
+curses.cbreak()
+k1 = s.getch()
+k2 = s.getch()
+curses.endwin()
+print(f"RESULT:{k1 == curses.KEY_UP}:{k2 == curses.KEY_DOWN}", flush=True)
+"#;
+        let terminal = manager
+            .spawn_terminal(SpawnTerminalRequest {
+                shell: Some(python.to_string()),
+                args: Some(vec!["-c".to_string(), script.to_string()]),
+                cwd: Some(temp.path().to_string_lossy().to_string()),
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+        manager
+            .assign_terminal_to_conversation(&terminal.id, "conversation-a")
+            .await
+            .unwrap();
+
+        // Wait for curses to emit smkx (\x1b[?1h) and smcup (\x1b[?1049h).
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let modes = manager.get_terminal_modes(&terminal.id).await;
+            if modes.application_cursor_keys && modes.alternate_buffer {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "curses did not enter DECCKM + alternate buffer; modes={modes:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let write_result = manager
+            .write_terminal_with_options(
+                "conversation-a",
+                Some(&terminal.id),
+                TerminalWriteOptions {
+                    keys: Some(&["Up".to_string(), "Down".to_string()]),
+                    expect_buffer: Some("alternate"),
+                    ..TerminalWriteOptions::default()
+                },
+            )
+            .await;
+        assert_eq!(write_result.status, TerminalWriteStatus::Written);
+        // SS3 Up (\x1bOA) + SS3 Down (\x1bOB) = 6 bytes.
+        assert_eq!(write_result.bytes_written, 6);
+
+        let read_result = manager
+            .read_terminal(
+                "conversation-a",
+                Some(&terminal.id),
+                TerminalReadSince::Offset(0),
+                3_000,
+                Some("RESULT:True:True"),
+                16_000,
+            )
+            .await;
+        assert_eq!(
+            read_result.match_found,
+            Some(true),
+            "expected curses to decode semantic Up/Down under DECCKM; output={:?}",
+            read_result.new_output
+        );
+
+        manager.kill_terminal(&terminal.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_for_terminal_change_with_include_screen_attaches_screen_snapshot() {
+        let (manager, temp) = test_manager().await;
+        let terminal = manager
+            .spawn_terminal(SpawnTerminalRequest {
+                shell: Some("/bin/sh".to_string()),
+                args: Some(vec!["-c".to_string(), "sleep 60".to_string()]),
+                cwd: Some(temp.path().to_string_lossy().to_string()),
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+        manager
+            .assign_terminal_to_conversation(&terminal.id, "conversation-a")
+            .await
+            .unwrap();
+
+        let reporter = {
+            let manager = manager.clone();
+            let terminal_id = terminal.id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                manager
+                    .report_terminal_screen_change(TerminalScreenChangeEvent {
+                        terminal_id,
+                        conversation_id: "conversation-a".to_string(),
+                        fingerprint: "fp-with-screen".to_string(),
+                        changed_at_ms: 77,
+                    })
+                    .await
+            })
+        };
+
+        let result = manager
+            .wait_for_terminal_change_with_options(
+                "conversation-a",
+                Some(&terminal.id),
+                1_500,
+                true,
+                8_000,
+            )
+            .await;
+        assert!(reporter.await.unwrap());
+        assert_eq!(result.status, TerminalScreenChangeStatus::Changed);
+        assert_eq!(result.fingerprint.as_deref(), Some("fp-with-screen"));
+        // Without a live frontend WebView, request_terminal_screen returns an honest unavailable snapshot.
+        let screen = result
+            .screen
+            .expect("IncludeScreen=true must attach a screen snapshot");
+        assert_eq!(screen.terminal_id, terminal.id);
+
+        manager.kill_terminal(&terminal.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn coop_mode_watch_blocks_writes_and_allows_highlights() {
+        let (manager, temp) = test_manager().await;
+        let terminal = manager
+            .spawn_terminal(SpawnTerminalRequest {
+                shell: Some("/bin/sh".to_string()),
+                args: Some(vec!["-c".to_string(), "cat".to_string()]),
+                cwd: Some(temp.path().to_string_lossy().to_string()),
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+        manager
+            .assign_terminal_to_conversation(&terminal.id, "conversation-a")
+            .await
+            .unwrap();
+
+        assert_eq!(terminal.coop_mode, TerminalCoopMode::Drive);
+
+        // Switch to Watch (read-only): writes must be hard-blocked, highlights allowed.
+        let updated = manager
+            .set_terminal_coop_mode(&terminal.id, TerminalCoopMode::Watch)
+            .await
+            .unwrap();
+        assert_eq!(updated.coop_mode, TerminalCoopMode::Watch);
+
+        let blocked = manager
+            .write_terminal_with_options(
+                "conversation-a",
+                Some(&terminal.id),
+                TerminalWriteOptions {
+                    keys: Some(&["Enter".to_string()]),
+                    ..TerminalWriteOptions::default()
+                },
+            )
+            .await;
+        assert_eq!(blocked.status, TerminalWriteStatus::ReadOnly);
+        assert_eq!(blocked.bytes_written, 0);
+
+        let highlight = manager
+            .highlight_terminal_region(
+                "conversation-a",
+                Some(&terminal.id),
+                5,
+                2,
+                Some(10),
+                Some(20),
+                Some("CrashLoopBackOff".to_string()),
+                4_000,
+            )
+            .await;
+        assert_eq!(highlight.status, "highlighted");
+        assert_eq!(highlight.terminal_id.as_deref(), Some(terminal.id.as_str()));
+
+        // Switch back to Drive: write succeeds again.
+        manager
+            .set_terminal_coop_mode(&terminal.id, TerminalCoopMode::Drive)
+            .await
+            .unwrap();
+        let allowed = manager
+            .write_terminal_with_options(
+                "conversation-a",
+                Some(&terminal.id),
+                TerminalWriteOptions {
+                    keys: Some(&["Enter".to_string()]),
+                    ..TerminalWriteOptions::default()
+                },
+            )
+            .await;
+        assert_eq!(allowed.status, TerminalWriteStatus::Written);
+        assert_eq!(allowed.bytes_written, 1);
+
+        manager.kill_terminal(&terminal.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn human_input_preempts_agent_writes_during_cooldown() {
+        let (manager, temp) = test_manager().await;
+        let terminal = manager
+            .spawn_terminal(SpawnTerminalRequest {
+                shell: Some("/bin/sh".to_string()),
+                args: Some(vec!["-c".to_string(), "cat".to_string()]),
+                cwd: Some(temp.path().to_string_lossy().to_string()),
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+        manager
+            .assign_terminal_to_conversation(&terminal.id, "conversation-a")
+            .await
+            .unwrap();
+
+        manager.record_human_input(&terminal.id).await;
+        let preempted = manager
+            .write_terminal_with_options(
+                "conversation-a",
+                Some(&terminal.id),
+                TerminalWriteOptions {
+                    data: Some("agent-input"),
+                    ..TerminalWriteOptions::default()
+                },
+            )
+            .await;
+        assert_eq!(preempted.status, TerminalWriteStatus::HumanTookControl);
+        assert_eq!(preempted.bytes_written, 0);
+        assert!(preempted.human_idle_ms.is_some());
+
+        manager.kill_terminal(&terminal.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_terminal_wakes_on_osc_133_non_zero_exit_pattern_and_cancel() {
+        let (manager, temp) = test_manager().await;
+        let terminal = manager
+            .spawn_terminal(SpawnTerminalRequest {
+                shell: Some("/bin/sh".to_string()),
+                args: Some(vec!["-c".to_string(), "sleep 60".to_string()]),
+                cwd: Some(temp.path().to_string_lossy().to_string()),
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+        manager
+            .assign_terminal_to_conversation(&terminal.id, "conversation-a")
+            .await
+            .unwrap();
+
+        // 1. NonZeroExit ignores exit 0 and wakes on exit 42.
+        let token1 = tokio_util::sync::CancellationToken::new();
+        let watcher1 = {
+            let manager = manager.clone();
+            let tid = terminal.id.clone();
+            tokio::spawn(async move {
+                manager
+                    .watch_terminal(
+                        "conversation-a",
+                        Some(&tid),
+                        TerminalWatchTarget::NonZeroExit,
+                        None,
+                        2_000,
+                        false,
+                        16_000,
+                        token1,
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        manager
+            .clone_inner()
+            .emit_terminal_output(&terminal.id, "\x1b]133;C\x07ok\n\x1b]133;D;0\x07")
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        manager
+            .clone_inner()
+            .emit_terminal_output(&terminal.id, "\x1b]133;C\x07boom\n\x1b]133;D;42\x07")
+            .await
+            .unwrap();
+
+        let res1 = watcher1.await.unwrap();
+        assert_eq!(res1.status, TerminalWatchStatus::CommandExited);
+        assert_eq!(res1.exit_code, Some(42));
+        assert_eq!(res1.shell_state.last_exit_code, Some(42));
+
+        // 2. Pattern matching wakes on regex line match.
+        let token2 = tokio_util::sync::CancellationToken::new();
+        let watcher2 = {
+            let manager = manager.clone();
+            let tid = terminal.id.clone();
+            tokio::spawn(async move {
+                manager
+                    .watch_terminal(
+                        "conversation-a",
+                        Some(&tid),
+                        TerminalWatchTarget::Pattern,
+                        Some(r"BUILD_FAILED:\s+\d+"),
+                        2_000,
+                        false,
+                        16_000,
+                        token2,
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        manager
+            .clone_inner()
+            .emit_terminal_output(&terminal.id, "compiling...\nBUILD_FAILED: 7\n")
+            .await
+            .unwrap();
+        let res2 = watcher2.await.unwrap();
+        assert_eq!(res2.status, TerminalWatchStatus::Matched);
+        assert_eq!(res2.matched_line.as_deref(), Some("BUILD_FAILED: 7"));
+
+        // 3. Cancellation halts the watch immediately.
+        let token3 = tokio_util::sync::CancellationToken::new();
+        let cancel_trigger = token3.clone();
+        let watcher3 = {
+            let manager = manager.clone();
+            let tid = terminal.id.clone();
+            tokio::spawn(async move {
+                manager
+                    .watch_terminal(
+                        "conversation-a",
+                        Some(&tid),
+                        TerminalWatchTarget::Any,
+                        None,
+                        10_000,
+                        false,
+                        16_000,
+                        token3,
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        cancel_trigger.cancel();
+        let res3 = watcher3.await.unwrap();
+        assert_eq!(res3.status, TerminalWatchStatus::Cancelled);
+
+        manager.kill_terminal(&terminal.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_state_bridge_correlates_image_responses() {
+        let (manager, _temp) = test_manager().await;
+        let (tx, rx) = oneshot::channel();
+        manager.pending_terminal_state_requests.lock().await.insert(
+            "img-req-1".to_string(),
+            PendingTerminalStateRequest {
+                terminal_id: "term-1".to_string(),
+                request_type: TerminalStateRequestType::Image,
+                resolution: TerminalTargetResolution::Explicit,
+                candidates: Vec::new(),
+                max_chars: 16_000,
+                writeback_mode: None,
+                sender: tx,
+            },
+        );
+        let ok = manager
+            .resolve_terminal_state_request(
+                "img-req-1",
+                TerminalStateResponse::Image {
+                    image: TerminalImageSnapshot {
+                        status: TerminalScreenStatus::Available,
+                        bridge_reached: false,
+                        terminal_id: "term-1".to_string(),
+                        resolution: TerminalTargetResolution::Missing,
+                        candidates: Vec::new(),
+                        captured_at: "2026-12-17T00:00:00Z".to_string(),
+                        width: 640,
+                        height: 400,
+                        rows: 24,
+                        cols: 80,
+                        active_buffer: Some("alternate".to_string()),
+                        mime_type: "image/png".to_string(),
+                        data_base64: Some("iVBORw0KGgo=".to_string()),
+                        reason: None,
+                    },
+                },
+            )
+            .await;
+        assert!(ok);
+        match rx.await.unwrap() {
+            TerminalStateResponse::Image { image } => {
+                assert_eq!(image.status, TerminalScreenStatus::Available);
+                assert!(image.bridge_reached);
+                assert_eq!(image.resolution, TerminalTargetResolution::Explicit);
+                assert_eq!(image.width, 640);
+                assert_eq!(image.data_base64.as_deref(), Some("iVBORw0KGgo="));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn write_terminal_paced_wait_steps_execute_and_abort_on_cancel_or_human_input() {
+        let (manager, temp) = test_manager().await;
+        let terminal = manager
+            .spawn_terminal(SpawnTerminalRequest {
+                shell: Some("/bin/sh".to_string()),
+                args: Some(vec!["-c".to_string(), "cat".to_string()]),
+                cwd: Some(temp.path().to_string_lossy().to_string()),
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+        manager
+            .assign_terminal_to_conversation(&terminal.id, "conversation-a")
+            .await
+            .unwrap();
+
+        // 1. Paced sequence writes both chunks separated by Wait:60ms.
+        let started = tokio::time::Instant::now();
+        let keys = vec!["a".to_string(), "Wait:60ms".to_string(), "b".to_string()];
+        let ok = manager
+            .write_terminal_with_options(
+                "conversation-a",
+                Some(&terminal.id),
+                TerminalWriteOptions {
+                    keys: Some(&keys),
+                    ..TerminalWriteOptions::default()
+                },
+            )
+            .await;
+        assert_eq!(ok.status, TerminalWriteStatus::Written);
+        assert_eq!(ok.bytes_written, 2);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(50));
+
+        // 2. Cancellation aborts mid-wait after writing only the first chunk.
+        let token = tokio_util::sync::CancellationToken::new();
+        let cancel_trigger = token.clone();
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            cancel_trigger.cancel();
+        });
+        let long_keys = vec!["x".to_string(), "Wait:5000ms".to_string(), "y".to_string()];
+        let cancelled = manager
+            .write_terminal_with_options(
+                "conversation-a",
+                Some(&terminal.id),
+                TerminalWriteOptions {
+                    keys: Some(&long_keys),
+                    cancel_token: Some(token),
+                    ..TerminalWriteOptions::default()
+                },
+            )
+            .await;
+        cancel_task.await.unwrap();
+        assert_eq!(cancelled.status, TerminalWriteStatus::Cancelled);
+        assert_eq!(cancelled.bytes_written, 1);
+
+        // 3. Human keypress during wait preempts remaining paced steps.
+        let human_manager = manager.clone();
+        let human_tid = terminal.id.clone();
+        let human_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            human_manager.record_human_input(&human_tid).await;
+        });
+        let preempt_keys = vec!["p".to_string(), "Wait:90ms".to_string(), "q".to_string()];
+        let preempted = manager
+            .write_terminal_with_options(
+                "conversation-a",
+                Some(&terminal.id),
+                TerminalWriteOptions {
+                    keys: Some(&preempt_keys),
+                    ..TerminalWriteOptions::default()
+                },
+            )
+            .await;
+        human_task.await.unwrap();
+        assert_eq!(preempted.status, TerminalWriteStatus::HumanTookControl);
+        assert_eq!(preempted.bytes_written, 1);
+
+        manager.kill_terminal(&terminal.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_terminal_matches_ansi_colored_output_lines() {
+        let (manager, temp) = test_manager().await;
+        let terminal = manager
+            .spawn_terminal(SpawnTerminalRequest {
+                shell: Some("/bin/sh".to_string()),
+                args: Some(vec!["-c".to_string(), "sleep 60".to_string()]),
+                cwd: Some(temp.path().to_string_lossy().to_string()),
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+        manager
+            .assign_terminal_to_conversation(&terminal.id, "conversation-a")
+            .await
+            .unwrap();
+
+        let token = tokio_util::sync::CancellationToken::new();
+        let watcher = {
+            let manager = manager.clone();
+            let tid = terminal.id.clone();
+            tokio::spawn(async move {
+                manager
+                    .watch_terminal(
+                        "conversation-a",
+                        Some(&tid),
+                        TerminalWatchTarget::Pattern,
+                        Some(r"GAME OVER — score \d+"),
+                        2_000,
+                        false,
+                        16_000,
+                        token,
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        manager
+            .clone_inner()
+            .emit_terminal_output(&terminal.id, "\x1b[7m GAME OVER — score 3 \x1b[0m\n")
+            .await
+            .unwrap();
+
+        let result = watcher.await.unwrap();
+        assert_eq!(result.status, TerminalWatchStatus::Matched);
+        assert_eq!(result.matched_line.as_deref(), Some("GAME OVER — score 3"));
+
+        manager.kill_terminal(&terminal.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_terminal_state_request_rejects_oversized_image_base64() {
+        let (manager, _tmp) = test_manager().await;
+        let terminal = manager
+            .spawn_terminal(SpawnTerminalRequest {
+                shell: Some("/bin/cat".to_string()),
+                args: Some(vec![]),
+                cwd: None,
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        manager.pending_terminal_state_requests.lock().await.insert(
+            "req-img-big".to_string(),
+            PendingTerminalStateRequest {
+                terminal_id: terminal.id.clone(),
+                request_type: TerminalStateRequestType::Image,
+                resolution: TerminalTargetResolution::Explicit,
+                candidates: vec![terminal.id.clone()],
+                max_chars: 16_000,
+                writeback_mode: None,
+                sender: tx,
+            },
+        );
+
+        let oversized = "A".repeat(8 * 1024 * 1024 + 16);
+        let ok = manager
+            .resolve_terminal_state_request(
+                "req-img-big",
+                TerminalStateResponse::Image {
+                    image: TerminalImageSnapshot {
+                        terminal_id: terminal.id.clone(),
+                        bridge_reached: true,
+                        status: TerminalScreenStatus::Available,
+                        resolution: TerminalTargetResolution::Explicit,
+                        candidates: vec![terminal.id.clone()],
+                        captured_at: "2026-12-17T00:00:00Z".to_string(),
+                        mime_type: "image/png".to_string(),
+                        width: 100,
+                        height: 100,
+                        rows: 24,
+                        cols: 80,
+                        active_buffer: Some("normal".to_string()),
+                        data_base64: Some(oversized),
+                        reason: None,
+                    },
+                },
+            )
+            .await;
+        assert!(ok);
+
+        let response = rx.await.unwrap();
+        match response {
+            TerminalStateResponse::Image { image } => {
+                assert_eq!(image.status, TerminalScreenStatus::Unavailable);
+                assert!(image.data_base64.is_none());
+                assert!(image
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("size limit")));
+            }
+            other => panic!("expected Image response, got {:?}", other),
+        }
+
+        manager.kill_terminal(&terminal.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_for_terminal_change_cancellable_returns_promptly_on_cancel() {
+        let (manager, _tmp) = test_manager().await;
+        let terminal = manager
+            .spawn_terminal(SpawnTerminalRequest {
+                shell: Some("/bin/cat".to_string()),
+                args: Some(vec![]),
+                cwd: None,
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+        manager
+            .assign_terminal_to_conversation(&terminal.id, "conv-cancel")
+            .await
+            .unwrap();
+
+        let token = tokio_util::sync::CancellationToken::new();
+        let wait_task = {
+            let manager = manager.clone();
+            let tid = terminal.id.clone();
+            let token = token.clone();
+            tokio::spawn(async move {
+                manager
+                    .wait_for_terminal_change_cancellable(
+                        "conv-cancel",
+                        Some(&tid),
+                        10_000,
+                        false,
+                        16_000,
+                        Some(token),
+                    )
+                    .await
+            })
+        };
+
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        token.cancel();
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), wait_task)
+            .await
+            .expect("wait should exit promptly on cancel")
+            .unwrap();
+        assert_eq!(res.status, TerminalScreenChangeStatus::Timeout);
+        assert!(res
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("cancelled")));
+
+        manager.kill_terminal(&terminal.id).await.unwrap();
+    }
+
+    #[test]
+    fn terminal_screen_snapshot_compact_for_llm_strips_colors_and_duplicate_diff_text() {
+        let mut snap = unavailable_screen("t1", "ok");
+        snap.status = TerminalScreenStatus::Available;
+        snap.reason = None;
+        snap.viewport_text = "01: updated row".to_string();
+        snap.viewport_colors = vec!["7".to_string(), "6,7".to_string()];
+        snap.diff_applied = true;
+        snap.changed_rows = vec![TerminalChangedRow {
+            row: 1,
+            text: "updated row".to_string(),
+        }];
+        snap.highlighted_rows = vec![TerminalHighlightedRow {
+            row: 1,
+            text: "updated row".to_string(),
+            style: "bg".to_string(),
+        }];
+
+        snap.compact_for_llm();
+        assert!(snap.viewport_colors.is_empty());
+        assert!(snap.viewport_text.is_empty());
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(!json.contains("viewport_colors"));
+        assert!(!json.contains("viewport_text"));
+        assert!(json.contains("changed_rows"));
+        assert!(json.contains("highlighted_rows"));
     }
 }

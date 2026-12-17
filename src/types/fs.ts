@@ -43,6 +43,7 @@ export type FileEntry = DirEntry;
 export interface ListDirResponse {
   path: string;
   entries: DirEntry[];
+  truncated?: boolean;
 }
 
 export interface CreateDirRequest {

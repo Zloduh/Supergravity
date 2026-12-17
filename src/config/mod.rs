@@ -866,7 +866,7 @@ impl ConfigManager {
         }
 
         let toml = toml::to_string_pretty(config)?;
-        tokio::fs::write(&self.config_path, &toml).await?;
+        crate::fs::write_atomic(&self.config_path, toml.as_bytes(), true).await?;
         *self.disk_snapshot.write().await = Some(toml);
         Ok(())
     }

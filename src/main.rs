@@ -266,15 +266,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_positioner::init())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             // File operations
@@ -293,6 +289,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Terminal operations
             commands::terminal::spawn_terminal,
             commands::terminal::write_terminal,
+            commands::terminal::set_terminal_coop_mode,
             commands::terminal::resize_terminal,
             commands::terminal::kill_terminal,
             commands::terminal::list_terminals,
@@ -320,6 +317,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::mcp::call_tool,
             // Agent operations
             commands::agent::start_agent_task,
+            commands::agent::steer_agent_task,
             commands::agent::cancel_agent_task,
             commands::agent::cancel_conversation_tasks,
             commands::agent::get_agent_status,

@@ -16,6 +16,58 @@ use walkdir::WalkDir;
 
 /// Files larger than this are skipped by search instead of read into memory.
 const MAX_SEARCH_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// Maximum number of entries returned by a single `list_dir` call.
+pub const MAX_LIST_DIR_ENTRIES: usize = 10_000;
+
+/// Atomically write `bytes` to `path` via a sibling temporary file + rename.
+/// When `owner_only` is true on Unix, the file is created with mode `0600`.
+pub fn write_atomic_sync(path: &Path, bytes: &[u8], owner_only: bool) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data");
+    let tmp_path = path.with_file_name(format!(".{}.tmp.{}", file_name, uuid::Uuid::new_v4()));
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        if owner_only {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    if owner_only {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Async wrapper around [`write_atomic_sync`].
+pub async fn write_atomic(path: &Path, bytes: &[u8], owner_only: bool) -> Result<()> {
+    let path = path.to_path_buf();
+    let bytes = bytes.to_vec();
+    tokio::task::spawn_blocking(move || write_atomic_sync(&path, &bytes, owner_only))
+        .await??;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadFileRequest {
@@ -69,6 +121,8 @@ pub struct DirEntry {
 pub struct ListDirResponse {
     pub path: String,
     pub entries: Vec<DirEntry>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,6 +275,7 @@ pub async fn list_dir(request: ListDirRequest) -> Result<ListDirResponse> {
 
     tokio::task::spawn_blocking(move || -> Result<ListDirResponse> {
         let mut entries = Vec::new();
+        let mut truncated = false;
 
         if recursive {
             // Match the flat read_dir mode below: hidden files are listed and
@@ -243,6 +298,11 @@ pub async fn list_dir(request: ListDirRequest) -> Result<ListDirResponse> {
                         .unwrap_or(false)
                 }) {
                     continue;
+                }
+
+                if entries.len() >= MAX_LIST_DIR_ENTRIES {
+                    truncated = true;
+                    break;
                 }
 
                 let file_name = file_path
@@ -301,6 +361,11 @@ pub async fn list_dir(request: ListDirRequest) -> Result<ListDirResponse> {
                     )
                 });
 
+                if entries.len() >= MAX_LIST_DIR_ENTRIES {
+                    truncated = true;
+                    break;
+                }
+
                 entries.push(DirEntry {
                     name: file_name,
                     path: file_path.to_string_lossy().to_string(),
@@ -321,6 +386,7 @@ pub async fn list_dir(request: ListDirRequest) -> Result<ListDirResponse> {
         Ok(ListDirResponse {
             path: root_str,
             entries,
+            truncated,
         })
     })
     .await?
@@ -982,5 +1048,30 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("Cannot copy directory into itself"));
+    }
+
+    #[tokio::test]
+    async fn write_atomic_sets_owner_only_permissions_and_leaves_no_temp_files() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("secret.toml");
+        write_atomic(&target, b"api_key = \"top-secret\"\n", true)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            tokio::fs::read_to_string(&target).await.unwrap(),
+            "api_key = \"top-secret\"\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "owner-only atomic write must use mode 0600");
+        }
+        let entries: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 1, "no sibling temp files should remain");
     }
 }

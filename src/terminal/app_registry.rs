@@ -117,9 +117,8 @@ impl Registry {
     /// cannot be resolved.
     pub fn save(&self) {
         if let Some(path) = registry_path() {
-            if let Err(e) = std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")))
-                .and_then(|()| std::fs::write(&path, serde_json::to_string_pretty(self).unwrap_or_default()))
-            {
+            let payload = serde_json::to_string_pretty(self).unwrap_or_default();
+            if let Err(e) = crate::fs::write_atomic_sync(&path, payload.as_bytes(), false) {
                 tracing::warn!("Failed to write tui_registry.json: {e}");
             }
         }

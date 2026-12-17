@@ -96,9 +96,11 @@ starting points:
 - stdio and SSE transport support
 - Server discovery, tool listing, tool calling
 
-#### Terminal (src/terminal/)
-- PTY-based terminal with xterm.js frontend
-- Spawn, write, resize, kill lifecycle
+#### Terminal & Co-op TUI (src/terminal/)
+- PTY-based shared terminal with xterm.js frontend (`Watch` read-only, `Co-pilot` approval-gated, and `Drive` with instant human preemption)
+- Live Keystroke HUD (`Agent → ↑`), visual pointer overlay (`highlight_terminal_region`), cross-platform PNG capture (`capture_terminal_image`), `Cmd/Ctrl+Shift+L` "Ask screen" handoff, and zero-token `watch_terminal` (OSC 133 + rendered TUI screen pattern matching)
+- Mode-aware semantic `Keys` (auto DECCKM SS3/CSI arrows + interruptible `Wait:<ms>` paced sequences), `ExpectBuffer` guard, and compact `SinceFingerprint` screen diffs
+- See the bundled `coop-terminal` skill for the full interactive co-op playbook
 
 #### TUI app registry (src/terminal/app_registry.rs)
 - Runtime-loaded registry of known terminal UI applications (vim, k9s, btop by default)

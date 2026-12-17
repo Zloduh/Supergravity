@@ -169,7 +169,24 @@ pub mod terminal {
         state: State<'_, AppState>,
         request: crate::terminal::WriteTerminalRequest,
     ) -> Result<(), String> {
+        state
+            .terminal_manager
+            .record_human_input(&request.terminal_id)
+            .await;
         state.terminal_manager.write_terminal(request).await.map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn set_terminal_coop_mode(
+        state: State<'_, AppState>,
+        terminal_id: String,
+        mode: crate::terminal::TerminalCoopMode,
+    ) -> Result<crate::terminal::Terminal, String> {
+        state
+            .terminal_manager
+            .set_terminal_coop_mode(&terminal_id, mode)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     #[tauri::command(rename_all = "snake_case")]
@@ -392,6 +409,20 @@ pub mod agent {
         request: crate::agent::StartAgentTaskRequest,
     ) -> Result<crate::agent::AgentTask, String> {
         state.agent_engine.start_agent_task(request).await.map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn steer_agent_task(
+        state: State<'_, AppState>,
+        conversation_id: String,
+        prompt: String,
+        images: Option<Vec<String>>,
+    ) -> Result<bool, String> {
+        state
+            .agent_engine
+            .steer_agent_task(&conversation_id, prompt, images.unwrap_or_default())
+            .await
+            .map_err(|e| e.to_string())
     }
 
     #[tauri::command(rename_all = "snake_case")]

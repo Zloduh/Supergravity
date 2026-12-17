@@ -3,12 +3,17 @@ import type {
   ResizeTerminalRequest,
   SpawnTerminalRequest,
   Terminal,
+  TerminalAgentInputEvent,
+  TerminalCoopMode,
+  TerminalCoopModeEvent,
+  TerminalHighlightEvent,
   TerminalOutputEvent,
   TerminalResizeResult,
   TerminalScreenChangeEvent,
   TerminalStateRequestEvent,
   TerminalStateResponse,
   TerminalStatusEvent,
+  TerminalWatchStateEvent,
   WriteTerminalRequest,
 } from '../types';
 
@@ -24,6 +29,16 @@ export function spawnTerminal(
 
 export function writeTerminal(request: WriteTerminalRequest): Promise<void> {
   return safeInvoke<void>('write_terminal', { request });
+}
+
+export function setTerminalCoopMode(
+  terminalId: string,
+  mode: TerminalCoopMode
+): Promise<Terminal> {
+  return safeInvoke<Terminal>('set_terminal_coop_mode', {
+    terminal_id: terminalId,
+    mode,
+  });
 }
 
 export function resizeTerminal(request: ResizeTerminalRequest): Promise<TerminalResizeResult> {
@@ -84,4 +99,28 @@ export function reportTerminalScreenChange(
   event: TerminalScreenChangeEvent
 ): Promise<boolean> {
   return safeInvoke<boolean>('report_terminal_screen_change', { event });
+}
+
+export function onTerminalCoopMode(
+  handler: (payload: TerminalCoopModeEvent) => void
+): Promise<UnlistenFn> {
+  return safeListen<TerminalCoopModeEvent>('terminal-coop-mode', handler);
+}
+
+export function onTerminalAgentInput(
+  handler: (payload: TerminalAgentInputEvent) => void
+): Promise<UnlistenFn> {
+  return safeListen<TerminalAgentInputEvent>('terminal-agent-input', handler);
+}
+
+export function onTerminalHighlight(
+  handler: (payload: TerminalHighlightEvent) => void
+): Promise<UnlistenFn> {
+  return safeListen<TerminalHighlightEvent>('terminal-highlight', handler);
+}
+
+export function onTerminalWatchState(
+  handler: (payload: TerminalWatchStateEvent) => void
+): Promise<UnlistenFn> {
+  return safeListen<TerminalWatchStateEvent>('terminal-watch-state', handler);
 }

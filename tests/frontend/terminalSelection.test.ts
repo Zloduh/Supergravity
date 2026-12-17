@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 const {
   appendTerminalSelectionToDraft,
+  appendTerminalScreenContextToDraft,
   writeBackTerminalSelection,
 } = await import('../../src/utils/terminalSelection.ts');
 
@@ -92,5 +93,41 @@ describe('terminal selection composer insertion', () => {
     );
     assert.equal(notInserted.status, 'not_inserted');
     assert.equal(notInserted.draft, 'unrelated draft');
+  });
+
+  it('formats live terminal screen + selection context for one-hotkey handoff', () => {
+    const result = appendTerminalScreenContextToDraft('Help me debug', {
+      terminalId: 'term-42',
+      shell: '/bin/zsh',
+      rows: 24,
+      cols: 80,
+      activeBuffer: 'alternate',
+      applicationCursorKeys: true,
+      selection: 'CrashLoopBackOff',
+      viewportText: 'POD          STATUS           \napi-0        CrashLoopBackOff \n\n',
+    });
+
+    assert.ok(result.startsWith('Help me debug\n\n'));
+    assert.ok(result.includes('**Terminal screen context**'));
+    assert.ok(result.includes('80x24'));
+    assert.ok(result.includes('buffer: `alternate`'));
+    assert.ok(result.includes('DECCKM'));
+    assert.ok(result.includes('Selected text:'));
+    assert.ok(result.includes('CrashLoopBackOff'));
+    assert.ok(result.includes('Visible screen:'));
+    assert.ok(!result.includes('STATUS           \n'));
+
+    // Empty screen + empty selection leaves draft untouched.
+    assert.equal(
+      appendTerminalScreenContextToDraft('Keep me', {
+        terminalId: 'term-42',
+        shell: '/bin/zsh',
+        rows: 24,
+        cols: 80,
+        activeBuffer: 'normal',
+        viewportText: '   \n   ',
+      }),
+      'Keep me'
+    );
   });
 });

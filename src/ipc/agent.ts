@@ -17,6 +17,18 @@ export function startAgentTask(request: StartAgentTaskRequest): Promise<AgentTas
   return safeInvoke<AgentTask>('start_agent_task', { request });
 }
 
+export function steerAgentTask(
+  conversationId: string,
+  prompt: string,
+  images: string[] = []
+): Promise<boolean> {
+  return safeInvoke<boolean>('steer_agent_task', {
+    conversation_id: conversationId,
+    prompt,
+    images,
+  });
+}
+
 export function cancelAgentTask(taskId: string): Promise<AgentTask> {
   return safeInvoke<AgentTask>('cancel_agent_task', { task_id: taskId });
 }

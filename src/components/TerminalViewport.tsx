@@ -20,10 +20,22 @@ import type {
 import {
   buildTerminalScreenSnapshot,
   buildTerminalSelectionSnapshot,
+  computeScreenFingerprintFromLines,
   unavailableTerminalState,
+  type CachedScreenFrame,
 } from '../terminal/screenSnapshot';
+import { renderTerminalScreenToImage } from '../terminal/screenImage';
+import {
+  createScreenChangeScheduler,
+  SCREEN_CHANGE_DEBOUNCE_MS,
+  SCREEN_CHANGE_MAX_WAIT_MS,
+  type ScreenChangeScheduler,
+} from '../terminal/screenChangeScheduler';
 import { formatTauriError, isTauri, openExternal } from '../utils/tauri';
-import { writeBackTerminalSelection } from '../utils/terminalSelection';
+import {
+  appendTerminalScreenContextToDraft,
+  writeBackTerminalSelection,
+} from '../utils/terminalSelection';
 import 'xterm/css/xterm.css';
 
 interface ViewportEntry {
@@ -54,66 +66,117 @@ interface ViewportEntry {
   lastResizeRequest: string | null;
   resizeInFlight: boolean;
   ready: Promise<void>;
-  screenChangeTimer: ReturnType<typeof setTimeout> | null;
+  screenChangeScheduler: ScreenChangeScheduler | null;
   lastScreenFingerprint: string | null;
+  screenLinesCache: Map<string, CachedScreenFrame>;
 }
 
 const entries = new Map<string, ViewportEntry>();
 let selectedSurface: TerminalSurface | null = null;
 let selectedTerminalId: string | null = null;
 const MAX_FIT_RETRIES = 30;
-const SCREEN_CHANGE_DEBOUNCE_MS = 150;
 
-// FNV-1a over the UTF-16 code units of the active buffer text plus the
-// cursor position. Cheap and synchronous; it only has to distinguish
-// "screen content changed" from "screen content identical", not be
-// cryptographic.
 function computeScreenFingerprint(term: XTermApi): string {
   const buffer = term.buffer.active;
   const lines: string[] = [];
   for (let row = 0; row < term.rows; row += 1) {
     lines.push(buffer.getLine(buffer.viewportY + row)?.translateToString(false) ?? '');
   }
-  const text = lines.join('\n');
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i += 1) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
+  return computeScreenFingerprintFromLines(lines, buffer.cursorX, buffer.cursorY);
+}
+
+/**
+ * Captures the live terminal screen + selection + buffer/mode metadata from
+ * the active xterm instance and stages it in the unsent chat composer.
+ * Triggered by the "Ask screen" button or Cmd/Ctrl+Shift+L inside xterm.
+ */
+export function sendTerminalScreenToChat(terminalId: string | null): boolean {
+  if (!terminalId) return false;
+  const entry = entries.get(terminalId);
+  const term = entry?.term;
+  const store = useTerminalStore.getState();
+  const terminal = store.terminals.find((candidate) => candidate.id === terminalId);
+  const shell = terminal?.shell ?? 'terminal';
+
+  let viewportText = '';
+  let rows = terminal?.rows ?? 24;
+  let cols = terminal?.cols ?? 80;
+  let activeBuffer = 'normal';
+  let applicationCursorKeys = false;
+  let selection = store.terminalSelections.get(terminalId) ?? '';
+
+  if (term) {
+    const buffer = term.buffer.active;
+    const lines: string[] = [];
+    for (let row = 0; row < term.rows; row += 1) {
+      lines.push(buffer.getLine(buffer.viewportY + row)?.translateToString(false) ?? '');
+    }
+    viewportText = lines.join('\n');
+    rows = term.rows;
+    cols = term.cols;
+    activeBuffer = buffer.type;
+    applicationCursorKeys = Boolean(term.modes?.applicationCursorKeysMode);
+    selection = term.getSelection() || selection;
+  } else {
+    viewportText = store.output.get(terminalId) ?? '';
   }
-  return `${hash.toString(16)}:${buffer.cursorX}:${buffer.cursorY}`;
+
+  const composer = useAppStore.getState();
+  const nextDraft = appendTerminalScreenContextToDraft(composer.composerDraft, {
+    terminalId,
+    shell,
+    rows,
+    cols,
+    activeBuffer,
+    applicationCursorKeys,
+    selection,
+    viewportText,
+  });
+  if (nextDraft === composer.composerDraft) return false;
+  composer.setComposerDraft(nextDraft);
+  if (typeof document !== 'undefined') {
+    document.getElementById('chat-composer')?.focus();
+  }
+  return true;
 }
 
 function cancelScreenChangeTimer(entry: ViewportEntry) {
-  if (entry.screenChangeTimer !== null) {
-    clearTimeout(entry.screenChangeTimer);
-    entry.screenChangeTimer = null;
-  }
+  entry.screenChangeScheduler?.cancel();
+}
+
+function flushScreenChangeReport(entry: ViewportEntry) {
+  if (entry.disposed || !entry.term) return;
+  const fingerprint = computeScreenFingerprint(entry.term);
+  if (fingerprint === entry.lastScreenFingerprint) return;
+  const conversationId =
+    useTerminalStore.getState().terminalOwners.get(entry.terminalId) ?? '';
+  if (!conversationId) return;
+  // Only mark the fingerprint as seen once the change was actually reported,
+  // so an unowned change is not suppressed for the next owner.
+  entry.lastScreenFingerprint = fingerprint;
+  void reportTerminalScreenChange({
+    terminal_id: entry.terminalId,
+    conversation_id: conversationId,
+    fingerprint,
+    changed_at_ms: Date.now(),
+  }).catch(() => {
+    // The bridge is best-effort; a failed report simply means the agent
+    // falls back to read_terminal or a screen poll.
+  });
 }
 
 function scheduleScreenChangeReport(entry: ViewportEntry) {
   if (entry.disposed) return;
-  cancelScreenChangeTimer(entry);
-  entry.screenChangeTimer = setTimeout(() => {
-    entry.screenChangeTimer = null;
-    if (entry.disposed || !entry.term) return;
-    const fingerprint = computeScreenFingerprint(entry.term);
-    if (fingerprint === entry.lastScreenFingerprint) return;
-    const conversationId =
-      useTerminalStore.getState().terminalOwners.get(entry.terminalId) ?? '';
-    if (!conversationId) return;
-    // Only mark the fingerprint as seen once the change was actually reported,
-    // so an unowned change is not suppressed for the next owner.
-    entry.lastScreenFingerprint = fingerprint;
-    void reportTerminalScreenChange({
-      terminal_id: entry.terminalId,
-      conversation_id: conversationId,
-      fingerprint,
-      changed_at_ms: Date.now(),
-    }).catch(() => {
-      // The bridge is best-effort; a failed report simply means the agent
-      // falls back to read_terminal or a screen poll.
-    });
-  }, SCREEN_CHANGE_DEBOUNCE_MS);
+  if (!entry.screenChangeScheduler) {
+    entry.screenChangeScheduler = createScreenChangeScheduler(
+      () => flushScreenChangeReport(entry),
+      {
+        debounceMs: SCREEN_CHANGE_DEBOUNCE_MS,
+        maxWaitMs: SCREEN_CHANGE_MAX_WAIT_MS,
+      }
+    );
+  }
+  entry.screenChangeScheduler.schedule();
 }
 
 async function waitForEntryReady(
@@ -299,8 +362,9 @@ function createEntry(terminalId: string): ViewportEntry {
     lastResizeRequest: null,
     resizeInFlight: false,
     ready: Promise.resolve(),
-    screenChangeTimer: null,
+    screenChangeScheduler: null,
     lastScreenFingerprint: null,
+    screenLinesCache: new Map(),
   };
   entries.set(terminalId, entry);
 
@@ -339,6 +403,19 @@ function createEntry(terminalId: string): ViewportEntry {
     entry.dataSubscription = term.onData((data: string) => {
       void useTerminalStore.getState().writeToTerminal(terminalId, data);
     });
+    term.attachCustomKeyEventHandler((event: KeyboardEvent) => {
+      if (
+        event.type === 'keydown' &&
+        (event.metaKey || event.ctrlKey) &&
+        event.shiftKey &&
+        event.key.toLowerCase() === 'l'
+      ) {
+        event.preventDefault();
+        sendTerminalScreenToChat(terminalId);
+        return false;
+      }
+      return true;
+    });
     entry.selectionSubscription = term.onSelectionChange(() => {
       useTerminalStore
         .getState()
@@ -359,6 +436,7 @@ function createEntry(terminalId: string): ViewportEntry {
       entry.initiallyTruncated = false;
       cancelScreenChangeTimer(entry);
       entry.lastScreenFingerprint = null;
+      entry.screenLinesCache.clear();
       for (const host of entry.hosts.values()) {
         host.onTruncation(false);
       }
@@ -399,6 +477,7 @@ function disposeEntry(entry: ViewportEntry) {
   entry.resizeObserver?.disconnect();
   cancelScheduledFit(entry);
   cancelScreenChangeTimer(entry);
+  entry.screenLinesCache.clear();
   entry.outputUnsubscribe?.();
   entry.clearUnsubscribe?.();
   entry.dataSubscription?.dispose();
@@ -566,6 +645,16 @@ export function TerminalViewportManager() {
               snapshot: buildTerminalScreenSnapshot(
                 request,
                 entry.term,
+                entry.initiallyTruncated,
+                entry.screenLinesCache
+              ),
+            };
+          } else if (request.request_type === 'image') {
+            response = {
+              kind: 'image',
+              image: renderTerminalScreenToImage(
+                request,
+                entry.term,
                 entry.initiallyTruncated
               ),
             };
@@ -693,9 +782,18 @@ export function TerminalViewport({
   const activeSurface = useTerminalStore((state) => state.activeSurface);
   const activeTerminalId = useTerminalStore((state) => state.activeTerminalId);
   const setActiveSurface = useTerminalStore((state) => state.setActiveSurface);
+  const terminalMeta = useTerminalStore((state) =>
+    state.terminals.find((t) => t.id === terminalId)
+  );
+  const hudEvent = useTerminalStore((state) => state.agentInputHud.get(terminalId) ?? null);
+  const highlight = useTerminalStore(
+    (state) => state.terminalHighlights.get(terminalId) ?? null
+  );
   const [outputWasTruncated, setOutputWasTruncated] = useState(false);
   const isSelectedSurface = activeSurface === surface;
   const isSelectedTerminal = activeTerminalId === terminalId;
+  const totalRows = Math.max(1, terminalMeta?.rows ?? 24);
+  const totalCols = Math.max(1, terminalMeta?.cols ?? 80);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -728,6 +826,49 @@ export function TerminalViewport({
         className={isSelectedSurface && isSelectedTerminal ? 'h-full w-full' : 'hidden'}
         data-testid={`xterm-container-${terminalId}`}
       />
+      {isActive && isSelectedSurface && highlight && (
+        <div
+          aria-live="polite"
+          data-testid={`terminal-highlight-${terminalId}`}
+          className="pointer-events-none absolute inset-x-2 inset-y-1 z-10 overflow-hidden"
+        >
+          <div
+            style={{
+              top: `${(Math.min(highlight.row_start, totalRows - 1) / totalRows) * 100}%`,
+              height: `${(Math.max(1, Math.min(highlight.row_end, totalRows - 1) - Math.min(highlight.row_start, totalRows - 1) + 1) / totalRows) * 100}%`,
+              left:
+                highlight.col_start !== null && highlight.col_start !== undefined
+                  ? `${(Math.min(highlight.col_start, totalCols - 1) / totalCols) * 100}%`
+                  : '0%',
+              width:
+                highlight.col_start !== null &&
+                highlight.col_start !== undefined &&
+                highlight.col_end !== null &&
+                highlight.col_end !== undefined
+                  ? `${(Math.max(1, Math.min(highlight.col_end, totalCols - 1) - Math.min(highlight.col_start, totalCols - 1) + 1) / totalCols) * 100}%`
+                  : '100%',
+            }}
+            className="absolute rounded border border-amber-400/80 bg-amber-400/15 shadow-[0_0_12px_rgba(251,191,36,0.25)] transition-all duration-150"
+          >
+            {highlight.label && (
+              <span className="absolute -top-5 right-1 rounded bg-amber-500/95 px-1.5 py-0.5 text-[10px] font-medium text-gray-950 shadow">
+                {highlight.label}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+      {isActive && isSelectedSurface && hudEvent && (
+        <div
+          aria-live="polite"
+          data-testid={`terminal-agent-hud-${terminalId}`}
+          className="pointer-events-none absolute bottom-2 right-3 z-20 flex items-center gap-1.5 rounded-md border border-blue-400/40 bg-gray-950/90 px-2.5 py-1 text-[11px] font-mono text-blue-200 shadow-lg backdrop-blur-sm"
+        >
+          <span className="inline-block h-1.5 w-1.5 rounded-full bg-blue-400" />
+          <span className="text-gray-400">Agent →</span>
+          <span className="font-semibold text-white">{hudEvent.summary}</span>
+        </div>
+      )}
       {isActive && !isSelectedSurface && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-center text-xs text-gray-400">
           <span>

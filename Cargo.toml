@@ -1,6 +1,6 @@
 [package]
 name = "supergravity"
-version = "0.1.24"
+version = "0.1.25"
 description = "Supergravity - Local-First Agentic AI IDE and Coding Assistant"
 authors = ["Supergravity Team"]
 edition = "2021"
@@ -59,14 +59,10 @@ libc = "0.2"
 # Logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
-tauri-plugin-fs = "2.0"
 tauri-plugin-shell = "2.0"
 tauri-plugin-dialog = "2.0"
-tauri-plugin-clipboard-manager = "2.0"
-tauri-plugin-notification = "2.0"
 tauri-plugin-global-shortcut = "2.0"
 tauri-plugin-updater = "2.0"
-tauri-plugin-positioner = "2.0"
 
 # Configuration
 config = "0.14"

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, Mutex, oneshot};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -16,9 +16,6 @@ use anyhow::Result;
 use uuid::Uuid;
 use chrono::{DateTime, Utc};
 use tauri::Emitter;
-
-use ring::aead::{AES_256_GCM, LessSafeKey, Nonce};
-use zeroize::Zeroizing;
 
 use crate::config::ConfigManager;
 use crate::llm::{
@@ -31,6 +28,12 @@ use crate::terminal::TerminalManager;
 use crate::fs as fs_mod;
 
 pub mod html_convert;
+mod policy;
+mod storage;
+mod web;
+
+use policy::*;
+use web::*;
 
 const EMPTY_RESPONSE_RETRY_LIMIT: u32 = 2;
 
@@ -45,6 +48,113 @@ const SEARCH_FILES_DEFAULT_MAX_RESULTS: usize = 100;
 /// Cap for synchronous `run_command` output returned to the model. The tail
 /// is kept preferentially because command errors usually land at the end.
 const RUN_COMMAND_MAX_OUTPUT_CHARS: usize = 30_000;
+
+/// Number of most-recent verbose terminal observations kept verbatim in LLM
+/// context before older superseded frames are masked to a 1-line stub
+/// (matching SWE-agent's M = 5 / Lindenbauer et al. observation-masking sweet spot).
+const TERMINAL_OBSERVATION_WINDOW: usize = 5;
+const TERMINAL_OBSERVATION_MASK_MIN_CHARS: usize = 360;
+
+fn is_terminal_observation_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "get_terminal_screen"
+            | "write_terminal"
+            | "wait_for_terminal_change"
+            | "watch_terminal"
+            | "read_terminal"
+    )
+}
+
+fn summarize_masked_terminal_observation(tool_name: &str, content: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(content) {
+        let mut parts = Vec::new();
+        if let Some(status) = v.get("status").and_then(|s| s.as_str()) {
+            parts.push(format!("status={status}"));
+        }
+        let screen = v.get("screen").unwrap_or(&v);
+        if let Some(buf) = screen
+            .get("active_buffer")
+            .or_else(|| v.get("active_buffer"))
+            .and_then(|s| s.as_str())
+        {
+            parts.push(format!("buffer={buf}"));
+        }
+        if let (Some(rows), Some(cols)) = (
+            screen.get("rows").and_then(|n| n.as_u64()),
+            screen.get("cols").and_then(|n| n.as_u64()),
+        ) {
+            if rows > 0 && cols > 0 {
+                parts.push(format!("{rows}x{cols}"));
+            }
+        }
+        if let Some(fp) = screen
+            .get("fingerprint")
+            .or_else(|| v.get("fingerprint"))
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("fp={fp}"));
+        }
+        let meta = if parts.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", parts.join(", "))
+        };
+        return format!(
+            "[older terminal observation masked: tool={tool_name}{meta}, {} chars omitted]",
+            content.len()
+        );
+    }
+    format!(
+        "[older terminal observation masked: tool={tool_name}, {} chars omitted]",
+        content.len()
+    )
+}
+
+/// Produce per-message LLM content with stale terminal observations older than
+/// `keep_recent` masked to a 1-line stub. Leaves persisted conversation history untouched.
+fn masked_contents_for_llm<'a>(
+    messages: &'a [ConversationMessage],
+    keep_recent: usize,
+) -> Vec<std::borrow::Cow<'a, str>> {
+    let mut keep_indices = std::collections::HashSet::new();
+    let mut seen = 0usize;
+    for (idx, m) in messages.iter().enumerate().rev() {
+        if m.role == "tool"
+            && m.tool_name
+                .as_deref()
+                .is_some_and(is_terminal_observation_tool)
+        {
+            if seen < keep_recent {
+                keep_indices.insert(idx);
+                seen += 1;
+            }
+        }
+    }
+    messages
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            if m.role == "tool"
+                && !keep_indices.contains(&idx)
+                && m.content.len() > TERMINAL_OBSERVATION_MASK_MIN_CHARS
+            {
+                if let Some(tool_name) = m
+                    .tool_name
+                    .as_deref()
+                    .filter(|n| is_terminal_observation_tool(n))
+                {
+                    return std::borrow::Cow::Owned(summarize_masked_terminal_observation(
+                        tool_name,
+                        &m.content,
+                    ));
+                }
+            }
+            std::borrow::Cow::Borrowed(m.content.as_str())
+        })
+        .collect()
+}
 
 /// Shortest prefix of `s` that is at most `max_bytes` long and ends on a
 /// UTF-8 char boundary (byte-index slicing panics otherwise).
@@ -366,6 +476,8 @@ struct AgentEngineInner {
     bg_commands: Arc<RwLock<HashMap<String, Arc<BackgroundCommandTask>>>>,
     pending_questions: Arc<Mutex<HashMap<String, oneshot::Sender<serde_json::Value>>>>,
     pending_approvals: Arc<Mutex<HashMap<String, PendingApprovalEntry>>>,
+    steering_queues: Arc<Mutex<HashMap<String, Vec<ConversationMessage>>>>,
+    steering_notifiers: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     subagent_defs: Arc<RwLock<HashMap<String, SubagentDefinition>>>,
     subagents: Arc<RwLock<HashMap<String, SubagentInfo>>>,
     config: Arc<ConfigManager>,
@@ -427,6 +539,8 @@ impl AgentEngine {
             bg_commands: Arc::new(RwLock::new(HashMap::new())),
             pending_questions: Arc::new(Mutex::new(HashMap::new())),
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            steering_queues: Arc::new(Mutex::new(HashMap::new())),
+            steering_notifiers: Arc::new(Mutex::new(HashMap::new())),
             subagent_defs: Arc::new(RwLock::new(default_defs)),
             subagents: Arc::new(RwLock::new(HashMap::new())),
             config,
@@ -613,6 +727,67 @@ impl AgentEngine {
         Ok(task)
     }
 
+    /// Inject a live mid-turn steering message into a running agent task for
+    /// `conversation_id`, immediately waking any sleeping `watch_terminal` call
+    /// and appending the message to the conversation transcript. Returns
+    /// `Ok(true)` if an active task accepted the steering message, or `Ok(false)`
+    /// if no task is currently running (caller can start a new turn instead).
+    pub async fn steer_agent_task(
+        &self,
+        conversation_id: &str,
+        prompt: String,
+        images: Vec<String>,
+    ) -> Result<bool> {
+        let is_running = self.inner.tasks.read().await.values().any(|t| {
+            t.conversation_id == conversation_id
+                && matches!(t.status, AgentTaskStatus::Pending | AgentTaskStatus::Running)
+        });
+        if !is_running {
+            return Ok(false);
+        }
+
+        let user_msg = ConversationMessage {
+            id: Uuid::new_v4().to_string(),
+            role: "user".to_string(),
+            content: prompt,
+            images,
+            reasoning_content: None,
+            created_at: Utc::now(),
+            tool_calls: None,
+            tool_call_id: None,
+            tool_name: None,
+        };
+
+        // Append to live conversation state and emit immediately so the user sees
+        // their mid-turn message in chat right away.
+        let updated_conv = {
+            let mut convs = self.inner.conversations.write().await;
+            if let Some(conv) = convs.get_mut(conversation_id) {
+                conv.messages.push(user_msg.clone());
+                conv.updated_at = Utc::now();
+                Some(conv.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(conv) = updated_conv {
+            let _ = self.inner.persist_conversation(&conv).await;
+            self.inner.emit_conversation(&conv).await;
+        }
+
+        self.inner
+            .steering_queues
+            .lock()
+            .await
+            .entry(conversation_id.to_string())
+            .or_default()
+            .push(user_msg);
+
+        let notifier = self.inner.steering_notifier(conversation_id).await;
+        notifier.notify_waiters();
+        Ok(true)
+    }
+
     pub async fn cancel_agent_task(&self, task_id: &str) -> Result<AgentTask> {
         // Trigger cooperative cancellation first so any in-flight tool batch or
         // child subagent token stops immediately before starting another tool.
@@ -673,6 +848,7 @@ impl AgentEngine {
             self.inner
                 .retire_pending_approvals(None, Some(cid), "cancelled")
                 .await;
+            self.inner.steering_queues.lock().await.remove(cid);
         }
 
         let cancelled_task = {
@@ -1337,108 +1513,6 @@ async fn restore_scheduled_one_shots(engine: &AgentEngine) {
     }
 }
 
-fn path_is_within_scope(path: &str, scope: &str) -> bool {
-    !scope.is_empty() && path_is_within_root(path, scope)
-}
-
-/// Normalize a path for boundary comparison. Tries `std::fs::canonicalize`
-/// first (resolves symlinks and `..` against the real filesystem); when the
-/// path does not exist yet (e.g. a file about to be written), canonicalizes
-/// its deepest existing ancestor and appends the remaining components
-/// lexically, so symlinked prefixes match canonicalized roots.
-fn normalize_path(path: &str) -> PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        return canonical;
-    }
-    let p = Path::new(path);
-    let mut ancestor = p;
-    let base = loop {
-        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
-            break canonical;
-        }
-        match ancestor.parent() {
-            Some(parent) => ancestor = parent,
-            None => break PathBuf::new(),
-        }
-    };
-    let mut result = base;
-    let mut stack: Vec<&std::ffi::OsStr> = Vec::new();
-    for component in p.components().skip(ancestor.components().count()) {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if let Some(last) = stack.last() {
-                    if *last != std::path::Component::ParentDir.as_os_str() {
-                        stack.pop();
-                    } else {
-                        stack.push(component.as_os_str());
-                    }
-                } else {
-                    stack.push(component.as_os_str());
-                }
-            }
-            std::path::Component::Normal(c) => stack.push(c),
-            _ => {}
-        }
-    }
-    for c in &stack {
-        result.push(c);
-    }
-    result
-}
-
-/// Returns true if `target` is within `root`, requiring exact equality or a
-/// path separator after the root prefix (so `/workspace/project` does not
-/// match `/workspace/project_evil`). Both paths are normalized first, which
-/// also defeats `..` traversal.
-fn path_is_within_root(target: &str, root: &str) -> bool {
-    if root.is_empty() {
-        return false;
-    }
-    let target_norm = normalize_path(target);
-    let root_norm = normalize_path(root);
-    target_norm == root_norm || target_norm.starts_with(&root_norm)
-}
-
-/// Returns true if the command contains unquoted shell chaining, redirection,
-/// or subshell operators that could smuggle a second command past a prefix check.
-fn has_unquoted_shell_operators(cmd: &str) -> bool {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut chars = cmd.chars().peekable();
-    while let Some(c) = chars.next() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if c == '\\' && !in_single {
-            escaped = true;
-            continue;
-        }
-        if c == '\'' && !in_double {
-            in_single = !in_single;
-            continue;
-        }
-        if c == '"' && !in_single {
-            in_double = !in_double;
-            continue;
-        }
-        if !in_single && !in_double {
-            if matches!(c, ';' | '|' | '&' | '`' | '>' | '<' | '\n' | '\r') {
-                return true;
-            }
-            if c == '$' && chars.peek() == Some(&'(') {
-                return true;
-            }
-        } else if in_double && (c == '`' || (c == '$' && chars.peek() == Some(&'('))) {
-            // Double quotes still expand backticks and $(...) in bash.
-            return true;
-        }
-    }
-    false
-}
-
 /// Maximum bytes kept in a single background command's in-memory output buffer.
 const BG_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
 
@@ -1531,442 +1605,7 @@ impl Drop for ApprovalGuard {
     }
 }
 
-/// Derive a safe leading command prefix suitable for `command_allowlist` from a
-/// single shell command (e.g. `ps -o pid,comm` -> `Some("ps")`,
-/// `git status --short` -> `Some("git status")`). Returns `None` for chained,
-/// redirected, subshell, or env-prefixed commands that `command_matches_allowlist`
-/// would reject anyway.
-fn suggest_allowlist_pattern(cmd_line: &str) -> Option<String> {
-    let trimmed = cmd_line.trim();
-    if trimmed.is_empty() || has_unquoted_shell_operators(trimmed) {
-        return None;
-    }
-    let mut parts = trimmed.split_whitespace();
-    let first = parts.next()?;
-    if first.contains('=') || first.starts_with('-') {
-        return None;
-    }
-    let lower_first = first.to_lowercase();
-    const SUBCOMMAND_TOOLS: &[&str] = &[
-        "git",
-        "cargo",
-        "npm",
-        "pnpm",
-        "yarn",
-        "docker",
-        "kubectl",
-        "helm",
-        "gh",
-        "brew",
-        "pip",
-        "pip3",
-        "go",
-        "rustup",
-        "systemctl",
-        "launchctl",
-        "agy",
-    ];
-    if SUBCOMMAND_TOOLS.contains(&lower_first.as_str()) {
-        if let Some(second) = parts.next() {
-            if !second.starts_with('-') && !second.contains('/') && !second.contains('=') {
-                return Some(format!("{} {}", first, second));
-            }
-        }
-    }
-    Some(first.to_string())
-}
-
-/// Allowlist entries only exempt a command when the entry is the command's
-/// leading word(s) and no shell chaining/subshell operators are present;
-/// substring matching would let an allowlisted `ls` exempt `rm -rf ~ # ls`,
-/// and chaining would let `ls && rm -rf ~` bypass approval. The denylist
-/// intentionally stays substring-based: it is best-effort hardening, not a
-/// security boundary.
-fn command_matches_allowlist(cmd_lower: &str, patterns: &[String]) -> bool {
-    let cmd_trimmed = cmd_lower.trim_start();
-    if has_unquoted_shell_operators(cmd_trimmed) {
-        return false;
-    }
-    patterns.iter().any(|pat| {
-        let pat = pat.trim().to_lowercase();
-        !pat.is_empty()
-            && (cmd_trimmed == pat
-                || cmd_trimmed
-                    .strip_prefix(&pat)
-                    .is_some_and(|rest| rest.starts_with(char::is_whitespace)))
-    })
-}
-
-fn project_path_is_in_scope(
-    project: &crate::config::ProjectConfig,
-    workspace_path: Option<&str>,
-    worktree_paths: &[String],
-) -> bool {
-    let Some(workspace_path) = workspace_path else {
-        return false;
-    };
-    project
-        .folders
-        .iter()
-        .any(|folder| path_is_within_scope(workspace_path, &folder.path))
-        || worktree_paths
-            .iter()
-            .any(|worktree| path_is_within_scope(workspace_path, worktree))
-        || project
-            .settings
-            .allowed_paths
-            .iter()
-            .any(|allowed_path| path_is_within_scope(workspace_path, allowed_path))
-}
-
-/// Why a command needed the user's approval, and which setting produced it.
-///
-/// The permission pipeline has three layers (global require/allowlist, project
-/// preset, project scope) and only one of them can actually be the reason a
-/// command was gated. Returning that reason lets the denial message name the
-/// rule that fired instead of forcing the reader to guess.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ApprovalRule {
-    /// No project is bound to this conversation, so the global setting decides.
-    GlobalRequireApproval,
-    /// The project preset is `always_ask`.
-    ProjectPresetAlwaysAsk,
-    /// The project preset is `default` and the command ran outside project scope.
-    ProjectPresetOutOfScope,
-    /// The project preset is `auto` and the command matched a dangerous pattern.
-    ProjectPresetDangerousPattern(&'static str),
-}
-
-impl ApprovalRule {
-    fn describe(&self) -> String {
-        match self {
-            ApprovalRule::GlobalRequireApproval => {
-                "global require_command_approval is enabled".to_string()
-            }
-            ApprovalRule::ProjectPresetAlwaysAsk => {
-                "project permission preset is 'always_ask'".to_string()
-            }
-            ApprovalRule::ProjectPresetOutOfScope => {
-                "project permission preset is 'default' and the command is outside the project folders"
-                    .to_string()
-            }
-            ApprovalRule::ProjectPresetDangerousPattern(pattern) => format!(
-                "project permission preset is 'auto' and the command matches the dangerous pattern '{}'",
-                pattern
-            ),
-        }
-    }
-}
-
-const APPROVAL_TIMEOUT_SECS: u64 = 120;
-
-fn project_command_needs_approval(
-    cmd_line: &str,
-    workspace_path: Option<&str>,
-    worktree_paths: &[String],
-    project: Option<&crate::config::ProjectConfig>,
-    global_needs_approval: bool,
-) -> Option<ApprovalRule> {
-    let Some(project) = project else {
-        return global_needs_approval.then_some(ApprovalRule::GlobalRequireApproval);
-    };
-
-    match project.settings.permission_preset {
-        crate::config::ProjectPermissionPreset::InheritGlobal => {
-            global_needs_approval.then_some(ApprovalRule::GlobalRequireApproval)
-        }
-        crate::config::ProjectPermissionPreset::AlwaysAsk => {
-            Some(ApprovalRule::ProjectPresetAlwaysAsk)
-        }
-        crate::config::ProjectPermissionPreset::Default => {
-            if project_path_is_in_scope(project, workspace_path, worktree_paths) {
-                None
-            } else {
-                Some(ApprovalRule::ProjectPresetOutOfScope)
-            }
-        }
-        crate::config::ProjectPermissionPreset::Auto => {
-            let lower = cmd_line.to_lowercase();
-            const DANGEROUS_PATTERNS: [&str; 5] = [
-                "rm -rf",
-                "mkfs",
-                "dd if=",
-                "sudo ",
-                "chmod 777",
-            ];
-            DANGEROUS_PATTERNS
-                .iter()
-                .copied()
-                .find(|pattern| lower.contains(pattern))
-                .map(ApprovalRule::ProjectPresetDangerousPattern)
-        }
-    }
-}
-
-fn cron_field_matches(field: &str, value: u32) -> bool {
-    let field = field.trim();
-    if field == "*" {
-        return true;
-    }
-    for part in field.split(',') {
-        let part = part.trim();
-        if let Some(step_str) = part.strip_prefix("*/") {
-            if let Ok(step) = step_str.parse::<u32>() {
-                if step > 0 && value % step == 0 {
-                    return true;
-                }
-            }
-        } else if let Some((start_s, end_s)) = part.split_once('-') {
-            if let (Ok(start), Ok(end)) = (start_s.parse::<u32>(), end_s.parse::<u32>()) {
-                if value >= start && value <= end {
-                    return true;
-                }
-            }
-        } else if let Ok(exact) = part.parse::<u32>() {
-            if value == exact {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn cron_matches(expr: &str, now: &chrono::DateTime<chrono::Local>) -> bool {
-    use chrono::{Datelike, Timelike};
-    let parts: Vec<&str> = expr.split_whitespace().collect();
-    if parts.len() != 5 {
-        return false;
-    }
-    let minute = now.minute();
-    let hour = now.hour();
-    let day = now.day();
-    let month = now.month();
-    let weekday = now.weekday().num_days_from_sunday();
-    cron_field_matches(parts[0], minute)
-        && cron_field_matches(parts[1], hour)
-        && cron_field_matches(parts[2], day)
-        && cron_field_matches(parts[3], month)
-        && cron_field_matches(parts[4], weekday)
-}
-
 impl AgentEngineInner {
-    fn home_dir() -> PathBuf {
-        if let Some(override_dir) = std::env::var_os("SUPERGRAVITY_HOME_DIR")
-            .or_else(|| std::env::var_os("SUPERGRAVITY_HOME_DIR"))
-        {
-            if !override_dir.is_empty() {
-                return PathBuf::from(override_dir);
-            }
-        }
-        directories::BaseDirs::new()
-            .map(|b| b.home_dir().to_path_buf())
-            .unwrap_or_else(|| {
-                PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_string()))
-            })
-    }
-
-    fn brain_root() -> PathBuf {
-        if let Some(override_dir) = std::env::var_os("SUPERGRAVITY_BRAIN_DIR")
-            .or_else(|| std::env::var_os("SUPERGRAVITY_BRAIN_DIR"))
-        {
-            if !override_dir.is_empty() {
-                return PathBuf::from(override_dir);
-            }
-        }
-        Self::home_dir()
-            .join(".supergravity")
-            .join("brain")
-    }
-
-    fn brain_dir(conversation_id: &str) -> PathBuf {
-        Self::brain_root().join(conversation_id)
-    }
-
-    fn brain_key_path() -> PathBuf {
-        Self::brain_root().join("key")
-    }
-
-    fn load_brain_key() -> Option<Zeroizing<Vec<u8>>> {
-        if let Ok(hex) = std::env::var("SUPERGRAVITY_BRAIN_KEY") {
-            if let Ok(bytes) = hex::decode(hex.trim()) {
-                if bytes.len() == 32 {
-                    return Some(Zeroizing::new(bytes));
-                }
-            }
-        }
-        let key_path = Self::brain_key_path();
-        if let Ok(bytes) = std::fs::read(&key_path) {
-            if bytes.len() == 32 {
-                return Some(Zeroizing::new(bytes));
-            }
-        }
-        None
-    }
-
-    fn ensure_brain_key() -> Option<Zeroizing<Vec<u8>>> {
-        if let Some(key) = Self::load_brain_key() {
-            return Some(key);
-        }
-        let mut key = [0u8; 32];
-        if getrandom::fill(&mut key).is_ok() {
-            if let Some(root) = std::env::var_os("SUPERGRAVITY_BRAIN_DIR") {
-                let _ = std::fs::create_dir_all(PathBuf::from(root).join("brain"));
-                let _ = std::fs::write(Self::brain_key_path(), key);
-            } else if let Ok(key_path) = std::fs::create_dir_all(Self::brain_root())
-                .map(|_| Self::brain_key_path())
-            {
-                let _ = std::fs::write(key_path, key);
-            }
-            return Some(Zeroizing::new(key.to_vec()));
-        }
-        None
-    }
-
-    fn aes_key(key: &[u8]) -> LessSafeKey {
-        let unbound = ring::aead::UnboundKey::new(&AES_256_GCM, key).expect("invalid AES key");
-        LessSafeKey::new(unbound)
-    }
-
-    fn encrypt_aead(key: &LessSafeKey, plaintext: &[u8]) -> Option<Vec<u8>> {
-        let mut nonce_bytes = [0u8; 12];
-        if getrandom::fill(&mut nonce_bytes).is_err() {
-            return None;
-        }
-        let nonce = Nonce::try_assume_unique_for_key(&nonce_bytes).ok()?;
-        let mut in_out = plaintext.to_vec();
-        key.seal_in_place_append_tag(nonce, ring::aead::Aad::empty(), &mut in_out).ok()?;
-        let mut result = nonce_bytes.to_vec();
-        result.extend_from_slice(&in_out);
-        Some(result)
-    }
-
-    fn decrypt_aead(key: &LessSafeKey, ciphertext: &[u8]) -> Option<Vec<u8>> {
-        if ciphertext.len() < 12 {
-            return None;
-        }
-        let (nonce_bytes, body) = ciphertext.split_at(12);
-        let nonce = Nonce::try_assume_unique_for_key(nonce_bytes).ok()?;
-        let mut in_out = body.to_vec();
-        key.open_in_place(nonce, ring::aead::Aad::empty(), &mut in_out).ok()?;
-        // ring decrypts in place but leaves the 16-byte GCM tag at the end;
-        // strip it so the plaintext is clean for deserialization.
-        in_out.truncate(in_out.len().saturating_sub(16));
-        Some(in_out)
-    }
-
-    /// Write `bytes` to a sibling temp file and atomically rename it over `path`
-    /// so a crash mid-write never leaves a truncated or corrupt file.
-    async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("data");
-        let tmp_path = path.with_file_name(format!(".{}.tmp.{}", file_name, Uuid::new_v4()));
-        if let Err(e) = tokio::fs::write(&tmp_path, bytes).await {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(e.into());
-        }
-        if let Err(e) = tokio::fs::rename(&tmp_path, path).await {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(e.into());
-        }
-        Ok(())
-    }
-
-    async fn persist_conversation(&self, conv: &Conversation) -> Result<()> {
-        let dir = Self::brain_dir(&conv.id);
-        tokio::fs::create_dir_all(&dir).await?;
-
-        let meta_json = serde_json::to_string_pretty(conv)?;
-        let meta_path = dir.join("metadata.json");
-        let meta_bytes = Self::ensure_brain_key()
-            .and_then(|key| Self::encrypt_aead(&Self::aes_key(&key), meta_json.as_bytes()))
-            .unwrap_or_else(|| meta_json.into_bytes());
-        Self::atomic_write(&meta_path, &meta_bytes).await?;
-
-        let transcript_path = dir.join("transcript.jsonl");
-        let mut lines = String::new();
-        let mut written_ids = std::collections::HashSet::new();
-        for msg in conv.archived_messages.iter().chain(&conv.messages) {
-            if !written_ids.insert(msg.id.as_str()) {
-                continue;
-            }
-            if let Ok(line) = serde_json::to_string(msg) {
-                lines.push_str(&line);
-                lines.push('\n');
-            }
-        }
-        let transcript_bytes = Self::load_brain_key()
-            .and_then(|key| Self::encrypt_aead(&Self::aes_key(&key), lines.as_bytes()))
-            .unwrap_or_else(|| lines.into_bytes());
-        Self::atomic_write(&transcript_path, &transcript_bytes).await?;
-        Ok(())
-    }
-
-    async fn load_saved_conversations(&self) {
-        let root = Self::brain_root();
-        if !root.is_dir() {
-            return;
-        }
-        let key = Self::load_brain_key();
-        if let Ok(mut entries) = tokio::fs::read_dir(&root).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let meta_path = entry.path().join("metadata.json");
-                if meta_path.is_file() {
-                    let content = match tokio::fs::read(&meta_path).await {
-                        Ok(c) => c,
-                        Err(_) => continue,
-                    };
-                    let plaintext = match &key {
-                        Some(k) => {
-                            let k = Self::aes_key(k);
-                            match Self::decrypt_aead(&k, &content) {
-                                Some(p) => p,
-                                None => continue,
-                            }
-                        }
-                        None => content,
-                    };
-                    if let Ok(mut conv) = serde_json::from_slice::<Conversation>(&plaintext) {
-                        let active_ids: std::collections::HashSet<_> =
-                            conv.messages.iter().map(|message| message.id.as_str()).collect();
-                        let mut archived_ids: std::collections::HashSet<_> = conv
-                            .archived_messages
-                            .iter()
-                            .map(|message| message.id.clone())
-                            .collect();
-                        let transcript_path = entry.path().join("transcript.jsonl");
-                        if let Ok(contents) = tokio::fs::read(&transcript_path).await {
-                            let transcript = if let Some(key_bytes) = &key {
-                                let key = Self::aes_key(key_bytes);
-                                Self::decrypt_aead(&key, &contents)
-                            } else {
-                                Some(contents)
-                            };
-                            if let Some(transcript) =
-                                transcript.and_then(|bytes| String::from_utf8(bytes).ok())
-                            {
-                                for line in transcript.lines() {
-                                    let Ok(message) =
-                                        serde_json::from_str::<ConversationMessage>(line)
-                                    else {
-                                        continue;
-                                    };
-                                    if !active_ids.contains(message.id.as_str())
-                                        && archived_ids.insert(message.id.clone())
-                                    {
-                                        conv.archived_messages.push(message);
-                                    }
-                                }
-                            }
-                        }
-                        self.conversations.write().await.insert(conv.id.clone(), conv);
-                    }
-                }
-            }
-        }
-    }
-
     async fn emit_conversation(&self, conv: &Conversation) {
         if let Some(handle) = self.app_handle.read().await.as_ref() {
             let _ = handle.emit("agent-conversation-update", conv.clone());
@@ -2213,11 +1852,14 @@ impl AgentEngineInner {
         prompt.push_str(
             "\nInteractive terminals:\n\
             When terminal output is needed, use read_terminal to consume the PTY output incrementally. \
-            When the current TUI screen is needed, use get_terminal_screen to inspect the live xterm active buffer. \
-            To react to the screen changing instead of polling it, call wait_for_terminal_change; it blocks until the next debounced rendered-screen change and returns a fingerprint, then fetch the screen with get_terminal_screen. \
+            When the current TUI screen is needed, use get_terminal_screen to inspect the live xterm active buffer, terminal modes, human_idle_ms, and OSC 133 shell_state (pass SinceFingerprint for compact row diffs or IncludeRowNumbers=true for indexed rows). \
+            When visual layout, color emphasis, or charts matter, call capture_terminal_image to render the live xterm viewport to a PNG image file. \
+            To point the user at specific lines or columns during co-op debugging (even in Watch read-only mode), call highlight_terminal_region. \
+            To react to the screen changing instead of polling it, call wait_for_terminal_change (set IncludeScreen=true to receive the updated screen in the same call). \
+            To wait at zero token cost for a long command to finish (OSC 133 exit code) or a persistent output/screen pattern to appear, call watch_terminal (do NOT use watch_terminal in tight interactive loops or for transient sub-second counters — use write_terminal with paced Wait:<ms> steps inside Keys and WaitForChangeMs + IncludeScreen=true instead). \
             When asked about text the user highlighted, use terminal_selection to retrieve the current selection for the intended terminal. \
             If asked to revise that excerpt, terminal_selection_writeback stages the result in the unsent composer only; it never types into a PTY or sends the message. \
-            Use write_terminal for exact raw keystrokes to a TUI; it does not append a newline. Keep open_terminal for shell commands. \
+            Use write_terminal to send input to a TUI: prefer Keys (e.g. [\"Up\", \"Enter\", \"Ctrl+c\"]) over raw arrow escape codes so DECCKM/application-cursor mode is handled automatically, pass ExpectBuffer=\"alternate\" when driving a full-screen TUI so keys cannot leak into a shell if the TUI exits, and set WaitForChangeMs + IncludeScreen=true to send input and observe the updated screen in one call. Respect terminal Co-op modes (Watch blocks writes, Co-pilot asks user approval, Drive yields with human_took_control if the user types). Keep open_terminal for opening terminals or launching shell commands. \
             These tools read terminal state internally; do not substitute screenshots or source-file/log searches for live terminal output.\n",
         );
         prompt.push_str(&format!("\nActive Workspace: {}\n", ws));
@@ -2486,12 +2128,14 @@ impl AgentEngineInner {
             ),
             Self::tool_def(
                 "wait_for_terminal_change",
-                "Wait for the next debounced rendered-screen change on a terminal owned by this conversation. The frontend xterm bridge reports a signal when the screen content changes; this blocks until one arrives or the timeout elapses, then returns the fingerprint. It is a signal only — fetch the current screen with get_terminal_screen. Without TerminalId, resolves the UI-focused terminal and reports the resolution; if several candidates exist without focus, returns them instead of guessing. TimeoutMs defaults to 5000 and is capped at 10000.",
+                "Wait for the next debounced rendered-screen change on a terminal owned by this conversation. The frontend xterm bridge reports a signal when the screen content changes; this blocks until one arrives or the timeout elapses, then returns the fingerprint. Set IncludeScreen=true to also fetch and return the live screen snapshot in the same call. Without TerminalId, resolves the UI-focused terminal and reports the resolution; if several candidates exist without focus, returns them instead of guessing. TimeoutMs defaults to 5000 and is capped at 10000.",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
                         "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the UI-focused terminal for this conversation." },
-                        "TimeoutMs": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 5000 }
+                        "TimeoutMs": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 5000 },
+                        "IncludeScreen": { "type": "boolean", "default": false, "description": "When true, fetch and include the live screen snapshot once the change arrives or the wait times out." },
+                        "MaxChars": { "type": "integer", "minimum": 1, "maximum": 40000, "default": 16000, "description": "Maximum viewport characters to return when IncludeScreen is true." }
                     }
                 }),
             ),
@@ -2507,12 +2151,58 @@ impl AgentEngineInner {
             ),
             Self::tool_def(
                 "get_terminal_screen",
-                "Get a bounded snapshot of the live xterm.js screen for a terminal owned by this conversation. Without TerminalId, resolves the UI-focused terminal and reports the resolution; if several candidates exist without focus, returns them instead of guessing. Reads the active xterm buffer; it does not replay PTY history or create another renderer.",
+                "Get a bounded snapshot of the live xterm.js screen for a terminal owned by this conversation, including active buffer, terminal modes (DECCKM, bracketed paste, mouse), human_idle_ms, OSC 133 shell_state, and a screen fingerprint. Pass SinceFingerprint to receive compact changed_rows diffs when cached, IncludeRowNumbers=true for 0-based indexed lines, or TrimTrailingSpaces=true to strip trailing spaces. Without TerminalId, resolves the UI-focused terminal and reports the resolution; if several candidates exist without focus, returns them instead of guessing.",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
                         "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the last terminal opened by this conversation." },
-                        "MaxChars": { "type": "integer", "minimum": 1, "maximum": 40000, "default": 16000 }
+                        "MaxChars": { "type": "integer", "minimum": 1, "maximum": 40000, "default": 16000 },
+                        "SinceFingerprint": { "type": "string", "description": "Optional fingerprint from a prior snapshot; when cached, returns compact changed_rows diffs instead of repeating unchanged rows." },
+                        "IncludeRowNumbers": { "type": "boolean", "default": false, "description": "When true, prefixes each row with a 0-based row index (e.g. 00: ...) and trims trailing spaces." },
+                        "TrimTrailingSpaces": { "type": "boolean", "default": false, "description": "When true, trims trailing spaces on each line." }
+                    }
+                }),
+            ),
+            Self::tool_def(
+                "highlight_terminal_region",
+                "Highlight a row/column region in the live terminal viewport with an optional floating label so the human can immediately see what you are referring to during co-op debugging. Read-only visual overlay — works even when the terminal is in Watch mode.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the UI-focused terminal for this conversation." },
+                        "RowStart": { "type": "integer", "minimum": 0, "description": "0-based starting row index to highlight." },
+                        "RowEnd": { "type": "integer", "minimum": 0, "description": "0-based ending row index (inclusive) to highlight." },
+                        "ColStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting column index." },
+                        "ColEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending column index (inclusive)." },
+                        "Label": { "type": "string", "description": "Optional short caption displayed next to the highlighted region." },
+                        "DurationMs": { "type": "integer", "minimum": 500, "maximum": 30000, "default": 6000, "description": "How long to display the highlight in milliseconds (500–30000)." }
+                    },
+                    "required": ["RowStart", "RowEnd"]
+                }),
+            ),
+            Self::tool_def(
+                "capture_terminal_image",
+                "Render the live xterm viewport (preserving ANSI/256/RGB colors, inverse video, cursor, and optional row/column rulers) to a PNG file in the conversation's brain directory. Cross-platform on macOS, Windows, and Linux.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the UI-focused terminal for this conversation." },
+                        "IncludeRuler": { "type": "boolean", "default": true, "description": "When true, draws 0-based row and column rulers along the edges of the rendered terminal image." }
+                    }
+                }),
+            ),
+            Self::tool_def(
+                "watch_terminal",
+                "Wait asynchronously at zero token cost for a terminal event: OSC 133 command completion (command_exit or non_zero_exit), a regex/literal pattern match across both ANSI-stripped output and live rendered TUI screen lines (pattern), or either (any). Respects Stop cancellation immediately and optionally attaches the latest screen snapshot on wake-up.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the UI-focused terminal for this conversation." },
+                        "WaitFor": { "type": "string", "enum": ["command_exit", "non_zero_exit", "pattern", "any"], "default": "any", "description": "Which terminal event wakes the watch." },
+                        "Pattern": { "type": "string", "description": "Regex or literal substring to match against newly emitted terminal lines (required when WaitFor is pattern)." },
+                        "TimeoutMs": { "type": "integer", "minimum": 0, "maximum": 300000, "default": 30000, "description": "Maximum milliseconds to wait (capped at 300000)." },
+                        "IncludeScreen": { "type": "boolean", "default": true, "description": "When true, fetch and include the live screen snapshot when the watch finishes." },
+                        "MaxChars": { "type": "integer", "minimum": 1, "maximum": 40000, "default": 16000, "description": "Maximum viewport characters to return when IncludeScreen is true." }
                     }
                 }),
             ),
@@ -2723,14 +2413,50 @@ impl AgentEngineInner {
                 ),
                 Self::tool_def(
                     "write_terminal",
-                    "Send raw input to a terminal owned by this conversation. Decode \\uXXXX Unicode escapes and \\e, \\r, \\n, and \\t; unknown escapes remain literal. No newline is appended. The decoded UTF-8 input is limited to 16000 bytes.",
+                    "Send input to a terminal owned by this conversation. Provide Data (raw text with \\uXXXX, \\e, \\r, \\n, \\t escapes), Keys (semantic key names such as Up, Down, Left, Right, Enter, Tab, Shift+Tab, Escape, Backspace, Delete, Home, End, PageUp, PageDown, Space, F1-F12, Ctrl+<key>, Alt+<key>, single characters, or paced Wait:<ms>ms / Wait:<s>s delays such as Wait:300ms — encoded automatically for the terminal's live DECCKM cursor-key mode and aborted immediately if the user types, switches to Watch, hits Stop, or leaves ExpectBuffer), or both (Data followed by Keys). No newline is appended automatically; use Keys: [\"Enter\"] or \\r. Set ExpectBuffer=\"alternate\" when driving a TUI to prevent keys from leaking into a shell if the TUI exited. Set WaitForChangeMs and IncludeScreen=true to write, wait for the redraw, and return the updated screen in one call. Decoded input is limited to 16000 UTF-8 bytes.",
                     serde_json::json!({
                         "type": "object",
                         "properties": {
                             "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the UI-focused terminal for this conversation." },
-                            "Data": { "type": "string", "description": "Text or documented escape notation for control keys; at most 16000 UTF-8 bytes after decoding." }
-                        },
-                        "required": ["Data"]
+                            "Data": { "type": "string", "description": "Optional text or documented escape notation for raw input; combined with Keys, at most 16000 UTF-8 bytes after decoding." },
+                            "Keys": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Optional ordered list of semantic key names (e.g. [\"Up\"], [\"Enter\"], [\"Ctrl+c\"], or paced delays like [\"p\", \"Wait:300ms\", \"Up\"]) encoded using the terminal's live DECCKM mode."
+                            },
+                            "ExpectBuffer": {
+                                "type": "string",
+                                "enum": ["alternate", "normal"],
+                                "description": "Optional safety guard: refuse the write with status buffer_mismatch if the terminal is not in the expected buffer."
+                            },
+                            "WaitForChangeMs": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 10000,
+                                "description": "Optional milliseconds (capped at 10000) to wait for the next rendered-screen change after writing."
+                            },
+                            "IncludeScreen": {
+                                "type": "boolean",
+                                "default": false,
+                                "description": "When true, fetch and return the live screen snapshot after writing (and after WaitForChangeMs if set)."
+                            },
+                            "MaxChars": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 40000,
+                                "default": 16000,
+                                "description": "Maximum viewport characters to return when IncludeScreen is true."
+                            },
+                            "SinceFingerprint": {
+                                "type": "string",
+                                "description": "Optional fingerprint from a prior snapshot; when IncludeScreen is true and the terminal size has not changed, returns compact changed_rows diffs instead of repeating unchanged rows."
+                            },
+                            "IncludeRowNumbers": {
+                                "type": "boolean",
+                                "default": false,
+                                "description": "When true with IncludeScreen, prefixes each row with a 0-based row index (e.g. 00: ...) and trims trailing spaces."
+                            }
+                        }
                     }),
                 ),
                 Self::tool_def(
@@ -2881,6 +2607,55 @@ impl AgentEngineInner {
                 parameters,
             },
         }
+    }
+
+    async fn steering_notifier(&self, conversation_id: &str) -> Arc<tokio::sync::Notify> {
+        let mut map = self.steering_notifiers.lock().await;
+        map.entry(conversation_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+            .clone()
+    }
+
+    /// Drain any live mid-turn user steering messages queued for `conversation_id`,
+    /// merge them into `conversation.messages`, and refresh the remaining iteration
+    /// budget so live human-agent co-op is not cut off by a stale turn limit.
+    async fn drain_steering_messages(
+        &self,
+        conversation_id: &str,
+        conversation: &mut Conversation,
+        current_iteration: u32,
+        iteration_limit: &mut u32,
+        configured_window: u32,
+    ) -> bool {
+        let queued = self
+            .steering_queues
+            .lock()
+            .await
+            .remove(conversation_id)
+            .unwrap_or_default();
+        if queued.is_empty() {
+            return false;
+        }
+        for msg in queued {
+            if !conversation.messages.iter().any(|m| m.id == msg.id) {
+                conversation.messages.push(msg);
+            }
+        }
+        conversation.updated_at = Utc::now();
+        // Refresh remaining budget up to the global ceiling when the user steers.
+        let refreshed = current_iteration
+            .saturating_add(configured_window)
+            .min(crate::config::MAX_AGENT_ITERATIONS);
+        if refreshed > *iteration_limit {
+            *iteration_limit = refreshed;
+        }
+        self.conversations
+            .write()
+            .await
+            .insert(conversation_id.to_string(), conversation.clone());
+        let _ = self.persist_conversation(conversation).await;
+        self.emit_conversation(conversation).await;
+        true
     }
 
     async fn task_cancel_token(&self, task_id: &str) -> CancellationToken {
@@ -3310,7 +3085,20 @@ impl AgentEngineInner {
 
         let cancel_token = self.task_cancel_token(&task_id).await;
 
-        for iteration in 0..effective_max_iterations {
+        let mut iteration: u32 = 0;
+        let mut iteration_limit: u32 = effective_max_iterations;
+        while iteration < iteration_limit {
+            // Pick up any mid-turn steering messages before building the next LLM request.
+            let _ = self
+                .drain_steering_messages(
+                    &conversation_id,
+                    &mut conversation,
+                    iteration,
+                    &mut iteration_limit,
+                    effective_max_iterations,
+                )
+                .await;
+
             // Check cancellation (both cooperative token and task status)
             if cancel_token.is_cancelled()
                 || self
@@ -3453,7 +3241,9 @@ impl AgentEngineInner {
                 tool_call_id: None,
             }];
 
-            for m in &conversation.messages {
+            let masked_contents =
+                masked_contents_for_llm(&conversation.messages, TERMINAL_OBSERVATION_WINDOW);
+            for (m, content) in conversation.messages.iter().zip(masked_contents.into_iter()) {
                 if m.role == "system" {
                     continue;
                 }
@@ -3464,7 +3254,7 @@ impl AgentEngineInner {
                         "tool" => MessageRole::Tool,
                         _ => MessageRole::User,
                     },
-                    content: m.content.clone(),
+                    content: content.into_owned(),
                     images: m.images.clone(),
                     reasoning_content: None,
                     name: m.tool_name.clone(),
@@ -3785,6 +3575,22 @@ impl AgentEngineInner {
                     self.emit_conversation(&conversation).await;
                 }
 
+                // If the user sent a live mid-turn steering message while this
+                // response was streaming, keep the turn alive to answer it now.
+                if self
+                    .drain_steering_messages(
+                        &conversation_id,
+                        &mut conversation,
+                        iteration,
+                        &mut iteration_limit,
+                        effective_max_iterations,
+                    )
+                    .await
+                {
+                    iteration += 1;
+                    continue;
+                }
+
                 self.emit_telemetry(AgentTelemetryEvent {
                     conversation_id: conversation_id.clone(),
                     model_state: "ready".to_string(),
@@ -3960,11 +3766,12 @@ impl AgentEngineInner {
                 let _ = self.persist_conversation(&conversation).await;
                 self.emit_conversation(&conversation).await;
             }
+            iteration += 1;
         }
 
         let msg = format!(
             "⚠️ Paused after {} iterations (Max Iterations limit reached). Reply `continue` to keep going, or raise Max Iterations in Settings → Agent & Preferences.",
-            effective_max_iterations
+            iteration_limit
         );
         conversation.messages.push(ConversationMessage {
             id: Uuid::new_v4().to_string(),
@@ -4008,38 +3815,6 @@ impl AgentEngineInner {
             }
         }
         Err(err)
-    }
-
-    async fn mirror_artifact_to_brain(
-        conversation_id: &str,
-        path: &str,
-        has_artifact_meta: bool,
-        content: &str,
-    ) {
-        let is_plan_or_artifact = has_artifact_meta
-            || path.ends_with("/plan.md")
-            || path.ends_with("/task.md")
-            || path.ends_with("/walkthrough.md");
-        if is_plan_or_artifact {
-            let brain_dir = Self::brain_dir(conversation_id);
-            if !path.starts_with(&brain_dir.to_string_lossy().to_string()) {
-                // Mirror using a sanitized relative path so same-named files from
-                // different directories do not collide.
-                let rel = std::path::Path::new(path)
-                    .components()
-                    .filter(|c| matches!(c, std::path::Component::Normal(_)))
-                    .map(|c| c.as_os_str().to_string_lossy().replace('/', "_"))
-                    .collect::<Vec<_>>()
-                    .join("/");
-                if !rel.is_empty() {
-                    let dest = brain_dir.join(&rel);
-                    if let Some(parent) = dest.parent() {
-                        let _ = tokio::fs::create_dir_all(parent).await;
-                    }
-                    let _ = tokio::fs::write(dest, content).await;
-                }
-            }
-        }
     }
 
     async fn execute_tool(
@@ -4161,10 +3936,13 @@ impl AgentEngineInner {
                                     },
                                 );
                             }
-                            let review_res =
-                                tokio::time::timeout(std::time::Duration::from_secs(300), rx).await;
+                            let cancel_token = self.task_cancel_token(task_id).await;
+                            let review_res = tokio::select! {
+                                _ = cancel_token.cancelled() => None,
+                                res = tokio::time::timeout(std::time::Duration::from_secs(300), rx) => Some(res),
+                            };
                             self.pending_questions.lock().await.remove(&review_id);
-                            if let Ok(Ok(decision)) = review_res {
+                            if let Some(Ok(Ok(decision))) = review_res {
                                 let approved = decision
                                     .get("approved")
                                     .and_then(|v| v.as_bool())
@@ -4267,122 +4045,17 @@ impl AgentEngineInner {
                 let is_daemon = args.get("IsDaemon").and_then(|v| v.as_bool()).unwrap_or(false);
                 let summary = args.get("toolSummary").and_then(|v| v.as_str()).unwrap_or(cmd_line);
 
-                let agent_cfg = self.config.get_agent_config().await;
-                let lower_cmd = cmd_line.to_lowercase();
-                if agent_cfg
-                    .command_denylist
-                    .iter()
-                    .any(|pat| !pat.is_empty() && lower_cmd.contains(&pat.to_lowercase()))
-                {
-                    return format!("Command blocked by security denylist: {}", cmd_line);
-                }
-
-                let is_allowlisted =
-                    command_matches_allowlist(&lower_cmd, &agent_cfg.command_allowlist);
-                let global_needs_approval = !is_allowlisted && agent_cfg.require_command_approval;
-                let conversation = self
-                    .conversations
-                    .read()
-                    .await
-                    .get(conversation_id)
-                    .cloned();
-                let project = match conversation.as_ref() {
-                    Some(conversation) => self.resolve_conversation_project(conversation).await,
-                    None => None,
-                };
-                let worktree_paths = conversation
-                    .as_ref()
-                    .map(|conversation| conversation.worktree_paths.as_slice())
-                    .unwrap_or(&[]);
-                // Consult global command_allowlist across all permission presets
-                // (including always_ask) after the denylist check.
-                let needs_approval = if is_allowlisted {
-                    None
-                } else {
-                    project_command_needs_approval(
+                if let Err(blocked) = self
+                    .authorize_shell_command(
+                        conversation_id,
+                        task_id,
                         cmd_line,
+                        summary,
                         workspace_path,
-                        worktree_paths,
-                        project.as_ref(),
-                        global_needs_approval,
                     )
-                };
-
-                // Sandbox scope check — runs even for user-approved commands.
-                // Approval only waives the "needs approval" gate; it never
-                // bypasses the sandbox. Users who deliberately need an
-                // out-of-scope command add it to the command allowlist.
-                if agent_cfg.sandbox_enabled {
-                    let in_scope = match workspace_path {
-                        Some(w) => {
-                            let conv_in_scope = conversation.as_ref().is_some_and(|c| {
-                                c.workspace_path
-                                    .as_deref()
-                                    .map(|ws| path_is_within_scope(w, ws))
-                                    .unwrap_or(false)
-                                    || c.worktree_paths
-                                        .iter()
-                                        .any(|wt| path_is_within_scope(w, wt))
-                            });
-                            project
-                                .as_ref()
-                                .map(|project| {
-                                    project.folders.iter().any(|folder| {
-                                        path_is_within_scope(w, &folder.path)
-                                    }) || project.settings.allowed_paths.iter().any(
-                                        |allowed_path| path_is_within_scope(w, allowed_path),
-                                    )
-                                })
-                                .unwrap_or(conv_in_scope)
-                        }
-                        None => false,
-                    };
-                    if !in_scope && !is_allowlisted {
-                        return format!(
-                            "Command blocked by sandbox: {} runs outside the project workspace",
-                            cmd_line
-                        );
-                    }
-                }
-
-                // If approval is needed, ask the user before running.
-                if let Some(rule) = needs_approval {
-                    let suggestion = suggest_allowlist_pattern(cmd_line);
-                    let decision = self
-                        .request_approval(
-                            conversation_id,
-                            task_id,
-                            cmd_line,
-                            summary,
-                            suggestion,
-                            APPROVAL_TIMEOUT_SECS,
-                        )
-                        .await;
-                    if decision != ApprovalOutcome::Approved {
-                        let outcome = match decision {
-                            ApprovalOutcome::Approved => unreachable!(),
-                            ApprovalOutcome::Denied => "the user rejected it".to_string(),
-                            ApprovalOutcome::Dropped => {
-                                "the approval request was dropped before a decision".to_string()
-                            }
-                            ApprovalOutcome::Cancelled => {
-                                "the task was stopped by the user".to_string()
-                            }
-                            ApprovalOutcome::TimedOut => format!(
-                                "it was not answered within {} seconds (the user appears away — do not re-issue this command or request another approval in this turn; pause and report what is waiting for confirmation)",
-                                APPROVAL_TIMEOUT_SECS
-                            ),
-                            ApprovalOutcome::SuppressedAfterTimeout => {
-                                "a previous approval already timed out in this turn and the user appears away — stop requesting approvals and wait for the user to reply".to_string()
-                            }
-                        };
-                        return format!(
-                            "Command not run: {} ({}). Command: {}",
-                            outcome,
-                            rule.describe(),
-                            cmd_line
-                        );
-                    }
+                    .await
+                {
+                    return blocked;
                 }
 
                 let out = self
@@ -4406,13 +4079,160 @@ impl AgentEngineInner {
                     Some(_) => return "Error: TerminalId must be a string.".to_string(),
                 };
                 let data = match args.get("Data") {
-                    Some(serde_json::Value::String(value)) => value,
-                    _ => return "Error: Data must be a string.".to_string(),
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return "Error: Data must be a string.".to_string(),
                 };
-                let result = self
+                let keys = match args.get("Keys") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::Array(items)) => {
+                        let mut parsed = Vec::with_capacity(items.len());
+                        for item in items {
+                            match item.as_str() {
+                                Some(value) => parsed.push(value.to_string()),
+                                None => return "Error: Keys items must be strings.".to_string(),
+                            }
+                        }
+                        Some(parsed)
+                    }
+                    Some(_) => return "Error: Keys must be an array of strings.".to_string(),
+                };
+                if data.is_none() && keys.is_none() {
+                    return "Error: provide Data, Keys, or both.".to_string();
+                }
+                let expect_buffer = match args.get("ExpectBuffer") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return "Error: ExpectBuffer must be a string.".to_string(),
+                };
+                let wait_for_change_ms = match args.get("WaitForChangeMs") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => match value.as_u64() {
+                        Some(ms) => Some(ms.min(10_000)),
+                        None => {
+                            return "Error: WaitForChangeMs must be a non-negative integer."
+                                .to_string()
+                        }
+                    },
+                };
+                let include_screen = match args.get("IncludeScreen") {
+                    None | Some(serde_json::Value::Null) => false,
+                    Some(serde_json::Value::Bool(value)) => *value,
+                    Some(_) => return "Error: IncludeScreen must be a boolean.".to_string(),
+                };
+                let max_chars = match args.get("MaxChars") {
+                    None | Some(serde_json::Value::Null) => 16_000,
+                    Some(value) => match value.as_u64() {
+                        Some(max_chars) if max_chars > 0 => max_chars.min(40_000) as usize,
+                        _ => return "Error: MaxChars must be a positive integer.".to_string(),
+                    },
+                };
+                let since_fingerprint = match args.get("SinceFingerprint") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return "Error: SinceFingerprint must be a string.".to_string(),
+                };
+                let include_row_numbers = match args.get("IncludeRowNumbers") {
+                    None | Some(serde_json::Value::Null) => false,
+                    Some(serde_json::Value::Bool(value)) => *value,
+                    Some(_) => return "Error: IncludeRowNumbers must be a boolean.".to_string(),
+                };
+                // Co-pilot mode requires explicit user confirmation before writing.
+                // Pin the resolved terminal ID so focus changes during the prompt
+                // cannot redirect approved keystrokes into a different terminal.
+                let mut pinned_terminal_id: Option<String> = None;
+                if let Some((resolved_tid, crate::terminal::TerminalCoopMode::CoPilot)) = self
                     .terminal_manager
-                    .write_terminal_for_conversation(conversation_id, terminal_id, data)
+                    .get_terminal_coop_mode(conversation_id, terminal_id)
+                    .await
+                {
+                    let input_preview = crate::terminal::format_agent_input_summary(
+                        data,
+                        keys.as_deref(),
+                    );
+                    let short_id = &resolved_tid[..resolved_tid.len().min(8)];
+                    let command_preview = format!("terminal({short_id}): {input_preview}");
+                    let summary = if let Some(buf) = expect_buffer {
+                        format!("Send terminal input ({input_preview}) in {buf} buffer [Co-pilot]")
+                    } else {
+                        format!("Send terminal input ({input_preview}) [Co-pilot]")
+                    };
+                    match self
+                        .request_approval(
+                            conversation_id,
+                            task_id,
+                            &command_preview,
+                            &summary,
+                            None,
+                            120,
+                        )
+                        .await
+                    {
+                        ApprovalOutcome::Approved => {
+                            pinned_terminal_id = Some(resolved_tid);
+                        }
+                        ApprovalOutcome::Denied => {
+                            return serde_json::json!({
+                                "terminal_id": resolved_tid,
+                                "status": "denied",
+                                "bytes_written": 0,
+                                "reason": "User denied terminal input in Co-pilot mode."
+                            })
+                            .to_string();
+                        }
+                        ApprovalOutcome::Cancelled => {
+                            return serde_json::json!({
+                                "terminal_id": resolved_tid,
+                                "status": "cancelled",
+                                "bytes_written": 0,
+                                "reason": "Terminal input approval was cancelled by the user."
+                            })
+                            .to_string();
+                        }
+                        ApprovalOutcome::TimedOut | ApprovalOutcome::SuppressedAfterTimeout => {
+                            return serde_json::json!({
+                                "terminal_id": resolved_tid,
+                                "status": "timeout",
+                                "bytes_written": 0,
+                                "reason": "Terminal input approval timed out (user appears away — do not retry)."
+                            })
+                            .to_string();
+                        }
+                        ApprovalOutcome::Dropped => {
+                            return serde_json::json!({
+                                "terminal_id": resolved_tid,
+                                "status": "error",
+                                "bytes_written": 0,
+                                "reason": "Terminal input approval prompt was closed before answering."
+                            })
+                            .to_string();
+                        }
+                    }
+                }
+
+                let cancel_token = self.task_cancel_token(task_id).await;
+                let effective_terminal_id = pinned_terminal_id.as_deref().or(terminal_id);
+                let mut result = self
+                    .terminal_manager
+                    .write_terminal_with_options(
+                        conversation_id,
+                        effective_terminal_id,
+                        crate::terminal::TerminalWriteOptions {
+                            data,
+                            keys: keys.as_deref(),
+                            expect_buffer,
+                            wait_for_change_ms,
+                            include_screen,
+                            max_chars,
+                            since_fingerprint,
+                            include_row_numbers,
+                            cancel_token: Some(cancel_token),
+                        },
+                    )
                     .await;
+                if let Some(screen) = result.screen.as_mut() {
+                    screen.compact_for_llm();
+                }
                 match serde_json::to_string(&result) {
                     Ok(result) => result,
                     Err(error) => format!("Error serializing terminal input result: {error}"),
@@ -4420,11 +4240,32 @@ impl AgentEngineInner {
             }
             "open_terminal" => {
                 let cmd = args.get("Command").and_then(|v| v.as_str());
-                let cwd = args
+                let explicit_cwd = args
                     .get("Cwd")
                     .and_then(|v| v.as_str())
-                    .or(workspace_path)
-                    .map(|s| s.to_string());
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(dir) = explicit_cwd {
+                    if let Err(e) = self.check_file_boundary(conversation_id, workspace_path, dir).await {
+                        return e;
+                    }
+                }
+                let cwd = explicit_cwd.or(workspace_path).map(|s| s.to_string());
+                if let Some(cmd_str) = cmd.map(str::trim).filter(|s| !s.is_empty()) {
+                    let summary = format!("Run in interactive terminal: {}", cmd_str);
+                    if let Err(blocked) = self
+                        .authorize_shell_command(
+                            conversation_id,
+                            task_id,
+                            cmd_str,
+                            &summary,
+                            cwd.as_deref(),
+                        )
+                        .await
+                    {
+                        return blocked;
+                    }
+                }
                 let existing_id = args.get("TerminalId").and_then(|v| v.as_str());
 
                 let existing_terminal = if let Some(tid) = existing_id {
@@ -4456,7 +4297,7 @@ impl AgentEngineInner {
                         t
                     }
                     None => {
-                        let terminal = match self
+                        let mut terminal = match self
                             .terminal_manager
                             .spawn_terminal(crate::terminal::SpawnTerminalRequest {
                                 shell: None,
@@ -4477,6 +4318,21 @@ impl AgentEngineInner {
                         {
                             let _ = self.terminal_manager.kill_terminal(&terminal.id).await;
                             return format!("Failed to attach terminal to conversation: {error}");
+                        }
+                        // When command approval (`always_ask` / `require_command_approval`) is
+                        // enabled, default new agent terminals to Co-pilot so subsequent
+                        // `write_terminal` calls cannot silently bypass command approval.
+                        if self.requires_copilot_by_default(conversation_id).await {
+                            if let Ok(updated) = self
+                                .terminal_manager
+                                .set_terminal_coop_mode(
+                                    &terminal.id,
+                                    crate::terminal::TerminalCoopMode::CoPilot,
+                                )
+                                .await
+                            {
+                                terminal = updated;
+                            }
                         }
                         terminal
                     }
@@ -4611,58 +4467,34 @@ impl AgentEngineInner {
                         }),
                     );
                 }
-                let q_res = tokio::time::timeout(std::time::Duration::from_secs(300), rx).await;
+                let cancel_token = self.task_cancel_token(task_id).await;
+                let q_res = tokio::select! {
+                    _ = cancel_token.cancelled() => None,
+                    res = tokio::time::timeout(std::time::Duration::from_secs(300), rx) => Some(res),
+                };
                 self.pending_questions.lock().await.remove(&question_id);
                 match q_res {
-                    Ok(Ok(ans)) => serde_json::to_string_pretty(&ans).unwrap_or_default(),
+                    Some(Ok(Ok(ans))) => serde_json::to_string_pretty(&ans).unwrap_or_default(),
+                    None => "Question cancelled: the task was stopped by the user.".to_string(),
                     _ => "User did not answer in time.".to_string(),
                 }
             }
             "search_web" => {
                 let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
                 let domain = args.get("domain").and_then(|v| v.as_str());
-                let agent_cfg = self.config.get_agent_config().await;
-                let conv_opt = self.conversations.read().await.get(conversation_id).cloned();
-                let proj_opt = match conv_opt.as_ref() {
-                    Some(c) => self.resolve_conversation_project(c).await,
-                    None => None,
-                };
-                let net_policy = proj_opt
-                    .as_ref()
-                    .and_then(|p| p.settings.internet_access_policy.as_deref())
-                    .filter(|s| !s.is_empty() && *s != "inherit")
-                    .unwrap_or(agent_cfg.internet_access_policy.as_str())
-                    .to_lowercase();
-                if net_policy == "deny" {
-                    "Blocked: internet_access_policy is set to 'deny'.".to_string()
-                } else if net_policy == "ask" {
-                    let summary = format!("Search the web for: {}", query);
-                    let decision = self
-                        .request_approval(
-                            conversation_id,
-                            task_id,
-                            &format!("search_web: {}", query),
-                            &summary,
-                            None,
-                            APPROVAL_TIMEOUT_SECS,
-                        )
-                        .await;
-                    match decision {
-                        ApprovalOutcome::Approved => self.execute_search_web(query, domain).await,
-                        ApprovalOutcome::TimedOut => format!(
-                            "Web search not run: approval was not answered within {} seconds (the user appears away — do not re-issue in this turn; pause and report what is waiting for confirmation).",
-                            APPROVAL_TIMEOUT_SECS
-                        ),
-                        ApprovalOutcome::SuppressedAfterTimeout => {
-                            "Web search not run: a previous approval already timed out in this turn and the user appears away — wait for the user to reply.".to_string()
-                        }
-                        ApprovalOutcome::Cancelled => {
-                            "Web search not run: the task was stopped by the user.".to_string()
-                        }
-                        ApprovalOutcome::Denied | ApprovalOutcome::Dropped => {
-                            "Web search rejected by user (internet_access_policy = ask).".to_string()
-                        }
-                    }
+                let summary = format!("Search the web for: {}", query);
+                if let Err(blocked) = self
+                    .authorize_internet_access(
+                        conversation_id,
+                        task_id,
+                        "Web search",
+                        &format!("search_web: {}", query),
+                        &summary,
+                        false,
+                    )
+                    .await
+                {
+                    blocked
                 } else {
                     self.execute_search_web(query, domain).await
                 }
@@ -4670,48 +4502,28 @@ impl AgentEngineInner {
             "fetch_url" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
                 let max_chars = args.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(8000) as usize;
-                let agent_cfg = self.config.get_agent_config().await;
-                let conv_opt = self.conversations.read().await.get(conversation_id).cloned();
-                let proj_opt = match conv_opt.as_ref() {
-                    Some(c) => self.resolve_conversation_project(c).await,
-                    None => None,
+                let force_ask = match validate_fetch_url(url) {
+                    FetchUrlPolicy::Allowed => false,
+                    FetchUrlPolicy::RequiresApproval => true,
+                    FetchUrlPolicy::Blocked(reason) => return format!("Fetch blocked: {}", reason),
                 };
-                let net_policy = proj_opt
-                    .as_ref()
-                    .and_then(|p| p.settings.internet_access_policy.as_deref())
-                    .filter(|s| !s.is_empty() && *s != "inherit")
-                    .unwrap_or(agent_cfg.internet_access_policy.as_str())
-                    .to_lowercase();
-                if net_policy == "deny" {
-                    "Blocked: internet_access_policy is set to 'deny'.".to_string()
-                } else if net_policy == "ask" {
-                    let summary = format!("Fetch URL: {}", url);
-                    let decision = self
-                        .request_approval(
-                            conversation_id,
-                            task_id,
-                            &format!("fetch_url: {}", url),
-                            &summary,
-                            None,
-                            APPROVAL_TIMEOUT_SECS,
-                        )
-                        .await;
-                    match decision {
-                        ApprovalOutcome::Approved => self.execute_fetch_url(url, max_chars).await,
-                        ApprovalOutcome::TimedOut => format!(
-                            "URL fetch not run: approval was not answered within {} seconds (the user appears away — do not re-issue in this turn; pause and report what is waiting for confirmation).",
-                            APPROVAL_TIMEOUT_SECS
-                        ),
-                        ApprovalOutcome::SuppressedAfterTimeout => {
-                            "URL fetch not run: a previous approval already timed out in this turn and the user appears away — wait for the user to reply.".to_string()
-                        }
-                        ApprovalOutcome::Cancelled => {
-                            "URL fetch not run: the task was stopped by the user.".to_string()
-                        }
-                        ApprovalOutcome::Denied | ApprovalOutcome::Dropped => {
-                            "URL fetch rejected by user (internet_access_policy = ask).".to_string()
-                        }
-                    }
+                let summary = if force_ask {
+                    format!("Fetch local/private URL: {}", url)
+                } else {
+                    format!("Fetch URL: {}", url)
+                };
+                if let Err(blocked) = self
+                    .authorize_internet_access(
+                        conversation_id,
+                        task_id,
+                        "URL fetch",
+                        &format!("fetch_url: {}", url),
+                        &summary,
+                        force_ask,
+                    )
+                    .await
+                {
+                    blocked
                 } else {
                     self.execute_fetch_url(url, max_chars).await
                 }
@@ -4786,10 +4598,33 @@ impl AgentEngineInner {
                         None => return "Error: TimeoutMs must be a non-negative integer.".to_string(),
                     },
                 };
-                let result = self
+                let include_screen = match args.get("IncludeScreen") {
+                    None | Some(serde_json::Value::Null) => false,
+                    Some(serde_json::Value::Bool(value)) => *value,
+                    Some(_) => return "Error: IncludeScreen must be a boolean.".to_string(),
+                };
+                let max_chars = match args.get("MaxChars") {
+                    None | Some(serde_json::Value::Null) => 16_000,
+                    Some(value) => match value.as_u64() {
+                        Some(max_chars) if max_chars > 0 => max_chars.min(40_000) as usize,
+                        _ => return "Error: MaxChars must be a positive integer.".to_string(),
+                    },
+                };
+                let cancel_token = self.task_cancel_token(task_id).await;
+                let mut result = self
                     .terminal_manager
-                    .wait_for_terminal_change(conversation_id, terminal_id, timeout_ms)
+                    .wait_for_terminal_change_cancellable(
+                        conversation_id,
+                        terminal_id,
+                        timeout_ms,
+                        include_screen,
+                        max_chars,
+                        Some(cancel_token),
+                    )
                     .await;
+                if let Some(screen) = result.screen.as_mut() {
+                    screen.compact_for_llm();
+                }
                 match serde_json::to_string(&result) {
                     Ok(result) => result,
                     Err(error) => format!("Error serializing terminal screen-change wait: {error}"),
@@ -4857,13 +4692,260 @@ impl AgentEngineInner {
                         _ => return "Error: MaxChars must be a positive integer.".to_string(),
                     },
                 };
-                let result = self
+                let since_fingerprint = match args.get("SinceFingerprint") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return "Error: SinceFingerprint must be a string.".to_string(),
+                };
+                let include_row_numbers = match args.get("IncludeRowNumbers") {
+                    None | Some(serde_json::Value::Null) => false,
+                    Some(serde_json::Value::Bool(value)) => *value,
+                    Some(_) => return "Error: IncludeRowNumbers must be a boolean.".to_string(),
+                };
+                let trim_trailing_spaces = match args.get("TrimTrailingSpaces") {
+                    None | Some(serde_json::Value::Null) => true,
+                    Some(serde_json::Value::Bool(value)) => *value,
+                    Some(_) => return "Error: TrimTrailingSpaces must be a boolean.".to_string(),
+                };
+                let mut result = self
                     .terminal_manager
-                    .request_terminal_screen(conversation_id, terminal_id, max_chars)
+                    .request_terminal_screen_with_options(
+                        conversation_id,
+                        terminal_id,
+                        crate::terminal::TerminalScreenOptions {
+                            max_chars,
+                            since_fingerprint,
+                            include_row_numbers,
+                            trim_trailing_spaces,
+                        },
+                    )
                     .await;
+                result.compact_for_llm();
                 match serde_json::to_string(&result) {
                     Ok(result) => result,
                     Err(error) => format!("Error serializing terminal screen: {error}"),
+                }
+            }
+            "highlight_terminal_region" => {
+                let terminal_id = match args.get("TerminalId") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return "Error: TerminalId must be a string.".to_string(),
+                };
+                let row_start = match args.get("RowStart").and_then(|v| v.as_u64()) {
+                    Some(v) => v.min(u16::MAX as u64) as u16,
+                    None => return "Error: RowStart must be a non-negative integer.".to_string(),
+                };
+                let row_end = match args.get("RowEnd").and_then(|v| v.as_u64()) {
+                    Some(v) => v.min(u16::MAX as u64) as u16,
+                    None => return "Error: RowEnd must be a non-negative integer.".to_string(),
+                };
+                let col_start = match args.get("ColStart") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(v) => match v.as_u64() {
+                        Some(n) => Some(n.min(u16::MAX as u64) as u16),
+                        None => return "Error: ColStart must be a non-negative integer.".to_string(),
+                    },
+                };
+                let col_end = match args.get("ColEnd") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(v) => match v.as_u64() {
+                        Some(n) => Some(n.min(u16::MAX as u64) as u16),
+                        None => return "Error: ColEnd must be a non-negative integer.".to_string(),
+                    },
+                };
+                let label = match args.get("Label") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(s)) => Some(s.clone()),
+                    Some(_) => return "Error: Label must be a string.".to_string(),
+                };
+                let duration_ms = match args.get("DurationMs") {
+                    None | Some(serde_json::Value::Null) => 6_000,
+                    Some(v) => match v.as_u64() {
+                        Some(ms) => ms.clamp(500, 30_000),
+                        None => return "Error: DurationMs must be an integer.".to_string(),
+                    },
+                };
+                let result = self
+                    .terminal_manager
+                    .highlight_terminal_region(
+                        conversation_id,
+                        terminal_id,
+                        row_start,
+                        row_end,
+                        col_start,
+                        col_end,
+                        label,
+                        duration_ms,
+                    )
+                    .await;
+                match serde_json::to_string(&result) {
+                    Ok(result) => result,
+                    Err(error) => format!("Error serializing terminal highlight: {error}"),
+                }
+            }
+            "capture_terminal_image" => {
+                let terminal_id = match args.get("TerminalId") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return "Error: TerminalId must be a string.".to_string(),
+                };
+                let include_ruler = match args.get("IncludeRuler") {
+                    None | Some(serde_json::Value::Null) => true,
+                    Some(serde_json::Value::Bool(value)) => *value,
+                    Some(_) => return "Error: IncludeRuler must be a boolean.".to_string(),
+                };
+                let image = self
+                    .terminal_manager
+                    .request_terminal_image(conversation_id, terminal_id, include_ruler)
+                    .await;
+                if image.status != crate::terminal::TerminalScreenStatus::Available {
+                    return serde_json::json!({
+                        "status": "unavailable",
+                        "bridge_reached": image.bridge_reached,
+                        "terminal_id": image.terminal_id,
+                        "resolution": image.resolution,
+                        "candidates": image.candidates,
+                        "reason": image.reason,
+                    })
+                    .to_string();
+                }
+                let Some(encoded) = image.data_base64.as_deref() else {
+                    return serde_json::json!({
+                        "status": "unavailable",
+                        "terminal_id": image.terminal_id,
+                        "reason": "Frontend did not return PNG data."
+                    })
+                    .to_string();
+                };
+                const MAX_TERMINAL_IMAGE_BASE64_BYTES: usize = 8 * 1024 * 1024;
+                const MAX_TERMINAL_IMAGE_BYTES: usize = 6 * 1024 * 1024;
+                const MAX_TERMINAL_CAPTURES_PER_CONVERSATION: usize = 20;
+                if encoded.len() > MAX_TERMINAL_IMAGE_BASE64_BYTES {
+                    return serde_json::json!({
+                        "status": "unavailable",
+                        "terminal_id": image.terminal_id,
+                        "reason": "Captured terminal image exceeded size limit (6 MiB)."
+                    })
+                    .to_string();
+                }
+                use base64::Engine as _;
+                let bytes = match base64::engine::general_purpose::STANDARD.decode(encoded) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        return format!("Error decoding captured terminal PNG: {error}");
+                    }
+                };
+                if bytes.len() > MAX_TERMINAL_IMAGE_BYTES {
+                    return serde_json::json!({
+                        "status": "unavailable",
+                        "terminal_id": image.terminal_id,
+                        "reason": "Captured terminal image exceeded size limit (6 MiB)."
+                    })
+                    .to_string();
+                }
+                let capture_dir = Self::brain_dir(conversation_id).join("terminal-captures");
+                if let Err(error) = tokio::fs::create_dir_all(&capture_dir).await {
+                    return format!("Error creating terminal capture directory: {error}");
+                }
+                let ts = chrono::Utc::now().timestamp_millis();
+                let safe_tid: String = image
+                    .terminal_id
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    .collect();
+                let filename = format!(
+                    "{}-{ts}.png",
+                    if safe_tid.is_empty() { "terminal" } else { &safe_tid }
+                );
+                let path = capture_dir.join(filename);
+                if let Err(error) = tokio::fs::write(&path, &bytes).await {
+                    return format!("Error writing captured terminal PNG: {error}");
+                }
+                prune_terminal_captures(&capture_dir, MAX_TERMINAL_CAPTURES_PER_CONVERSATION).await;
+                serde_json::json!({
+                    "status": "available",
+                    "terminal_id": image.terminal_id,
+                    "resolution": image.resolution,
+                    "path": path.to_string_lossy(),
+                    "width": image.width,
+                    "height": image.height,
+                    "rows": image.rows,
+                    "cols": image.cols,
+                    "active_buffer": image.active_buffer,
+                    "mime_type": image.mime_type,
+                    "bytes": bytes.len(),
+                })
+                .to_string()
+            }
+            "watch_terminal" => {
+                let terminal_id = match args.get("TerminalId") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return "Error: TerminalId must be a string.".to_string(),
+                };
+                let wait_for = match args.get("WaitFor") {
+                    None | Some(serde_json::Value::Null) => {
+                        crate::terminal::TerminalWatchTarget::Any
+                    }
+                    Some(serde_json::Value::String(s)) => match s.as_str() {
+                        "command_exit" => crate::terminal::TerminalWatchTarget::CommandExit,
+                        "non_zero_exit" => crate::terminal::TerminalWatchTarget::NonZeroExit,
+                        "pattern" => crate::terminal::TerminalWatchTarget::Pattern,
+                        "any" => crate::terminal::TerminalWatchTarget::Any,
+                        _ => {
+                            return "Error: WaitFor must be command_exit, non_zero_exit, pattern, or any."
+                                .to_string()
+                        }
+                    },
+                    Some(_) => return "Error: WaitFor must be a string.".to_string(),
+                };
+                let pattern = match args.get("Pattern") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return "Error: Pattern must be a string.".to_string(),
+                };
+                let timeout_ms = match args.get("TimeoutMs") {
+                    None | Some(serde_json::Value::Null) => 30_000,
+                    Some(v) => match v.as_u64() {
+                        Some(ms) => ms.min(300_000),
+                        None => return "Error: TimeoutMs must be a non-negative integer.".to_string(),
+                    },
+                };
+                let include_screen = match args.get("IncludeScreen") {
+                    None | Some(serde_json::Value::Null) => true,
+                    Some(serde_json::Value::Bool(value)) => *value,
+                    Some(_) => return "Error: IncludeScreen must be a boolean.".to_string(),
+                };
+                let max_chars = match args.get("MaxChars") {
+                    None | Some(serde_json::Value::Null) => 16_000,
+                    Some(v) => match v.as_u64() {
+                        Some(n) if n > 0 => n.min(40_000) as usize,
+                        _ => return "Error: MaxChars must be a positive integer.".to_string(),
+                    },
+                };
+                let cancel_token = self.task_cancel_token(task_id).await;
+                let wake_notify = self.steering_notifier(conversation_id).await;
+                let mut result = self
+                    .terminal_manager
+                    .watch_terminal_with_wake(
+                        conversation_id,
+                        terminal_id,
+                        wait_for,
+                        pattern,
+                        timeout_ms,
+                        include_screen,
+                        max_chars,
+                        cancel_token,
+                        Some(wake_notify),
+                    )
+                    .await;
+                if let Some(screen) = result.screen.as_mut() {
+                    screen.compact_for_llm();
+                }
+                match serde_json::to_string(&result) {
+                    Ok(result) => result,
+                    Err(error) => format!("Error serializing terminal watch result: {error}"),
                 }
             }
             "identify_terminal_app" | "detect_terminal_mode" | "extract_terminal_regions" => {
@@ -5480,117 +5562,6 @@ impl AgentEngineInner {
         }
     }
 
-    async fn execute_search_web(&self, query: &str, domain: Option<&str>) -> String {
-        let q = if let Some(d) = domain {
-            format!("site:{} {}", d, query)
-        } else {
-            query.to_string()
-        };
-        let llm_cfg = self.config.get_llm_config().await;
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .user_agent("Supergravity/0.1")
-            .build()
-            .unwrap_or_default();
-
-        if let Some(searxng) = llm_cfg.searxng_url {
-            if !searxng.trim().is_empty() {
-                let url = format!("{}/search", searxng.trim_end_matches('/'));
-                if let Ok(resp) = client.get(&url).query(&[("q", q.as_str()), ("format", "json")]).send().await {
-                    if let Ok(val) = resp.json::<serde_json::Value>().await {
-                        if let Some(results) = val.get("results").and_then(|r| r.as_array()) {
-                            let mut md = String::from("## Search results\n\n");
-                            for (i, r) in results.iter().take(8).enumerate() {
-                                let title = r
-                                    .get("title")
-                                    .and_then(|t| t.as_str())
-                                    .unwrap_or("(untitled)");
-                                let url = r
-                                    .get("url")
-                                    .and_then(|u| u.as_str())
-                                    .unwrap_or("");
-                                let snippet = r
-                                    .get("content")
-                                    .and_then(|c| c.as_str())
-                                    .unwrap_or("");
-                                md.push_str(&format!("{}. [{}](<{}>)\n", i + 1, title, url));
-                                if !snippet.trim().is_empty() {
-                                    md.push_str(&format!("   {}\n", snippet.trim()));
-                                }
-                                md.push('\n');
-                            }
-                            return md;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Configurable search fallback URL (no hardcoded third-party engine).
-        if let Some(search_url) = llm_cfg.search_url {
-            if !search_url.trim().is_empty() {
-                if let Ok(resp) = client.get(search_url.trim_end_matches('/')).query(&[("q", q.as_str())]).send().await {
-                    if let Ok(text) = resp.text().await {
-                        return text;
-                    }
-                }
-            }
-        }
-
-        "Search error: no search engine configured (set search_url in LLM settings)".to_string()
-    }
-
-    async fn execute_fetch_url(&self, url: &str, max_chars: usize) -> String {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .user_agent("Supergravity/0.1")
-            .build()
-            .unwrap_or_default();
-
-        match client.get(url).send().await {
-            Ok(resp) => {
-                if !resp.status().is_success() {
-                    return format!("Fetch failed: HTTP {}", resp.status());
-                }
-                let content_type = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_lowercase();
-                match resp.text().await {
-                    Ok(text) => {
-                        let body = if content_type.contains("text/html")
-                            || content_type.contains("application/xhtml")
-                        {
-                            let mut md = String::new();
-                            if let Some(title) = html_convert::extract_title(&text) {
-                                md.push_str(&format!("# {}\n\n", title));
-                            }
-                            md.push_str(&format!("Source: {}\n\n", url));
-                            md.push_str(&html_convert::html_to_markdown(&text));
-                            md
-                        } else {
-                            // JSON, XML, plain text and anything else: raw body.
-                            text
-                        };
-                        if body.len() > max_chars {
-                            format!(
-                                "{}... [truncated to {} chars]",
-                                truncate_at_char_boundary(&body, max_chars),
-                                max_chars
-                            )
-                        } else {
-                            body
-                        }
-                    }
-                    Err(e) => format!("Fetch error reading body: {}", e),
-                }
-            }
-            Err(e) => format!("Fetch error: {}", e),
-        }
-    }
-
     async fn run_subagent(
         &self,
         parent_conversation_id: &str,
@@ -5820,8 +5791,9 @@ impl AgentEngineInner {
         if let Ok(tools_json) = serde_json::to_string(tool_defs) {
             chars += tools_json.len();
         }
-        for m in messages {
-            chars += m.content.len() + 32;
+        let masked = masked_contents_for_llm(messages, TERMINAL_OBSERVATION_WINDOW);
+        for (m, content) in messages.iter().zip(masked.iter()) {
+            chars += content.len() + 32;
             if let Some(calls) = &m.tool_calls {
                 for c in calls {
                     chars += c.to_string().len();
@@ -8417,6 +8389,476 @@ mod tests {
             updated_conv.messages.last().map(|m| m.content.as_str()),
             Some("Stopped by user.")
         );
+    }
+
+    #[tokio::test]
+    async fn open_terminal_enforces_denylist_and_cwd_boundary() {
+        let _lock = TEST_ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&temp).await;
+        let ws = temp.path().join("workspace");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
+            .await
+            .unwrap();
+        config
+            .update(|c| {
+                c.agent.command_denylist.push("rm -rf /".to_string());
+                c.agent.require_command_approval = false;
+                c.agent.sandbox_enabled = false;
+            })
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone()).await.unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone()).await.unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone()).await.unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals.clone())
+            .await
+            .unwrap();
+
+        let ws_str = ws.to_string_lossy().to_string();
+        let conv = engine
+            .create_conversation(Some("term-sec".into()), Some(ws_str.clone()), None)
+            .await
+            .unwrap();
+
+        // 1. Explicit Cwd outside workspace is blocked before any terminal is spawned.
+        let out_cwd = engine
+            .inner
+            .execute_tool(
+                &conv.id,
+                "task-1",
+                Some(&ws_str),
+                "open_terminal",
+                serde_json::json!({ "Cwd": outside.to_string_lossy() }),
+            )
+            .await;
+        assert!(
+            out_cwd.to_lowercase().contains("outside") || out_cwd.to_lowercase().contains("blocked"),
+            "expected workspace boundary rejection, got: {}",
+            out_cwd
+        );
+        assert!(terminals.list_terminals().await.is_empty());
+
+        // 2. Denylisted Command is blocked before spawning.
+        let out_deny = engine
+            .inner
+            .execute_tool(
+                &conv.id,
+                "task-1",
+                Some(&ws_str),
+                "open_terminal",
+                serde_json::json!({ "Command": "rm -rf /" }),
+            )
+            .await;
+        assert!(
+            out_deny.contains("security denylist"),
+            "expected denylist rejection, got: {}",
+            out_deny
+        );
+        assert!(terminals.list_terminals().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_terminal_copilot_pins_approved_terminal_id_across_focus_change() {
+        let _lock = TEST_ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&temp).await;
+        let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone()).await.unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone()).await.unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone()).await.unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals.clone())
+            .await
+            .unwrap();
+
+        let conv = engine
+            .create_conversation(Some("copilot-pin".into()), None, None)
+            .await
+            .unwrap();
+        let term_a = terminals
+            .spawn_terminal(crate::terminal::SpawnTerminalRequest {
+                shell: Some("/bin/cat".to_string()),
+                args: Some(vec![]),
+                cwd: None,
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+        let term_b = terminals
+            .spawn_terminal(crate::terminal::SpawnTerminalRequest {
+                shell: Some("/bin/cat".to_string()),
+                args: Some(vec![]),
+                cwd: None,
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+        terminals
+            .assign_terminal_to_conversation(&term_a.id, &conv.id)
+            .await
+            .unwrap();
+        terminals
+            .assign_terminal_to_conversation(&term_b.id, &conv.id)
+            .await
+            .unwrap();
+        terminals
+            .set_terminal_coop_mode(&term_a.id, crate::terminal::TerminalCoopMode::CoPilot)
+            .await
+            .unwrap();
+        terminals
+            .focus_terminal_for_conversation(&term_a.id, &conv.id)
+            .await
+            .unwrap();
+
+        // Start write_terminal with TerminalId omitted (None): resolves to term_a in Co-pilot mode.
+        let inner = engine.inner.clone();
+        let conv_id = conv.id.clone();
+        let write_fut = tokio::spawn(async move {
+            inner
+                .execute_tool(
+                    &conv_id,
+                    "task-copilot",
+                    None,
+                    "write_terminal",
+                    serde_json::json!({ "Data": "pin-check\\n" }),
+                )
+                .await
+        });
+
+        // Wait until the Co-pilot approval entry is registered.
+        let approval_id = loop {
+            let id = engine
+                .inner
+                .pending_approvals
+                .lock()
+                .await
+                .keys()
+                .next()
+                .cloned();
+            if let Some(id) = id {
+                break id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+
+        // Switch UI focus to term_b BEFORE approving!
+        terminals
+            .focus_terminal_for_conversation(&term_b.id, &conv.id)
+            .await
+            .unwrap();
+
+        engine
+            .approve_command(&approval_id, true, None)
+            .await
+            .unwrap();
+
+        let raw_result = write_fut.await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw_result).unwrap();
+        assert_eq!(parsed["status"], "written");
+        assert_eq!(
+            parsed["terminal_id"].as_str(),
+            Some(term_a.id.as_str()),
+            "approved input must still land in term_a, not term_b"
+        );
+
+        let _ = terminals.kill_terminal(&term_a.id).await;
+        let _ = terminals.kill_terminal(&term_b.id).await;
+    }
+
+    #[test]
+    fn fetch_url_validates_schemes_metadata_and_private_ips() {
+        assert_eq!(
+            validate_fetch_url("https://example.com/docs"),
+            FetchUrlPolicy::Allowed
+        );
+        assert_eq!(
+            validate_fetch_url("http://127.0.0.1:3000/health"),
+            FetchUrlPolicy::RequiresApproval
+        );
+        assert_eq!(
+            validate_fetch_url("http://localhost:8080"),
+            FetchUrlPolicy::RequiresApproval
+        );
+        assert_eq!(
+            validate_fetch_url("http://10.0.0.5/internal"),
+            FetchUrlPolicy::RequiresApproval
+        );
+        assert!(matches!(
+            validate_fetch_url("http://169.254.169.254/latest/meta-data/"),
+            FetchUrlPolicy::Blocked(_)
+        ));
+        assert!(matches!(
+            validate_fetch_url("http://metadata.google.internal/computeMetadata/v1/"),
+            FetchUrlPolicy::Blocked(_)
+        ));
+        assert!(matches!(
+            validate_fetch_url("file:///etc/passwd"),
+            FetchUrlPolicy::Blocked(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn prune_terminal_captures_keeps_newest_files() {
+        let temp = tempfile::tempdir().unwrap();
+        for i in 0..5 {
+            let p = temp.path().join(format!("term-{:02}.png", i));
+            tokio::fs::write(&p, b"png").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        prune_terminal_captures(temp.path(), 2).await;
+        let mut remaining = Vec::new();
+        let mut rd = tokio::fs::read_dir(temp.path()).await.unwrap();
+        while let Some(e) = rd.next_entry().await.unwrap() {
+            remaining.push(e.file_name().to_string_lossy().to_string());
+        }
+        assert_eq!(remaining.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ask_question_exits_immediately_on_task_cancel_token() {
+        let _lock = TEST_ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&temp).await;
+        let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone()).await.unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone()).await.unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone()).await.unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals)
+            .await
+            .unwrap();
+
+        let token = CancellationToken::new();
+        engine
+            .inner
+            .task_cancel_tokens
+            .write()
+            .await
+            .insert("task-ask".to_string(), token.clone());
+
+        let inner = engine.inner.clone();
+        let handle = tokio::spawn(async move {
+            inner
+                .execute_tool(
+                    "conv-ask",
+                    "task-ask",
+                    None,
+                    "ask_question",
+                    serde_json::json!({ "questions": [{ "question": "continue?" }] }),
+                )
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        token.cancel();
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("ask_question should exit immediately on cancel")
+            .unwrap();
+        assert!(result.contains("stopped by the user"));
+    }
+
+    #[test]
+    fn masked_contents_for_llm_keeps_recent_five_and_masks_older_terminal_frames() {
+        let big_screen = |fp: &str| {
+            serde_json::json!({
+                "status": "written",
+                "active_buffer": "alternate",
+                "screen": {
+                    "rows": 56,
+                    "cols": 104,
+                    "active_buffer": "alternate",
+                    "fingerprint": fp,
+                    "viewport_text": "x".repeat(2_000),
+                }
+            })
+            .to_string()
+        };
+        let mut msgs = Vec::new();
+        for i in 0..8 {
+            msgs.push(ConversationMessage {
+                id: format!("m-{i}"),
+                role: "tool".to_string(),
+                content: big_screen(&format!("fp-{i}")),
+                images: vec![],
+                reasoning_content: None,
+                created_at: chrono::Utc::now(),
+                tool_calls: None,
+                tool_call_id: Some(format!("tc-{i}")),
+                tool_name: Some("write_terminal".to_string()),
+            });
+        }
+        // Non-terminal tool output older than 5 steps must remain untouched.
+        msgs.insert(
+            0,
+            ConversationMessage {
+                id: "m-read".to_string(),
+                role: "tool".to_string(),
+                content: "a".repeat(2_000),
+                images: vec![],
+                reasoning_content: None,
+                created_at: chrono::Utc::now(),
+                tool_calls: None,
+                tool_call_id: Some("tc-read".to_string()),
+                tool_name: Some("read_file".to_string()),
+            },
+        );
+
+        let masked = masked_contents_for_llm(&msgs, TERMINAL_OBSERVATION_WINDOW);
+        assert_eq!(masked[0].len(), 2_000, "read_file must not be masked");
+        for idx in 1..=3 {
+            assert!(
+                masked[idx].starts_with("[older terminal observation masked:"),
+                "older terminal frame {} should be masked, got: {}",
+                idx,
+                masked[idx]
+            );
+            assert!(masked[idx].contains("56x104"));
+            assert!(masked[idx].len() < 160);
+        }
+        for idx in 4..=8 {
+            assert!(
+                masked[idx].len() > 2_000,
+                "recent terminal frame {} must remain verbatim",
+                idx
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn steer_agent_task_queues_message_and_wakes_watch_terminal() {
+        let _lock = TEST_ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&temp).await;
+        let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone()).await.unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone()).await.unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone()).await.unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals.clone())
+            .await
+            .unwrap();
+
+        let conv = engine
+            .create_conversation(Some("steer-test".into()), None, None)
+            .await
+            .unwrap();
+
+        // No active task yet -> returns false cleanly.
+        assert!(
+            !engine
+                .steer_agent_task(&conv.id, "hello?".to_string(), vec![])
+                .await
+                .unwrap()
+        );
+
+        // Register an active task and a sleeping watch_terminal_with_wake.
+        engine.inner.tasks.write().await.insert(
+            "task-steer".to_string(),
+            AgentTask {
+                id: "task-steer".to_string(),
+                conversation_id: conv.id.clone(),
+                prompt: "watch".to_string(),
+                status: AgentTaskStatus::Running,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+                iterations: 1,
+                max_iterations: 10,
+                result: None,
+                error: None,
+            },
+        );
+        let term = terminals
+            .spawn_terminal(crate::terminal::SpawnTerminalRequest {
+                shell: Some("/bin/cat".to_string()),
+                args: Some(vec![]),
+                cwd: None,
+                cols: Some(80),
+                rows: Some(24),
+            })
+            .await
+            .unwrap();
+        terminals
+            .assign_terminal_to_conversation(&term.id, &conv.id)
+            .await
+            .unwrap();
+
+        let wake = engine.inner.steering_notifier(&conv.id).await;
+        let watch_task = {
+            let terminals = terminals.clone();
+            let cid = conv.id.clone();
+            let tid = term.id.clone();
+            tokio::spawn(async move {
+                terminals
+                    .watch_terminal_with_wake(
+                        &cid,
+                        Some(&tid),
+                        crate::terminal::TerminalWatchTarget::Pattern,
+                        Some("NEVER_MATCHES"),
+                        30_000,
+                        false,
+                        16_000,
+                        CancellationToken::new(),
+                        Some(wake),
+                    )
+                    .await
+            })
+        };
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let steered = engine
+            .steer_agent_task(&conv.id, "describe pod api-7f9b instead".to_string(), vec![])
+            .await
+            .unwrap();
+        assert!(steered);
+
+        let watch_res = tokio::time::timeout(std::time::Duration::from_secs(2), watch_task)
+            .await
+            .expect("watch_terminal must wake immediately on user steering")
+            .unwrap();
+        assert!(watch_res
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("steering")));
+
+        // Draining steering messages refreshes iteration budget and keeps the message.
+        let mut live_conv = engine.get_conversation(&conv.id).await.unwrap();
+        assert_eq!(
+            live_conv.messages.last().map(|m| m.content.as_str()),
+            Some("describe pod api-7f9b instead")
+        );
+        let mut limit = 10u32;
+        let drained = engine
+            .inner
+            .drain_steering_messages(&conv.id, &mut live_conv, 8, &mut limit, 10)
+            .await;
+        assert!(drained);
+        assert_eq!(limit, 18);
+
+        let _ = terminals.kill_terminal(&term.id).await;
     }
 }
 

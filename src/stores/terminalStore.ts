@@ -4,6 +4,9 @@ import {
   getTerminalExitCode,
   isTerminalAlive,
   type Terminal,
+  type TerminalAgentInputEvent,
+  type TerminalCoopMode,
+  type TerminalHighlightEvent,
   type TerminalResizeResult,
   type TerminalStatus,
 } from '../types/terminal';
@@ -17,12 +20,19 @@ const MAX_OUTPUT_CHARS = 500_000;
 
 export type TerminalSurface = 'drawer' | 'artifact';
 
+export interface ActiveTerminalHighlight extends TerminalHighlightEvent {
+  expires_at: number;
+}
+
 interface TerminalState {
   terminals: Terminal[];
   activeTerminalId: string | null;
   activeSurface: TerminalSurface | null;
   terminalOwners: Map<string, string>;
   terminalSelections: Map<string, string>;
+  agentInputHud: Map<string, TerminalAgentInputEvent>;
+  terminalHighlights: Map<string, ActiveTerminalHighlight>;
+  watchingTerminals: Set<string>;
   output: Map<string, string>;
   outputTruncated: Set<string>;
   closedTerminalIds: Set<string>;
@@ -38,6 +48,11 @@ interface TerminalState {
     conversationId?: string | null
   ) => Promise<Terminal | null>;
   writeToTerminal: (terminalId: string, data: string) => Promise<void>;
+  setTerminalCoopMode: (terminalId: string, mode: TerminalCoopMode) => Promise<void>;
+  setAgentInputHud: (event: TerminalAgentInputEvent) => void;
+  setTerminalHighlight: (event: TerminalHighlightEvent) => void;
+  clearTerminalHighlight: (terminalId: string) => void;
+  setTerminalWatching: (terminalId: string, watching: boolean) => void;
   resizeTerminal: (
     terminalId: string,
     cols: number,
@@ -65,6 +80,9 @@ interface TerminalState {
 
 const outputSubscribers = new Map<string, Set<(chunk: string) => void>>();
 const clearSubscribers = new Map<string, Set<() => void>>();
+const hudExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const highlightExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const AGENT_INPUT_HUD_DURATION_MS = 1_800;
 
 // Chunks are buffered here and flushed into the reactive store in batches:
 // copying the accumulated string into zustand state per ~4KB chunk is O(n²)
@@ -162,6 +180,7 @@ function areTerminalsEqual(a: Terminal, b: Terminal): boolean {
     a.rows === b.rows &&
     a.created_at === b.created_at &&
     a.last_activity === b.last_activity &&
+    (a.coop_mode ?? 'drive') === (b.coop_mode ?? 'drive') &&
     areTerminalStatusesEqual(a.status, b.status) &&
     a.args.length === b.args.length &&
     a.args.every((arg, index) => arg === b.args[index])
@@ -215,6 +234,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   activeSurface: null,
   terminalOwners: new Map(),
   terminalSelections: new Map(),
+  agentInputHud: new Map(),
+  terminalHighlights: new Map(),
+  watchingTerminals: new Set(),
   output: new Map(),
   outputTruncated: new Set(),
   closedTerminalIds: new Set(),
@@ -232,32 +254,78 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       listenerInitPromise = (async () => {
         const registered: UnlistenFn[] = [];
         try {
-          const [unOutput, unStatus] = await Promise.all([
-            terminalIpc
-              .onTerminalOutput((payload) => {
-                get().appendOutput(payload.terminal_id, payload.data);
-              })
-              .then((u) => {
-                registered.push(u);
-                return u;
-              }),
-            terminalIpc
-              .onTerminalStatus((payload) => {
-                const now = new Date().toISOString();
-                set((state) => ({
-                  terminals: state.terminals.map((t) =>
-                    t.id === payload.terminal_id
-                      ? { ...t, status: payload.status, last_activity: now }
-                      : t
-                  ),
-                }));
-              })
-              .then((u) => {
-                registered.push(u);
-                return u;
-              }),
-          ]);
-          activeUnlistens = [unOutput, unStatus];
+          const [unOutput, unStatus, unCoopMode, unAgentInput, unHighlight, unWatchState] =
+            await Promise.all([
+              terminalIpc
+                .onTerminalOutput((payload) => {
+                  get().appendOutput(payload.terminal_id, payload.data);
+                })
+                .then((u) => {
+                  registered.push(u);
+                  return u;
+                }),
+              terminalIpc
+                .onTerminalStatus((payload) => {
+                  const now = new Date().toISOString();
+                  set((state) => ({
+                    terminals: state.terminals.map((t) =>
+                      t.id === payload.terminal_id
+                        ? { ...t, status: payload.status, last_activity: now }
+                        : t
+                    ),
+                  }));
+                })
+                .then((u) => {
+                  registered.push(u);
+                  return u;
+                }),
+              terminalIpc
+                .onTerminalCoopMode((payload) => {
+                  set((state) => ({
+                    terminals: state.terminals.map((t) =>
+                      t.id === payload.terminal_id
+                        ? { ...t, coop_mode: payload.coop_mode }
+                        : t
+                    ),
+                  }));
+                })
+                .then((u) => {
+                  registered.push(u);
+                  return u;
+                }),
+              terminalIpc
+                .onTerminalAgentInput((payload) => {
+                  get().setAgentInputHud(payload);
+                })
+                .then((u) => {
+                  registered.push(u);
+                  return u;
+                }),
+              terminalIpc
+                .onTerminalHighlight((payload) => {
+                  get().setTerminalHighlight(payload);
+                })
+                .then((u) => {
+                  registered.push(u);
+                  return u;
+                }),
+              terminalIpc
+                .onTerminalWatchState((payload) => {
+                  get().setTerminalWatching(payload.terminal_id, payload.watching);
+                })
+                .then((u) => {
+                  registered.push(u);
+                  return u;
+                }),
+            ]);
+          activeUnlistens = [
+            unOutput,
+            unStatus,
+            unCoopMode,
+            unAgentInput,
+            unHighlight,
+            unWatchState,
+          ];
         } catch (err) {
           for (const fn of registered) {
             try {
@@ -418,6 +486,86 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     }
   },
 
+  setTerminalCoopMode: async (terminalId, mode) => {
+    set((state) => ({
+      terminals: state.terminals.map((t) =>
+        t.id === terminalId ? { ...t, coop_mode: mode } : t
+      ),
+    }));
+    if (!isTauri()) return;
+    try {
+      const updated = await terminalIpc.setTerminalCoopMode(terminalId, mode);
+      set((state) => ({
+        terminals: state.terminals.map((t) =>
+          t.id === updated.id ? { ...t, coop_mode: updated.coop_mode ?? mode } : t
+        ),
+      }));
+    } catch (error) {
+      set({ error: formatTauriError(error) });
+    }
+  },
+
+  setAgentInputHud: (event) => {
+    const existing = hudExpiryTimers.get(event.terminal_id);
+    if (existing) clearTimeout(existing);
+    set((state) => {
+      const next = new Map(state.agentInputHud);
+      next.set(event.terminal_id, event);
+      return { agentInputHud: next };
+    });
+    const timer = setTimeout(() => {
+      hudExpiryTimers.delete(event.terminal_id);
+      set((state) => {
+        if (!state.agentInputHud.has(event.terminal_id)) return state;
+        const next = new Map(state.agentInputHud);
+        next.delete(event.terminal_id);
+        return { agentInputHud: next };
+      });
+    }, AGENT_INPUT_HUD_DURATION_MS);
+    hudExpiryTimers.set(event.terminal_id, timer);
+  },
+
+  setTerminalHighlight: (event) => {
+    const existing = highlightExpiryTimers.get(event.terminal_id);
+    if (existing) clearTimeout(existing);
+    const duration = Math.max(500, Math.min(30_000, event.duration_ms || 6_000));
+    set((state) => {
+      const next = new Map(state.terminalHighlights);
+      next.set(event.terminal_id, { ...event, expires_at: Date.now() + duration });
+      return { terminalHighlights: next };
+    });
+    const timer = setTimeout(() => {
+      highlightExpiryTimers.delete(event.terminal_id);
+      get().clearTerminalHighlight(event.terminal_id);
+    }, duration);
+    highlightExpiryTimers.set(event.terminal_id, timer);
+  },
+
+  clearTerminalHighlight: (terminalId) => {
+    const existing = highlightExpiryTimers.get(terminalId);
+    if (existing) {
+      clearTimeout(existing);
+      highlightExpiryTimers.delete(terminalId);
+    }
+    set((state) => {
+      if (!state.terminalHighlights.has(terminalId)) return state;
+      const next = new Map(state.terminalHighlights);
+      next.delete(terminalId);
+      return { terminalHighlights: next };
+    });
+  },
+
+  setTerminalWatching: (terminalId, watching) => {
+    set((state) => {
+      const has = state.watchingTerminals.has(terminalId);
+      if (has === watching) return state;
+      const next = new Set(state.watchingTerminals);
+      if (watching) next.add(terminalId);
+      else next.delete(terminalId);
+      return { watchingTerminals: next };
+    });
+  },
+
   resizeTerminal: async (terminalId, cols, rows) => {
     if (!Number.isFinite(cols) || !Number.isFinite(rows) || cols < 1 || rows < 1) {
       return null;
@@ -489,6 +637,22 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       nextOwners.delete(terminalId);
       const nextSelections = new Map(state.terminalSelections);
       nextSelections.delete(terminalId);
+      const nextHud = new Map(state.agentInputHud);
+      nextHud.delete(terminalId);
+      const nextHighlights = new Map(state.terminalHighlights);
+      nextHighlights.delete(terminalId);
+      const nextWatching = new Set(state.watchingTerminals);
+      nextWatching.delete(terminalId);
+      const hudTimer = hudExpiryTimers.get(terminalId);
+      if (hudTimer) {
+        clearTimeout(hudTimer);
+        hudExpiryTimers.delete(terminalId);
+      }
+      const hlTimer = highlightExpiryTimers.get(terminalId);
+      if (hlTimer) {
+        clearTimeout(hlTimer);
+        highlightExpiryTimers.delete(terminalId);
+      }
       const nextClosed = new Set(state.closedTerminalIds);
       nextClosed.add(terminalId);
       if (nextClosed.size > 256) {
@@ -505,6 +669,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
         outputTruncated: nextTruncated,
         terminalOwners: nextOwners,
         terminalSelections: nextSelections,
+        agentInputHud: nextHud,
+        terminalHighlights: nextHighlights,
+        watchingTerminals: nextWatching,
         closedTerminalIds: nextClosed,
       };
     });
@@ -655,7 +822,14 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       newTruncated.delete(terminalId);
       const terminalSelections = new Map(state.terminalSelections);
       terminalSelections.delete(terminalId);
-      return { output: newOutput, outputTruncated: newTruncated, terminalSelections };
+      const terminalHighlights = new Map(state.terminalHighlights);
+      terminalHighlights.delete(terminalId);
+      return {
+        output: newOutput,
+        outputTruncated: newTruncated,
+        terminalSelections,
+        terminalHighlights,
+      };
     });
     notifyClearSubscribers(terminalId);
   },

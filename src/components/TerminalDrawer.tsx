@@ -9,6 +9,7 @@ import { useAppStore } from '../stores/appStore';
 import { useConversationStore } from '../stores/conversationStore';
 import { TerminalViewport } from './TerminalViewport';
 import { InsertTerminalSelectionButton } from './InsertTerminalSelectionButton';
+import { TerminalCoopControls } from './TerminalCoopControls';
 import {
   Terminal as TerminalIcon,
   Plus,
@@ -383,6 +384,7 @@ export function TerminalDrawer({ isOpen, onClose }: TerminalDrawerProps) {
           <span>New</span>
         </button>
         <InsertTerminalSelectionButton terminalId={activeTerminalId} />
+        <TerminalCoopControls terminalId={activeTerminalId} />
       </div>
 
       {/* Inline Error Banner */}

@@ -484,4 +484,66 @@ describe('terminalStore', () => {
     assert.equal(state.terminals.find((t) => t.id === 'term-a')?.cols, 80);
     assert.equal(state.terminals.find((t) => t.id === 'term-b')?.cols, 120);
   });
+
+  it('manages co-op mode, keystroke HUD, visual highlight, and watch badge with cleanup on kill', async () => {
+    const now = '2026-01-01T00:00:00Z';
+    const term = {
+      id: 'term-coop',
+      conversation_id: 'conv-a',
+      pid: 42,
+      shell: '/bin/zsh',
+      args: [],
+      cwd: '/workspace',
+      cols: 80,
+      rows: 24,
+      status: 'running' as const,
+      coop_mode: 'drive' as const,
+      created_at: now,
+      last_activity: now,
+    };
+    useTerminalStore.setState({ terminals: [term], activeTerminalId: 'term-coop' });
+    env.setHandler('set_terminal_coop_mode', (args: { terminal_id: string; mode: string }) => ({
+      ...term,
+      coop_mode: args.mode,
+    }));
+    env.setHandler('kill_terminal', () => null);
+
+    await useTerminalStore.getState().setTerminalCoopMode('term-coop', 'watch');
+    assert.equal(
+      useTerminalStore.getState().terminals.find((t) => t.id === 'term-coop')?.coop_mode,
+      'watch'
+    );
+    assert.deepEqual(
+      env.invocations.find((i) => i.cmd === 'set_terminal_coop_mode')?.args,
+      { terminal_id: 'term-coop', mode: 'watch' }
+    );
+
+    useTerminalStore.getState().setAgentInputHud({
+      terminal_id: 'term-coop',
+      summary: '↑ ↵',
+      bytes_written: 4,
+      timestamp_ms: 1000,
+    });
+    assert.equal(useTerminalStore.getState().agentInputHud.get('term-coop')?.summary, '↑ ↵');
+
+    useTerminalStore.getState().setTerminalHighlight({
+      terminal_id: 'term-coop',
+      row_start: 2,
+      row_end: 4,
+      label: 'Error row',
+      duration_ms: 5000,
+    });
+    assert.equal(
+      useTerminalStore.getState().terminalHighlights.get('term-coop')?.label,
+      'Error row'
+    );
+
+    useTerminalStore.getState().setTerminalWatching('term-coop', true);
+    assert.equal(useTerminalStore.getState().watchingTerminals.has('term-coop'), true);
+
+    await useTerminalStore.getState().killTerminal('term-coop');
+    assert.equal(useTerminalStore.getState().agentInputHud.has('term-coop'), false);
+    assert.equal(useTerminalStore.getState().terminalHighlights.has('term-coop'), false);
+    assert.equal(useTerminalStore.getState().watchingTerminals.has('term-coop'), false);
+  });
 });

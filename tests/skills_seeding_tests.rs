@@ -341,7 +341,7 @@ async fn bundled_skills_reconcile_authoritatively_without_pruning_user_roots() {
     let config = isolated_config(&tmp.path().join("config.toml")).await;
     let manager = SkillManager::new(config).await.unwrap();
     let names = bundled_skill_directories();
-    assert_eq!(names.len(), 19, "unexpected bundled-skill count: {names:?}");
+    assert_eq!(names.len(), 20, "unexpected bundled-skill count: {names:?}");
 
     assert!(!installed.join("native_swarm").exists());
     assert!(!installed.join("swarm_monitor").exists());
@@ -352,6 +352,7 @@ async fn bundled_skills_reconcile_authoritatively_without_pruning_user_roots() {
     assert!(installed.join("browser-debugging/SKILL.md").is_file());
     assert!(installed.join("session-continuity/SKILL.md").is_file());
     assert!(installed.join("internal-tools/SKILL.md").is_file());
+    assert!(installed.join("coop-terminal/SKILL.md").is_file());
     assert!(
         installed.join("handwritten-local/SKILL.md").is_file(),
         "unknown custom directories inside the builtin root are not pruned"
@@ -389,6 +390,7 @@ async fn bundled_skills_reconcile_authoritatively_without_pruning_user_roots() {
     assert!(frontmatter_names.contains(&"supergravity".to_string()));
     assert!(frontmatter_names.contains(&"session-continuity".to_string()));
     assert!(frontmatter_names.contains(&"internal-tools".to_string()));
+    assert!(frontmatter_names.contains(&"coop-terminal".to_string()));
     assert!(frontmatter_names.contains(&"handwritten-local".to_string()));
     assert!(
         builtin_skills
@@ -461,7 +463,7 @@ fn internal_tools_manifest_matches_agent_tool_definitions() {
         .unwrap_or_else(|error| panic!("could not read {}: {error}", source_path.display()));
     let source_definitions = parse_tool_definitions(&source);
     let manifest_definitions = parse_skill_tool_table(&skill);
-    assert_eq!(source_definitions.len(), 29, "unexpected static tool count");
+    assert_eq!(source_definitions.len(), 32, "unexpected static tool count");
     assert_eq!(
         source_definitions, manifest_definitions,
         "internal-tools table must match every tool, parameter, required flag, and gate in build_tool_definitions"
@@ -471,7 +473,7 @@ fn internal_tools_manifest_matches_agent_tool_definitions() {
             .values()
             .filter(|definition| definition.gate == "always")
             .count(),
-        15,
+        18,
         "the always-present tool group changed"
     );
     assert_eq!(

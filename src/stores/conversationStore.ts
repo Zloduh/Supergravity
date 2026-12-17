@@ -740,8 +740,20 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         stateSnapshot.activeTaskId &&
         stateSnapshot.activeConversationId === conversationId
       ) {
-        set({ error: 'A response is already running. Stop it before sending a new message.' });
-        return;
+        if (!isTauri()) {
+          return;
+        }
+        try {
+          const steered = await agentIpc.steerAgentTask(conversationId, content, images);
+          if (steered) {
+            set({ error: null });
+            return;
+          }
+          // Task finished right before steering landed — fall through and start a new turn.
+        } catch (error) {
+          set({ error: formatTauriError(error) });
+          return;
+        }
       }
       const effectiveMode = worktreeMode ?? get().activeWorktreeMode;
       const optimisticUserMsg: ConversationMessage = {
@@ -935,6 +947,12 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         pendingApprovals: targetConvId
           ? state.pendingApprovals.filter((a) => a.conversation_id !== targetConvId)
           : state.pendingApprovals,
+        pendingQuestions: targetConvId
+          ? state.pendingQuestions.filter((q) => q.conversation_id !== targetConvId)
+          : state.pendingQuestions,
+        pendingPlanReviews: targetConvId
+          ? state.pendingPlanReviews.filter((pr) => pr.conversation_id !== targetConvId)
+          : state.pendingPlanReviews,
       }));
       if (!isTauri()) {
         set({ isStopping: false });
@@ -966,6 +984,12 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         pendingApprovals: targetConvId
           ? s.pendingApprovals.filter((a) => a.conversation_id !== targetConvId)
           : s.pendingApprovals,
+        pendingQuestions: targetConvId
+          ? s.pendingQuestions.filter((q) => q.conversation_id !== targetConvId)
+          : s.pendingQuestions,
+        pendingPlanReviews: targetConvId
+          ? s.pendingPlanReviews.filter((pr) => pr.conversation_id !== targetConvId)
+          : s.pendingPlanReviews,
       }));
       if (!isTauri() || !targetConvId) {
         set({ isStopping: false });

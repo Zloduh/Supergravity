@@ -1,6 +1,13 @@
 import type { AgentTask, Conversation, Question } from './agent';
 import type { ChatCompletionChunk } from './llm';
-import type { TerminalStateRequestEvent, TerminalStatus } from './terminal';
+import type {
+  TerminalAgentInputEvent,
+  TerminalCoopModeEvent,
+  TerminalHighlightEvent,
+  TerminalStateRequestEvent,
+  TerminalStatus,
+  TerminalWatchStateEvent,
+} from './terminal';
 
 export interface AgentStreamDeltaEvent {
   conversation_id: string;
@@ -57,6 +64,10 @@ export interface TauriEventMap {
   'terminal-output': TerminalOutputEvent;
   'terminal-status': TerminalStatusEvent;
   'terminal-state-request': TerminalStateRequestEvent;
+  'terminal-coop-mode': TerminalCoopModeEvent;
+  'terminal-agent-input': TerminalAgentInputEvent;
+  'terminal-highlight': TerminalHighlightEvent;
+  'terminal-watch-state': TerminalWatchStateEvent;
   'fs-change': FsChangeEvent;
   'global-shortcut': GlobalShortcutPayload;
   'llm-stream-chunk': ChatCompletionChunk;

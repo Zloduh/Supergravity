@@ -92,6 +92,64 @@ export function appendTerminalSelectionToDraft(
   );
 }
 
+export interface TerminalScreenContextPayload {
+  terminalId: string;
+  shell: string;
+  rows: number;
+  cols: number;
+  activeBuffer: string;
+  applicationCursorKeys?: boolean;
+  selection?: string;
+  viewportText: string;
+}
+
+/**
+ * Formats a compact, structured live terminal context block (selection + trimmed
+ * active screen + buffer/mode metadata) and appends it to the unsent chat draft
+ * for effortless human-to-agent handoff (`Ask Agent` button or Cmd/Ctrl+Shift+L).
+ */
+export function appendTerminalScreenContextToDraft(
+  draft: string,
+  context: TerminalScreenContextPayload
+): string {
+  const trimmedLines = context.viewportText
+    .split('\n')
+    .map((line) => line.replace(/\s+$/, ''));
+  while (trimmedLines.length > 0 && trimmedLines[trimmedLines.length - 1] === '') {
+    trimmedLines.pop();
+  }
+  const cleanViewport = trimmedLines.join('\n');
+  if (!cleanViewport && !context.selection) return draft;
+
+  const metaParts = [
+    `terminal \`${context.terminalId}\``,
+    `\`${shellLabel(context.shell)}\``,
+    `${context.cols}x${context.rows}`,
+    `buffer: \`${context.activeBuffer}\``,
+  ];
+  if (context.applicationCursorKeys) {
+    metaParts.push('DECCKM');
+  }
+
+  const sections: string[] = [`**Terminal screen context** — ${metaParts.join(' · ')}`];
+  if (context.selection) {
+    const boundedSel = boundedSelection(context.selection);
+    const selFence = fenceFor(boundedSel.text);
+    const selBody = `${boundedSel.text}${boundedSel.text.endsWith('\n') ? '' : '\n'}`;
+    sections.push(
+      `Selected text:\n${selFence}${inferCodeLanguage(boundedSel.text)}\n${selBody}${selFence}`
+    );
+  }
+  if (cleanViewport) {
+    const boundedScreen = boundedSelection(cleanViewport);
+    const screenFence = fenceFor(boundedScreen.text);
+    const screenBody = `${boundedScreen.text}${boundedScreen.text.endsWith('\n') ? '' : '\n'}`;
+    sections.push(`Visible screen:\n${screenFence}text\n${screenBody}${screenFence}`);
+  }
+
+  return separatedDraft(draft, sections.join('\n\n'));
+}
+
 export function writeBackTerminalSelection(
   draft: string,
   terminalId: string,

@@ -10,14 +10,10 @@
     "core:webview:default",
     "core:app:default",
     "core:path:default",
-    "fs:default",
     "shell:default",
     "dialog:default",
-    "clipboard-manager:default",
-    "notification:default",
     "global-shortcut:default",
     "updater:default",
-    "process:allow-restart",
-    "positioner:default"
+    "process:allow-restart"
   ]
 }

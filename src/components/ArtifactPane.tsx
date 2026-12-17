@@ -32,6 +32,7 @@ import { MarkdownRenderer } from './MarkdownRenderer';
 import { DiffViewer } from './DiffViewer';
 import { TerminalViewport } from './TerminalViewport';
 import { InsertTerminalSelectionButton } from './InsertTerminalSelectionButton';
+import { TerminalCoopControls } from './TerminalCoopControls';
 import * as fsIpc from '../ipc/fs';
 import { formatTauriError, isTauri } from '../utils/tauri';
 import { cn } from '../utils/cn';
@@ -946,6 +947,7 @@ export function ArtifactPane() {
                     <span>New</span>
                   </button>
                   <InsertTerminalSelectionButton terminalId={activeTerminalId} />
+                  <TerminalCoopControls terminalId={activeTerminalId} />
                 </div>
 
                 {/* Terminal Viewport */}

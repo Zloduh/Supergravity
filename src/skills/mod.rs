@@ -203,7 +203,11 @@ impl SkillManager {
 
         let mut manifest_names: Vec<String> = shipped_names.into_iter().collect();
         manifest_names.sort();
-        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest_names)?)?;
+        crate::fs::write_atomic_sync(
+            &manifest_path,
+            &serde_json::to_vec_pretty(&manifest_names)?,
+            false,
+        )?;
         tracing::info!(
             replaced,
             pruned,
@@ -483,24 +487,83 @@ impl SkillManager {
                     "arguments": args
                 })
                 .to_string();
-                let output = tokio::process::Command::new("bash")
-                    .arg("-c")
-                    .arg(cmd_str)
-                    .env("SUPERGRAVITY_HOOK_PHASE", phase)
-                    .env("SUPERGRAVITY_HOOK_TOOL", tool_name)
-                    .env("SUPERGRAVITY_HOOK_ARGS", &payload)
-                    .output()
-                    .await;
-                if let Ok(out) = output {
-                    if !out.status.success() && phase == "PreToolUse" {
-                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                        let reason = if !stderr.is_empty() { stderr } else { stdout };
-                        return Err(format!(
-                            "Tool '{}' blocked by PreToolUse hook ({}): {}",
-                            tool_name, cmd_str, reason
-                        ));
-                    }
+                const HOOK_TIMEOUT_SECS: u64 = 15;
+                Self::run_hook_command(phase, tool_name, cmd_str, &payload, HOOK_TIMEOUT_SECS)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_hook_command(
+        phase: &str,
+        tool_name: &str,
+        cmd_str: &str,
+        payload: &str,
+        timeout_secs: u64,
+    ) -> std::result::Result<(), String> {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("cmd");
+            c.arg("/C").arg(cmd_str);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("bash");
+            c.arg("-c").arg(cmd_str);
+            c
+        };
+        cmd.kill_on_drop(true)
+            .env("SUPERGRAVITY_HOOK_PHASE", phase)
+            .env("SUPERGRAVITY_HOOK_TOOL", tool_name)
+            .env("SUPERGRAVITY_HOOK_ARGS", payload);
+
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            cmd.output(),
+        )
+        .await
+        {
+            Ok(Ok(out)) => {
+                if !out.status.success() && phase == "PreToolUse" {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let reason = if !stderr.is_empty() { stderr } else { stdout };
+                    return Err(format!(
+                        "Tool '{}' blocked by PreToolUse hook ({}): {}",
+                        tool_name, cmd_str, reason
+                    ));
+                }
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    phase,
+                    tool = tool_name,
+                    hook = cmd_str,
+                    error = %error,
+                    "Lifecycle hook failed to spawn"
+                );
+                if phase == "PreToolUse" {
+                    return Err(format!(
+                        "Tool '{}' blocked: PreToolUse hook ({}) failed to execute: {}",
+                        tool_name, cmd_str, error
+                    ));
+                }
+            }
+            Err(_) => {
+                tracing::warn!(
+                    phase,
+                    tool = tool_name,
+                    hook = cmd_str,
+                    timeout_secs,
+                    "Lifecycle hook timed out"
+                );
+                if phase == "PreToolUse" {
+                    return Err(format!(
+                        "Tool '{}' blocked: PreToolUse hook ({}) timed out after {}s",
+                        tool_name, cmd_str, timeout_secs
+                    ));
                 }
             }
         }
@@ -508,9 +571,7 @@ impl SkillManager {
     }
 
     fn home_dir() -> PathBuf {
-        if let Some(override_dir) = std::env::var_os("SUPERGRAVITY_HOME_DIR")
-            .or_else(|| std::env::var_os("SUPERGRAVITY_HOME_DIR"))
-        {
+        if let Some(override_dir) = std::env::var_os("SUPERGRAVITY_HOME_DIR") {
             if !override_dir.is_empty() {
                 return PathBuf::from(override_dir);
             }
@@ -768,5 +829,35 @@ impl SkillManager {
             }
         }
         (None, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pre_tool_use_hook_blocks_on_nonzero_exit_and_timeout() {
+        let err = SkillManager::run_hook_command(
+            "PreToolUse",
+            "run_command",
+            "echo blocked-by-policy >&2; exit 1",
+            "{}",
+            5,
+        )
+        .await
+        .expect_err("PreToolUse hook exiting non-zero must block tool");
+        assert!(err.contains("blocked-by-policy"));
+
+        let timeout_err = SkillManager::run_hook_command(
+            "PreToolUse",
+            "run_command",
+            "sleep 5",
+            "{}",
+            1,
+        )
+        .await
+        .expect_err("PreToolUse hook timing out must fail closed");
+        assert!(timeout_err.contains("timed out"));
     }
 }

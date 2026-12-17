@@ -743,6 +743,11 @@ impl MCPClientManager {
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(15))
             .build()?;
+        // Dedicated client for the long-lived SSE stream: no total request
+        // timeout, otherwise reqwest terminates the stream after 15 seconds.
+        let stream_client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .build()?;
 
         let hdrs = headers.cloned().unwrap_or_default();
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<serde_json::Value>>>> =
@@ -751,7 +756,7 @@ impl MCPClientManager {
 
         // Probe GET on `url` to see if the server provides an MCP SSE `event: endpoint` stream
         let mut resolved_post_url = url.to_string();
-        let mut get_req = client.get(url).header("Accept", "text/event-stream");
+        let mut get_req = stream_client.get(url).header("Accept", "text/event-stream");
         for (k, v) in &hdrs {
             get_req = get_req.header(k.as_str(), v.as_str());
         }
@@ -771,9 +776,17 @@ impl MCPClientManager {
                 let base_url = url.to_string();
 
                 sse_reader = Some(tokio::spawn(async move {
+                    const MAX_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
                     let mut buf = String::new();
                     let mut current_event = String::new();
                     while let Some(Ok(chunk)) = stream.next().await {
+                        if buf.len().saturating_add(chunk.len()) > MAX_SSE_BUFFER_BYTES {
+                            tracing::warn!(
+                                "MCP SSE buffer exceeded {} bytes without delimiter; closing stream",
+                                MAX_SSE_BUFFER_BYTES
+                            );
+                            break;
+                        }
                         buf.push_str(&String::from_utf8_lossy(&chunk));
                         while let Some(pos) = buf.find('\n') {
                             let line = buf[..pos].trim_end_matches('\r').to_string();

@@ -1,0 +1,121 @@
+---
+name: coop-terminal
+description: >-
+  Goal-by-goal playbook for human + agent co-op in Supergravity's shared live
+  terminal and full-screen TUIs (k9s, btop, vim, less, curses, builds/logs).
+  Use when driving, inspecting, highlighting, watching, or debugging an
+  interactive terminal session together with the user.
+---
+
+# Co-op Terminal Playbook (Goal-by-Goal)
+
+You and the user share the same live terminal. Follow the exact goal below that
+matches what you are trying to do. Never guess escape codes, never poll in
+tight loops, and never fight the user for the keyboard.
+
+## Goal 1 — See what is on screen right now (with exact coordinates)
+
+1. Call `get_terminal_screen` with row numbers enabled:
+   ```json
+   { "IncludeRowNumbers": true }
+   ```
+2. Read these fields before acting:
+   - `active_buffer`: `"alternate"` = full-screen TUI (`k9s`, `vim`, `btop`, `curses`); `"normal"` = shell prompt.
+   - `highlighted_rows`: rows currently selected via inverse video or a distinct background bar (e.g., the active pod row in `k9s` or menu item in `btop`/`fzf`/`htop`). Always check this to know **which row is currently selected** before pressing `Up`/`Down` or action keys (`d`, `l`, `Enter`).
+   - `cursor_x`, `cursor_y`, `cursor_line`: exact text cursor position and the active line text at `cursor_y` (e.g., `:hpa` or `/api` when a command/filter prompt is open).
+   - `modes.application_cursor_keys`: DECCKM state (`Keys` handles this automatically — never hand-code `\u001b[A`).
+   - `fingerprint` & `elapsed_ms`: save `fingerprint` for compact diffs; `elapsed_ms` gives exact elapsed time since the prior frame.
+   - `shell_state`: OSC 133 phase (`prompt`, `running`, `command_finished`) and `last_exit_code`.
+   - `human_idle_ms`: if `< 1500`, the human just typed — pause and let them finish.
+3. For follow-up reads, pass your saved fingerprint to get only changed rows:
+   ```json
+   { "SinceFingerprint": "<previous_fingerprint>" }
+   ```
+   When `diff_applied: true`, inspect `changed_rows` and `highlighted_rows` (`viewport_text` is omitted on diffs to save tokens).
+
+## Goal 2 — Send one TUI action and see the result in a SINGLE turn
+
+Never split into 3 calls (`write_terminal` → `wait_for_terminal_change` → `get_terminal_screen`). Combine them into one `write_terminal` call — and pass `SinceFingerprint` (from your previous turn) so even on huge terminals you get a tiny, never-truncated diff of only the changed rows:
+
+```json
+{
+  "Keys": ["Down"],
+  "ExpectBuffer": "alternate",
+  "WaitForChangeMs": 300,
+  "IncludeScreen": true,
+  "SinceFingerprint": "<previous_fingerprint>",
+  "IncludeRowNumbers": true
+}
+```
+
+Rules for every TUI write, table navigation, and variable terminal sizes:
+- **Navigate tables/menus by delta (`Locate → Delta → Verify → Act`):** Read the currently selected row from `highlighted_rows` and the target row from `IncludeRowNumbers: true`. Send the exact delta (`target_row - selected_row` of `Down` or `Up`) in one `Keys` call, verify `highlighted_rows` now matches the target row, and only then send the action key shown in the TUI's on-screen legend (e.g. `d` to describe, `l` for logs, `:` for command mode, `/` to filter).
+- **Read on-screen key hints first:** Most TUIs print their own shortcuts in the top or bottom bar (`<d> Describe`, `<:> Command`, `F10 Quit`). Check the screen before guessing a shortcut.
+- **Never hardcode terminal dimensions or pass a small `MaxChars` (like `2400`) on full reads:** Terminals can be `80×24` or `240×80` and can be resized mid-session. Leave `MaxChars` at its default (`16000`) for full reads, always read `rows`/`cols` from each snapshot, and use `SinceFingerprint` for compact per-turn diffs (if the user resizes the terminal, the bridge automatically sets `diff_applied: false` and sends a fresh full screen).
+- **Always use `Keys`** for special keys (`Up`, `Down`, `Left`, `Right`, `Enter`, `Escape`, `Tab`, `Shift+Tab`, `Backspace`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `Space`, `F1`–`F12`, `Ctrl+c`, `Alt+x`). Never send raw `\u001b[A` for arrows.
+- **Combine `Data` + `Keys`** when typing text and submitting:
+  `{ "Data": ":pods", "Keys": ["Enter"], "ExpectBuffer": "alternate", "WaitForChangeMs": 400, "IncludeScreen": true }`.
+- **Always pass `ExpectBuffer: "alternate"`** when driving a full-screen TUI so keys never leak into a shell if the TUI crashes or exits (`status: "buffer_mismatch"`).
+
+## Goal 3 — Execute multi-step or timed sequences WITHOUT LLM latency
+
+Each LLM turn takes ~1–3s. Put `Wait:<ms>ms` (or `Wait:<s>s`) directly inside `Keys` so Rust runs the timing at millisecond precision (up to 10s per step, 30s total; automatically aborted if the user types, switches to Watch, hits Stop, or leaves `ExpectBuffer`):
+
+- **TUI navigation macro (e.g. `k9s`):**
+  ```json
+  {
+    "Keys": [":", "p", "o", "d", "s", "Enter", "Wait:300ms", "/", "api", "Enter"],
+    "ExpectBuffer": "alternate",
+    "WaitForChangeMs": 400,
+    "IncludeScreen": true
+  }
+  ```
+- **Real-time / tick-based TUI:**
+  1. Freeze/pause if supported, read exact `(row, col)` using `IncludeRowNumbers: true`.
+  2. Calculate travel time: `delay_ms = cells_to_move * tick_ms`.
+  3. Send the full route + re-pause in **one** call:
+     `{ "Keys": ["p", "Wait:1440ms", "Up", "Wait:1920ms", "Left", "p"], "ExpectBuffer": "alternate", "WaitForChangeMs": 300, "IncludeScreen": true }`.
+
+## Goal 4 — Respect Co-op Mode and Human Takeover
+
+Check `status` on every `write_terminal` response:
+- **`"read_only"` (Watch mode):** The user locked the terminal for observation. Stop calling `write_terminal`; advise in chat and use `highlight_terminal_region`.
+- **`"human_took_control"`:** The user typed within the last 1.5s. Yield immediately and wait before writing again.
+- **`"buffer_mismatch"`:** The terminal switched between `alternate` and `normal` buffer. Call `get_terminal_screen` to re-orient.
+- **`"denied"` / `"cancelled"` (Co-pilot mode):** Batch meaningful steps instead of spamming single-key approvals, and ask before retrying a denied action.
+
+## Goal 5 — Point at something on screen (Shared Whiteboard)
+
+Highlight rows/columns directly in the terminal when explaining errors, pods, or metrics (works even in Watch mode):
+
+```json
+{
+  "RowStart": 12,
+  "RowEnd": 12,
+  "ColStart": 0,
+  "ColEnd": 45,
+  "Label": "CrashLoopBackOff",
+  "DurationMs": 8000
+}
+```
+
+## Goal 6 — Inspect visual layout, colors, or dense TUIs ("Eyes")
+
+Call `capture_terminal_image` when colors, charts, inverse highlights, or alignment matter:
+
+```json
+{ "IncludeRuler": true }
+```
+
+## Goal 7 — Wait for long commands or persistent states at ZERO token cost
+
+Use `watch_terminal` ONLY for slow or persistent events:
+- `WaitFor: "command_exit"` or `"non_zero_exit"` (OSC 133 shell completion).
+- `WaitFor: "pattern"` with a regex/literal `Pattern` (checks the current rendered screen immediately, then watches both ANSI-stripped output and live rendered TUI screen lines).
+- `WaitFor: "any"` to wake on whichever happens first.
+
+**Anti-pattern:** Never use `watch_terminal` inside tight interactive loops or to catch transient sub-second counters (like `MOVES 60` in a 120ms tick game). Use `write_terminal` with `Wait:<ms>` steps or `WaitForChangeMs` + `IncludeScreen: true` instead.
+
+## Goal 8 — Unknown TUI apps (Living Notebook)
+
+Call `identify_terminal_app` first. If unknown and the user names it, look up its detection signals and propose adding it via `tui_registry_add` (confirming patterns first). If unnamed, reason from `get_terminal_screen` (`viewport_text` + `viewport_colors`) or `capture_terminal_image`, state confidence, and offer to save once confirmed.
