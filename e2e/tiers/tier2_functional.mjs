@@ -97,7 +97,11 @@ export function getTests() {
         await app.page.type('[role="combobox"]', 'Terminal');
         await app.page.pressKey('Enter');
 
-        await app.page.waitForSelector('section[aria-label="Terminal Drawer"]', 4000);
+        await app.page.waitForSelector('aside[aria-label="Artifact and Files Pane"]', 4000);
+        await app.page.waitForFunction(
+          () => document.body.innerText.includes('/bin/bash'),
+          4000
+        );
         assert.assertNoPageErrors(app);
       },
     },
@@ -105,7 +109,7 @@ export function getTests() {
       id: 'T2-03',
       tier: 2,
       feature: 'F11',
-      name: 'Terminal Drawer opens, spawns terminal session, and stays contained inside workspace column',
+      name: 'Aux Pane Terminal opens, spawns terminal session, and stays contained inside workspace column',
       async run(env) {
         const { assert } = env;
         const app = await env.openApp({
@@ -114,8 +118,9 @@ export function getTests() {
           waitForSelector: 'main',
         });
 
-        await app.page.click('button[aria-label="Toggle Terminal Drawer"]');
-        await app.page.waitForSelector('section[aria-label="Terminal Drawer"]', 4000);
+        await app.page.click('button[aria-label="Toggle Terminal"]');
+        await app.page.waitForSelector('aside[aria-label="Artifact and Files Pane"]', 4000);
+        await app.page.waitForSelector('button[aria-label="New terminal"]', 4000);
         await app.page.click('button[aria-label="New terminal"]');
 
         await app.page.waitForFunction(
