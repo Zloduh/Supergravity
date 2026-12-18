@@ -5,6 +5,14 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [Unreleased]
+
+### Fixed
+
+- **Stray blank console windows on Windows:** Opening interactive terminals or
+  running shell commands on Windows no longer pops up a blank external
+  PowerShell or `cmd` console window alongside the app.
+
 ## [0.1.28] - 2026-12-18
 
 ### Summary

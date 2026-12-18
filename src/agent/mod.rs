@@ -6147,6 +6147,7 @@ impl AgentEngineInner {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        crate::terminal::configure_piped_command_for_os(&mut cmd, cfg!(windows));
         #[cfg(unix)]
         cmd.process_group(0);
 

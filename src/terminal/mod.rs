@@ -982,6 +982,26 @@ pub(crate) fn resolve_terminal_shell_with_env(
         })
 }
 
+pub(crate) const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub(crate) fn configure_piped_command_for_os(
+    command: &mut tokio::process::Command,
+    is_windows: bool,
+) -> Option<u32> {
+    if is_windows {
+        #[cfg(windows)]
+        {
+            command.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+        }
+        #[cfg(not(windows))]
+        let _ = command;
+        Some(WINDOWS_CREATE_NO_WINDOW)
+    } else {
+        let _ = command;
+        None
+    }
+}
+
 pub struct TerminalManager {
     terminals: Arc<RwLock<HashMap<String, Terminal>>>,
     config: Arc<ConfigManager>,
@@ -1218,6 +1238,7 @@ impl TerminalManager {
         command.stdin(std::process::Stdio::piped());
         command.stdout(std::process::Stdio::piped());
         command.stderr(std::process::Stdio::piped());
+        configure_piped_command_for_os(&mut command, cfg!(windows));
         let child = command.spawn()?;
         Ok((child, None, None))
     }
@@ -4704,5 +4725,16 @@ print(f"RESULT:{k1 == curses.KEY_UP}:{k2 == curses.KEY_DOWN}", flush=True)
             resolve_terminal_shell_with_env(None, &default_cfg, false, None, None),
             "/bin/sh"
         );
+    }
+
+    #[test]
+    fn windows_piped_command_configures_create_no_window_flag() {
+        assert_eq!(WINDOWS_CREATE_NO_WINDOW, 0x0800_0000);
+        let mut cmd = tokio::process::Command::new("powershell.exe");
+        assert_eq!(
+            configure_piped_command_for_os(&mut cmd, true),
+            Some(0x0800_0000)
+        );
+        assert_eq!(configure_piped_command_for_os(&mut cmd, false), None);
     }
 }
