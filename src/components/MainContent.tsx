@@ -39,6 +39,7 @@ import {
   FileText,
   Paperclip,
   Sparkles,
+  MessageSquareQuote,
 } from 'lucide-react';
 import { cn } from '../utils/cn';
 import { isLinux, isTauri } from '../utils/tauri';
@@ -646,6 +647,10 @@ export function MainContent() {
     thinkingBubbles,
     telemetry,
     tokenSpeedHistoryByConversation,
+    pendingReferencesByConversation,
+    addReferencedConversation,
+    removeReferencedConversation,
+    clearReferencedConversations,
     setActiveConversation,
     sendMessage,
     regenerateLastResponse,
@@ -812,14 +817,14 @@ export function MainContent() {
       }
     }
 
-    // 3. Previous Conversations
-    for (const c of conversations.slice(0, 5)) {
+    // 3. Previous Conversations (search all conversations, bind by ID)
+    for (const c of conversations) {
       if (c.id === activeConversationId) continue;
       if (!q || c.title.toLowerCase().includes(q)) {
         items.push({
           category: 'Conversation',
           label: c.title,
-          value: `conversation:${c.title}`,
+          value: `conversation:${c.id}`,
           sub: `${c.messages.length} msgs`,
         });
       }
@@ -892,10 +897,22 @@ export function MainContent() {
     setTimeout(adjustTextareaHeight, 0);
   };
 
-  const insertFileMention = (filePath: string) => {
+  const insertFileMention = (item: { category: string; label: string; value: string }) => {
+    if (item.category === 'Conversation' && item.value.startsWith('conversation:')) {
+      const refId = item.value.slice('conversation:'.length);
+      const targetId = activeConversationId;
+      if (targetId && refId) {
+        addReferencedConversation(targetId, { conversation_id: refId, title: item.label });
+      }
+      const replaced = input.replace(/(?:^|\s)@([^\s]*)$/, (m) => (m.startsWith(' ') ? ' ' : ''));
+      setInput(replaced);
+      setShowFilePicker(false);
+      textareaRef.current?.focus();
+      return;
+    }
     const replaced = input.replace(/(?:^|\s)@([^\s]*)$/, (m) => {
       const prefix = m.startsWith(' ') ? ' ' : '';
-      return `${prefix}@${filePath} `;
+      return `${prefix}@${item.value} `;
     });
     setInput(replaced);
     setShowFilePicker(false);
@@ -1073,7 +1090,7 @@ export function MainContent() {
     } else if (prompt.startsWith('/schedule ')) {
       prompt = `Schedule Mode (/schedule): Use the schedule tool to register this recurring cron job or one-shot timer:\n\n${prompt.slice(10)}`;
     } else if (prompt.startsWith('/browser ')) {
-      prompt = `Browser Subagent Mode (/browser): Delegate this web/UI task to the browser subagent via invoke_subagent(TypeName="browser"):\n\n${prompt.slice(9)}`;
+      prompt = `Browser Subagent Mode (/browser): Delegate this web/UI task to the browser subagent via invoke_subagent(TypeName="browser"), which uses Supergravity's embedded Aux Pane browser (mcp__browser__*):\n\n${prompt.slice(9)}`;
     }
 
     setInput('');
@@ -1084,6 +1101,12 @@ export function MainContent() {
       textareaRef.current.style.height = 'auto';
     }
 
+    const pendingRefs = (pendingReferencesByConversation[convId] || []).map((r) => ({
+      conversation_id: r.conversation_id,
+      excerpt: r.excerpt,
+    }));
+    clearReferencedConversations(convId);
+
     await sendMessage(
       convId,
       prompt,
@@ -1092,7 +1115,8 @@ export function MainContent() {
       effectiveWs,
       effectiveProjId,
       effectiveMode,
-      imageDataUrls
+      imageDataUrls,
+      pendingRefs
     );
   };
 
@@ -1838,7 +1862,7 @@ export function MainContent() {
                 <button
                   key={`${item.category}:${item.value}`}
                   type="button"
-                  onClick={() => insertFileMention(item.value)}
+                  onClick={() => insertFileMention(item)}
                   className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-gray-800 flex items-center gap-2 text-xs text-gray-200"
                 >
                   <span className="px-1.5 py-0.5 text-[10px] rounded bg-gray-800 text-indigo-300 border border-gray-700 flex-shrink-0">
@@ -1929,6 +1953,30 @@ export function MainContent() {
               dragActive && 'border-blue-500/70 bg-blue-500/5'
             )}
           >
+            {activeConversationId &&
+              (pendingReferencesByConversation[activeConversationId]?.length ?? 0) > 0 && (
+                <div className="flex flex-wrap gap-1.5 pb-1">
+                  {pendingReferencesByConversation[activeConversationId].map((ref) => (
+                    <div
+                      key={ref.conversation_id}
+                      className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-emerald-950/50 border border-emerald-700/60 text-xs text-emerald-200 animate-fade-in"
+                    >
+                      <MessageSquareQuote className="w-3 h-3 text-emerald-400" />
+                      <span className="truncate max-w-[200px]">{ref.title}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          removeReferencedConversation(activeConversationId, ref.conversation_id)
+                        }
+                        className="text-emerald-400/70 hover:text-red-400"
+                        aria-label={`Remove referenced conversation ${ref.title}`}
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             {attachments.length > 0 && (
               <div className="flex flex-wrap gap-1.5 pb-1">
                 {attachments.map((att, idx) => (

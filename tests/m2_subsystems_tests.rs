@@ -479,6 +479,7 @@ async fn agent_engine_synchronous_user_message_scoped_provider_and_brain_isolati
             workspace_path: None,
             project_id: None,
             worktree_mode: None,
+            referenced_conversations: Vec::new(),
         })
         .await
         .unwrap();
@@ -525,6 +526,7 @@ async fn agent_engine_synchronous_user_message_scoped_provider_and_brain_isolati
             workspace_path: None,
             project_id: None,
             worktree_mode: None,
+            referenced_conversations: Vec::new(),
         })
         .await
         .unwrap();

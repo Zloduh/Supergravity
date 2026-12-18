@@ -341,7 +341,7 @@ async fn bundled_skills_reconcile_authoritatively_without_pruning_user_roots() {
     let config = isolated_config(&tmp.path().join("config.toml")).await;
     let manager = SkillManager::new(config).await.unwrap();
     let names = bundled_skill_directories();
-    assert_eq!(names.len(), 20, "unexpected bundled-skill count: {names:?}");
+    assert_eq!(names.len(), 21, "unexpected bundled-skill count: {names:?}");
 
     assert!(!installed.join("native_swarm").exists());
     assert!(!installed.join("swarm_monitor").exists());
@@ -350,6 +350,7 @@ async fn bundled_skills_reconcile_authoritatively_without_pruning_user_roots() {
     assert!(!installed.join("supergravity_guide").exists());
     assert!(installed.join("swarm/SKILL.md").is_file());
     assert!(installed.join("browser-debugging/SKILL.md").is_file());
+    assert!(installed.join("embedded-browser/SKILL.md").is_file());
     assert!(installed.join("session-continuity/SKILL.md").is_file());
     assert!(installed.join("internal-tools/SKILL.md").is_file());
     assert!(installed.join("coop-terminal/SKILL.md").is_file());
@@ -463,7 +464,7 @@ fn internal_tools_manifest_matches_agent_tool_definitions() {
         .unwrap_or_else(|error| panic!("could not read {}: {error}", source_path.display()));
     let source_definitions = parse_tool_definitions(&source);
     let manifest_definitions = parse_skill_tool_table(&skill);
-    assert_eq!(source_definitions.len(), 34, "unexpected static tool count");
+    assert_eq!(source_definitions.len(), 36, "unexpected static tool count");
     assert_eq!(
         source_definitions, manifest_definitions,
         "internal-tools table must match every tool, parameter, required flag, and gate in build_tool_definitions"
@@ -473,7 +474,7 @@ fn internal_tools_manifest_matches_agent_tool_definitions() {
             .values()
             .filter(|definition| definition.gate == "always")
             .count(),
-        20,
+        21,
         "the always-present tool group changed"
     );
     assert_eq!(
@@ -481,7 +482,7 @@ fn internal_tools_manifest_matches_agent_tool_definitions() {
             .values()
             .filter(|definition| definition.gate == "enable_write")
             .count(),
-        14,
+        15,
         "the enable_write tool group changed"
     );
     let normalized_skill = skill.split_whitespace().collect::<Vec<_>>().join(" ");

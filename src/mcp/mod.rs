@@ -93,14 +93,30 @@ struct SseConnection {
     reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
+pub trait InProcessMcpServer: Send + Sync {
+    fn server_id(&self) -> &str;
+    fn server_name(&self) -> &str;
+    fn tools(&self) -> Vec<MCPTool>;
+    fn call_tool<'a>(
+        &'a self,
+        tool_name: &'a str,
+        arguments: serde_json::Value,
+        conversation_id: Option<&'a str>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<MCPToolCallResponse>> + Send + 'a>,
+    >;
+}
+
 enum ActiveTransport {
     Stdio(Arc<StdioConnection>),
     Sse(Arc<SseConnection>),
+    InProcess(Arc<dyn InProcessMcpServer>),
 }
 
 pub struct MCPClientManager {
     servers: RwLock<HashMap<String, MCPServer>>,
     connections: RwLock<HashMap<String, ActiveTransport>>,
+    in_process_servers: RwLock<HashMap<String, Arc<dyn InProcessMcpServer>>>,
     config: Arc<crate::config::ConfigManager>,
     home_dir: PathBuf,
     log_path: PathBuf,
@@ -134,6 +150,7 @@ impl MCPClientManager {
         let manager = Arc::new(Self {
             servers: RwLock::new(HashMap::new()),
             connections: RwLock::new(HashMap::new()),
+            in_process_servers: RwLock::new(HashMap::new()),
             config: config.clone(),
             home_dir,
             log_path: log_dir.join("mcp.log"),
@@ -782,6 +799,17 @@ impl MCPClientManager {
         server.status = MCPServerStatus::Connecting;
         self.servers.write().await.insert(id.to_string(), server.clone());
 
+        if let Some(in_proc) = self.in_process_servers.read().await.get(id).cloned() {
+            server.status = MCPServerStatus::Connected;
+            server.tools = in_proc.tools();
+            self.connections
+                .write()
+                .await
+                .insert(id.to_string(), ActiveTransport::InProcess(in_proc));
+            self.servers.write().await.insert(id.to_string(), server.clone());
+            return Ok(server);
+        }
+
         let resolved_command = self.resolved_server_command(&server.transport);
         let result = match &server.transport {
             MCPTransportConfig::Stdio { command, args, env, cwd } => {
@@ -874,6 +902,7 @@ impl MCPClientManager {
                         handle.abort();
                     }
                 }
+                ActiveTransport::InProcess(_) => {}
             }
         }
 
@@ -897,6 +926,37 @@ impl MCPClientManager {
         Ok(server)
     }
 
+    pub async fn register_in_process_server(&self, server: Arc<dyn InProcessMcpServer>) {
+        let id = server.server_id().to_string();
+        let name = server.server_name().to_string();
+        let tools = server.tools();
+        self.in_process_servers
+            .write()
+            .await
+            .insert(id.clone(), server.clone());
+        self.connections
+            .write()
+            .await
+            .insert(id.clone(), ActiveTransport::InProcess(server));
+        self.servers.write().await.insert(
+            id.clone(),
+            MCPServer {
+                id,
+                name,
+                transport: MCPTransportConfig::Stdio {
+                    command: "builtin://in-process".to_string(),
+                    args: vec![],
+                    env: None,
+                    cwd: None,
+                },
+                enabled: true,
+                auto_start: true,
+                status: MCPServerStatus::Connected,
+                tools,
+            },
+        );
+    }
+
     pub async fn list_tools(&self, server_id: Option<&str>) -> Vec<MCPTool> {
         let servers = self.servers.read().await;
         match server_id {
@@ -906,11 +966,20 @@ impl MCPClientManager {
     }
 
     pub async fn call_tool(&self, request: MCPToolCallRequest) -> Result<MCPToolCallResponse> {
+        self.call_tool_with_context(request, None).await
+    }
+
+    pub async fn call_tool_with_context(
+        &self,
+        request: MCPToolCallRequest,
+        conversation_id: Option<&str>,
+    ) -> Result<MCPToolCallResponse> {
         let conn_opt = {
             let conns = self.connections.read().await;
             match conns.get(&request.server_id) {
                 Some(ActiveTransport::Stdio(s)) => Some(ActiveTransport::Stdio(s.clone())),
                 Some(ActiveTransport::Sse(s)) => Some(ActiveTransport::Sse(s.clone())),
+                Some(ActiveTransport::InProcess(s)) => Some(ActiveTransport::InProcess(s.clone())),
                 None => None,
             }
         };
@@ -923,6 +992,20 @@ impl MCPClientManager {
             });
         };
 
+        if let ActiveTransport::InProcess(server) = conn {
+            return match server
+                .call_tool(&request.tool_name, request.arguments, conversation_id)
+                .await
+            {
+                Ok(resp) => Ok(resp),
+                Err(e) => Ok(MCPToolCallResponse {
+                    success: false,
+                    result: None,
+                    error: Some(e.to_string()),
+                }),
+            };
+        }
+
         let params = serde_json::json!({
             "name": request.tool_name,
             "arguments": request.arguments
@@ -931,6 +1014,7 @@ impl MCPClientManager {
         let rpc_res = match conn {
             ActiveTransport::Stdio(stdio) => Self::stdio_request(&stdio, "tools/call", params).await,
             ActiveTransport::Sse(sse) => Self::sse_request(&sse, "tools/call", params).await,
+            ActiveTransport::InProcess(_) => unreachable!(),
         };
 
         match rpc_res {

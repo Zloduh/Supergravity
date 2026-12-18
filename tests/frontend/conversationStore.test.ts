@@ -30,6 +30,7 @@ describe('conversationStore', () => {
       streamingMessageId: null,
       isStreaming: false,
       tokenSpeedHistoryByConversation: {},
+      pendingReferencesByConversation: {},
       pendingQuestions: [],
       pendingApprovals: [],
       pendingPlanReviews: [],
@@ -831,5 +832,39 @@ describe('conversationStore', () => {
     );
     assert.equal(useConversationStore.getState().error, null);
     assert.equal(useConversationStore.getState().isStreaming, true);
+  });
+
+  it('attaches and removes pending referenced conversations for the active chat and removes quoteConversationInNewChat', () => {
+    const state = useConversationStore.getState();
+    assert.equal('quoteConversationInNewChat' in state, false);
+
+    state.addReferencedConversation('conv-x', {
+      conversation_id: 'conv-y',
+      title: 'Conversation Y',
+    });
+    // Deduplicates identical reference and ignores self-reference
+    state.addReferencedConversation('conv-x', {
+      conversation_id: 'conv-y',
+      title: 'Conversation Y',
+    });
+    state.addReferencedConversation('conv-x', {
+      conversation_id: 'conv-x',
+      title: 'Conversation X',
+    });
+    state.addReferencedConversation('', {
+      conversation_id: 'conv-y',
+      title: 'Conversation Y',
+    });
+
+    assert.deepEqual(
+      useConversationStore.getState().pendingReferencesByConversation['conv-x'],
+      [{ conversation_id: 'conv-y', title: 'Conversation Y' }]
+    );
+
+    state.removeReferencedConversation('conv-x', 'conv-y');
+    assert.deepEqual(
+      useConversationStore.getState().pendingReferencesByConversation['conv-x'],
+      []
+    );
   });
 });

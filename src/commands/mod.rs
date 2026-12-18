@@ -485,11 +485,32 @@ pub mod agent {
     }
 
     #[tauri::command(rename_all = "snake_case")]
+    pub async fn rename_conversation(
+        state: State<'_, AppState>,
+        conversation_id: String,
+        title: String,
+    ) -> Result<crate::agent::Conversation, String> {
+        state
+            .agent_engine
+            .rename_conversation(&conversation_id, &title)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
     pub async fn delete_conversation(
         state: State<'_, AppState>,
         conversation_id: String,
     ) -> Result<(), String> {
-        state.agent_engine.delete_conversation(&conversation_id).await.map_err(|e| e.to_string())
+        let _ = state
+            .browser_manager
+            .close_sessions_for_conversation(&conversation_id)
+            .await;
+        state
+            .agent_engine
+            .delete_conversation(&conversation_id)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     #[tauri::command(rename_all = "snake_case")]
@@ -775,5 +796,182 @@ pub mod window {
         let mut labels: Vec<String> = app.webview_windows().into_keys().collect();
         labels.sort();
         Ok(labels)
+    }
+}
+
+pub mod browser {
+    use super::*;
+    use crate::browser::{BrowserConsoleEntry, BrowserSession, LogicalBounds};
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn browser_open(
+        state: State<'_, AppState>,
+        url: String,
+        conversation_id: Option<String>,
+        session_id: Option<String>,
+        bounds: Option<LogicalBounds>,
+        visible: Option<bool>,
+    ) -> Result<BrowserSession, String> {
+        state
+            .browser_manager
+            .open_session(
+                &url,
+                conversation_id.as_deref(),
+                session_id.as_deref(),
+                bounds,
+                visible.unwrap_or(true),
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn browser_navigate(
+        state: State<'_, AppState>,
+        session_id: String,
+        url: String,
+    ) -> Result<BrowserSession, String> {
+        state
+            .browser_manager
+            .navigate(&session_id, &url)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn browser_back(
+        state: State<'_, AppState>,
+        session_id: String,
+    ) -> Result<BrowserSession, String> {
+        state
+            .browser_manager
+            .go_back(&session_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn browser_forward(
+        state: State<'_, AppState>,
+        session_id: String,
+    ) -> Result<BrowserSession, String> {
+        state
+            .browser_manager
+            .go_forward(&session_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn browser_reload(
+        state: State<'_, AppState>,
+        session_id: String,
+    ) -> Result<BrowserSession, String> {
+        state
+            .browser_manager
+            .reload(&session_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn browser_set_bounds(
+        state: State<'_, AppState>,
+        session_id: String,
+        bounds: LogicalBounds,
+    ) -> Result<(), String> {
+        state
+            .browser_manager
+            .set_bounds(&session_id, bounds)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn browser_set_visible(
+        state: State<'_, AppState>,
+        session_id: String,
+        visible: bool,
+    ) -> Result<(), String> {
+        state
+            .browser_manager
+            .set_visible(&session_id, visible)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn browser_close(
+        state: State<'_, AppState>,
+        session_id: String,
+    ) -> Result<(), String> {
+        state
+            .browser_manager
+            .close_session(&session_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn browser_list(
+        state: State<'_, AppState>,
+        conversation_id: Option<String>,
+    ) -> Result<Vec<BrowserSession>, String> {
+        Ok(state
+            .browser_manager
+            .list_sessions(conversation_id.as_deref())
+            .await)
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn browser_get_console_logs(
+        state: State<'_, AppState>,
+        session_id: String,
+        level: Option<String>,
+        clear: Option<bool>,
+        limit: Option<usize>,
+    ) -> Result<Vec<BrowserConsoleEntry>, String> {
+        state
+            .browser_manager
+            .get_console_logs(
+                &session_id,
+                level.as_deref(),
+                clear.unwrap_or(false),
+                limit.unwrap_or(100),
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn browser_take_screenshot(
+        state: State<'_, AppState>,
+        session_id: String,
+        file_path: Option<String>,
+    ) -> Result<String, String> {
+        let (path, _) = state
+            .browser_manager
+            .take_screenshot(&session_id, file_path.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn browser_pop_out(
+        app: tauri::AppHandle,
+        url: String,
+    ) -> Result<(), String> {
+        let normalized = crate::browser::normalize_and_validate_url(&url).map_err(|e| e.to_string())?;
+        let parsed: tauri::Url = normalized.parse().map_err(|e: url::ParseError| e.to_string())?;
+        let label = format!("browser-popout-{}", uuid::Uuid::new_v4());
+        tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(parsed))
+            .title("Supergravity Browser")
+            .inner_size(1100.0, 760.0)
+            .min_inner_size(480.0, 360.0)
+            .decorations(true)
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }

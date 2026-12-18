@@ -99,7 +99,6 @@ interface AppState {
   artifactPaneOpen: boolean;
   artifactPaneTab: AuxTab;
   activeArtifact: { title: string; content: string; path?: string; language?: string } | null;
-  browserUrl: string;
   artifacts: ArtifactItem[];
   theme: ThemeMode;
   activeWorkspace: string;
@@ -132,7 +131,6 @@ interface AppState {
   setActiveArtifact: (
     artifact: { title: string; content: string; path?: string; language?: string } | null
   ) => void;
-  setBrowserUrl: (url: string) => void;
   setTheme: (theme: ThemeMode) => void;
   setActiveWorkspace: (path: string) => void;
   setSelectedModel: (model: string) => void;
@@ -247,7 +245,6 @@ export const useAppStore = create<AppState>((set, get) => {
     artifactPaneOpen: false,
     artifactPaneTab: 'artifacts' as AuxTab,
     activeArtifact: null,
-    browserUrl: localStorage.getItem('supergravity.browserUrl') || '',
     artifacts: [],
     theme: 'dark',
     activeWorkspace: '.',
@@ -285,10 +282,6 @@ export const useAppStore = create<AppState>((set, get) => {
         artifactPaneOpen: !!artifact,
         artifactPaneTab: artifact ? 'artifacts' : state.artifactPaneTab,
       })),
-    setBrowserUrl: (url) => {
-      localStorage.setItem('supergravity.browserUrl', url);
-      set({ browserUrl: url });
-    },
     setTheme: (theme) => {
       ensureSystemThemeListener();
       applyThemeToDocument(theme);

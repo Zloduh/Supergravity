@@ -5,10 +5,90 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
-## [Unreleased]
+## [0.1.29] - 2026-12-18
+
+### Summary
+
+The Aux Pane Browser is now a real embedded browser: a native child webview
+(WKWebView / WebView2 / WebKitGTK) that renders sites the old iframe viewer
+could never load, wired fully into the agent — you can ask the agent to open
+pages, read them, click, fill forms, and capture screenshots in the same pane
+you are looking at.
+
+### Added
+
+- **Embedded native browser (Aux Pane → Browser):** The browser tab now uses a
+  native child webview instead of an `<iframe>`, so real sites load (the old
+  iframe was blocked by page security headers and our own CSP). Includes an
+  address bar with protocol badge, back/forward/reload, multi-tab strip,
+  ResizeObserver-driven bounds sync, and per-conversation browser sessions
+  that survive chat switches and close with the conversation.
+- **`open_browser` agent tool:** The agent can open and reuse browser sessions
+  in the Aux Pane (`open_browser` with URL, optional page id, or new tab),
+  emitting a UI event so the pane opens live while the agent works.
+- **Browser MCP tools:** An in-process `browser` MCP server exposes
+  `mcp__browser__*` tools (navigate_page, take_snapshot with element uids,
+  click, fill, press_key, evaluate_script, take_screenshot, get_console_logs,
+  list_pages, close_page, wait_for, history_navigate), discoverable via the
+  tool catalog and usable by the browser subagent.
+- **`/browser` subagent now drives the embedded browser:** The browser
+  subagent routes its MCP calls through the parent conversation's browser
+  session, so delegated web research happens in the pane you can watch —
+  no external Chrome required.
+- **Rename conversations in the sidebar:** Hovering a conversation reveals a
+  rename button (`Pencil`) with an inline title editor (`Enter`/blur saves,
+  `Escape` cancels, blank titles revert).
+- **Quote conversations into the current chat:** The sidebar's **Quote in
+  current chat** action (and the `@` composer menu) attaches another
+  conversation as a removable reference chip. The agent receives a compact
+  text-only digest (summary + recent turns; images and tool outputs stripped)
+  and can page through older text turns on demand via the new
+  `read_conversation_history` tool.
 
 ### Fixed
 
+- **`@` conversation mention picker:** `@` in the composer now searches all
+  conversations (not only the first five), binds references by conversation ID
+  instead of broken title text, and attaches them as removable chips.
+- **Stray blank console windows on Windows:** Opening interactive terminals or
+  running shell commands on Windows no longer pops up a blank external
+  PowerShell or `cmd` console window alongside the app.
+
+### Upgrade and compatibility notes
+
+- Browser state is now per conversation; the previous single global browser URL
+  is no longer used. Child webviews require Tauri's multiwebview support,
+  enabled via the `unstable` feature — no user configuration needed.
+- Existing conversations and encrypted history are unaffected; new fields
+  (`referenced_conversation_ids`, browser sessions) default safely when absent.
+
+### Known issues
+
+- The embedded browser is verified on macOS aarch64 (build + tests); Windows
+  (WebView2) and Linux (WebKitGTK) backends are implemented but pending real
+  host verification.
+- Browser console capture is bounded to the most recent 200 entries; very long
+  sessions drop older logs.
+
+## [Unreleased]
+
+### Added
+
+- **Rename conversations in the sidebar:** Hovering a conversation in the
+  sidebar now reveals a rename button (`Pencil`) that opens an inline title
+  editor (`Enter` or blur saves, `Escape` cancels, blank titles revert).
+- **Quote and reference other conversations:** You can now quote an existing
+  conversation into the currently open chat via the sidebar's **Quote in
+  current chat** action or attach one from the `@` composer menu as a removable
+  reference chip. The agent receives a compact text-only digest (summary +
+  recent turns, with images and tool outputs stripped) and can page through
+  older text turns on demand via `read_conversation_history`.
+
+### Fixed
+
+- **`@` conversation mention picker:** Typing `@` in the composer now searches
+  all conversations (not only the first five), binds references by conversation
+  ID rather than broken title text, and attaches them as removable chips.
 - **Stray blank console windows on Windows:** Opening interactive terminals or
   running shell commands on Windows no longer pops up a blank external
   PowerShell or `cmd` console window alongside the app.

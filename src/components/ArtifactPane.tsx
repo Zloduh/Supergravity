@@ -31,6 +31,7 @@ import {
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { DiffViewer } from './DiffViewer';
 import { TerminalViewport } from './TerminalViewport';
+import { BrowserViewport } from './BrowserViewport';
 import { InsertTerminalSelectionButton } from './InsertTerminalSelectionButton';
 import { TerminalCoopControls } from './TerminalCoopControls';
 import * as fsIpc from '../ipc/fs';
@@ -122,75 +123,6 @@ function HeadlessTerminalFallback({
   );
 }
 
-function BrowserView({
-  url,
-  onUrlChange,
-}: {
-  url: string;
-  onUrlChange: (url: string) => void;
-}) {
-  const [input, setInput] = useState(url);
-  const [loadedUrl, setLoadedUrl] = useState(url);
-
-  useEffect(() => {
-    setInput(url);
-    setLoadedUrl(url);
-  }, [url]);
-
-  const navigate = (raw: string) => {
-    let target = raw.trim();
-    if (!target) return;
-    if (!/^https?:\/\//i.test(target)) target = `https://${target}`;
-    onUrlChange(target);
-    setLoadedUrl(target);
-  };
-
-  return (
-    <div className="flex flex-col h-full animate-fade-in">
-      <form
-        className="flex items-center gap-2 px-3 py-2 border-b border-gray-800/80 bg-gray-950/40"
-        onSubmit={(e) => {
-          e.preventDefault();
-          navigate(input);
-        }}
-      >
-        <Globe className="w-3.5 h-3.5 text-gray-500 flex-shrink-0" />
-        <input
-          type="text"
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          placeholder="Enter URL to browse..."
-          className="flex-1 bg-gray-900 border border-gray-800 rounded px-2 py-1 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-blue-500"
-        />
-        <button
-          type="submit"
-          className="px-2 py-1 text-xs bg-blue-600 hover:bg-blue-500 text-white rounded transition-colors"
-        >
-          Go
-        </button>
-      </form>
-      <div className="flex-1 min-h-0 bg-white">
-        {loadedUrl ? (
-          <iframe
-            title="Browser"
-            src={loadedUrl}
-            sandbox="allow-scripts allow-same-origin allow-popups allow-forms"
-            className="w-full h-full border-0"
-          />
-        ) : (
-          <div className="flex flex-col items-center justify-center h-full text-center text-gray-500 bg-gray-950 px-4">
-            <Globe className="w-10 h-10 mb-3 opacity-40" />
-            <p className="text-sm font-medium text-gray-400">Embedded browser</p>
-            <p className="text-xs mt-1">
-              Enter a URL above to browse the web inside Supergravity, like VSCode's Simple Browser.
-            </p>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
 export function ArtifactPane() {
   const {
     artifactPaneOpen,
@@ -208,8 +140,6 @@ export function ArtifactPane() {
     fetchWorkspaceFiles,
     terminalOpen,
     setTerminalOpen,
-    browserUrl,
-    setBrowserUrl,
   } = useAppStore();
   const { activeConversationId, activeConversation, setActiveConversation } =
     useConversationStore();
@@ -975,9 +905,7 @@ export function ArtifactPane() {
           </div>
         )}
 
-        {tab === 'browser' && (
-          <BrowserView url={browserUrl} onUrlChange={setBrowserUrl} />
-        )}
+        {tab === 'browser' && <BrowserViewport />}
 
         {(tab === 'artifacts' || tab === 'files') &&
           (activeArtifact ? (

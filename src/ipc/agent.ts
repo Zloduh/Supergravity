@@ -88,6 +88,16 @@ export function moveConversationToProject(params: {
   });
 }
 
+export function renameConversation(
+  conversationId: string,
+  title: string
+): Promise<Conversation> {
+  return safeInvoke<Conversation>('rename_conversation', {
+    conversation_id: conversationId,
+    title,
+  });
+}
+
 export function deleteConversation(conversationId: string): Promise<void> {
   return safeInvoke<void>('delete_conversation', { conversation_id: conversationId });
 }
@@ -216,4 +226,13 @@ export function onAgentOpenTerminal(
   handler: (payload: AgentOpenTerminalEvent) => void
 ): Promise<UnlistenFn> {
   return safeListen<AgentOpenTerminalEvent>('agent-open-terminal', handler);
+}
+
+export function onAgentOpenBrowser(
+  handler: (payload: import('../types/browser').AgentOpenBrowserEvent) => void
+): Promise<UnlistenFn> {
+  return safeListen<import('../types/browser').AgentOpenBrowserEvent>(
+    'agent-open-browser',
+    handler
+  );
 }

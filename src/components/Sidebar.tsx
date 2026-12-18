@@ -22,6 +22,8 @@ import {
   Clock,
   X,
   AlertCircle,
+  Pencil,
+  MessageSquareQuote,
 } from 'lucide-react';
 import { cn } from '../utils/cn';
 import { isTauri, safeListen } from '../utils/tauri';
@@ -40,6 +42,8 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
     setActiveConversation,
     createConversation,
     moveConversationToProject,
+    renameConversation,
+    addReferencedConversation,
     deleteConversation,
   } = useConversationStore();
 
@@ -63,6 +67,18 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
 
   const [search, setSearch] = useState('');
   const [movingConversationId, setMovingConversationId] = useState<string | null>(null);
+  const [editingConversationId, setEditingConversationId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState('');
+
+  const commitRename = async (conversationId: string, originalTitle: string) => {
+    const trimmed = editingTitle.trim();
+    setEditingConversationId(null);
+    setEditingTitle('');
+    if (!trimmed || trimmed === originalTitle) {
+      return;
+    }
+    await renameConversation(conversationId, trimmed);
+  };
   const [addingSchedule, setAddingSchedule] = useState(false);
   const [schedPrompt, setSchedPrompt] = useState('');
   const [schedCron, setSchedCron] = useState('0 9 * * *');
@@ -163,13 +179,18 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
   ) => {
     const isActive = activeConversationId === conversation.id;
     const isMovingThis = movingConversationId === conversation.id;
+    const isEditingThis = editingConversationId === conversation.id;
     return (
       <div key={conversation.id} className="relative group space-y-1">
         <button
           type="button"
-          onClick={() => setActiveConversation(conversation.id)}
+          onClick={() => {
+            if (!isEditingThis) {
+              setActiveConversation(conversation.id);
+            }
+          }}
           className={cn(
-            'w-full flex items-center gap-2 text-xs rounded-lg transition-colors text-left pr-14',
+            'w-full flex items-center gap-2 text-xs rounded-lg transition-colors text-left pr-24',
             nested ? 'px-2 py-1.5' : 'px-2.5 py-2',
             isActive
               ? 'bg-blue-600/15 text-white border border-blue-500/40 font-medium'
@@ -183,7 +204,32 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
             )}
           />
           <div className="min-w-0 flex-1">
-            <div className="truncate">{conversation.title}</div>
+            {isEditingThis ? (
+              <input
+                type="text"
+                value={editingTitle}
+                autoFocus
+                onFocus={(e) => e.currentTarget.select()}
+                onClick={(e) => e.stopPropagation()}
+                onChange={(e) => setEditingTitle(e.target.value)}
+                onBlur={() => void commitRename(conversation.id, conversation.title)}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void commitRename(conversation.id, conversation.title);
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setEditingConversationId(null);
+                    setEditingTitle('');
+                  }
+                }}
+                aria-label={`Rename conversation ${conversation.title}`}
+                className="w-full bg-gray-950 text-gray-100 text-xs px-1.5 py-0.5 rounded border border-blue-500/60 focus:outline-none"
+              />
+            ) : (
+              <div className="truncate">{conversation.title}</div>
+            )}
             {conversation.worktree_mode === 'new_worktree' && (
               <div className="text-[10px] text-indigo-400 truncate">worktree</div>
             )}
@@ -196,6 +242,43 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
             nested ? 'top-1' : 'top-2'
           )}
         >
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setEditingConversationId(conversation.id);
+              setEditingTitle(conversation.title);
+              setMovingConversationId(null);
+            }}
+            className="p-1 text-gray-400 hover:text-blue-300 rounded hover:bg-gray-800"
+            aria-label={`Rename conversation ${conversation.title}`}
+            title="Rename conversation"
+          >
+            <Pencil className="w-3 h-3" />
+          </button>
+          <button
+            type="button"
+            disabled={!activeConversationId || conversation.id === activeConversationId}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (!activeConversationId || conversation.id === activeConversationId) return;
+              addReferencedConversation(activeConversationId, {
+                conversation_id: conversation.id,
+                title: conversation.title,
+              });
+            }}
+            className="p-1 text-gray-400 hover:text-emerald-300 rounded hover:bg-gray-800 disabled:opacity-40 disabled:pointer-events-none"
+            aria-label={`Quote conversation ${conversation.title} in current chat`}
+            title={
+              !activeConversationId
+                ? 'Open a chat to quote this conversation'
+                : conversation.id === activeConversationId
+                  ? 'Cannot quote the current conversation'
+                  : 'Quote in current chat'
+            }
+          >
+            <MessageSquareQuote className="w-3 h-3" />
+          </button>
           <button
             type="button"
             onClick={(e) => {

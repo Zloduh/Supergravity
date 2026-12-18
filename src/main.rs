@@ -11,6 +11,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use supergravity::{
     AppState,
     agent::AgentEngine,
+    browser::{BrowserManager, mcp::BrowserMcpServer},
     commands,
     config::ConfigManager,
     fs::FileWatcher,
@@ -154,13 +155,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize terminal manager
     let terminal_manager = TerminalManager::new(config.clone()).await?;
 
+    // Initialize embedded browser manager and register built-in in-process MCP server
+    let browser_manager = BrowserManager::new_wry();
+    mcp_client
+        .register_in_process_server(BrowserMcpServer::new(browser_manager.clone()))
+        .await;
+
     // Initialize agent engine
-    let agent_engine = AgentEngine::new(
+    let agent_engine = AgentEngine::new_with_browser(
         config.clone(),
         llm_providers.clone(),
         mcp_client.clone(),
         skill_manager.clone(),
         terminal_manager.clone(),
+        browser_manager.clone(),
     ).await?;
 
     if let Some(subcmd) = args.get(1).map(|s| s.as_str()) {
@@ -211,6 +219,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ),
                         project_id: config.get_workspace_config().await.active_project_id,
                         worktree_mode: None,
+                        referenced_conversations: Vec::new(),
                     })
                     .await?;
                 loop {
@@ -262,6 +271,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         agent_engine,
         skill_manager,
         terminal_manager,
+        browser_manager,
         fs_watcher,
     };
 
@@ -323,6 +333,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::agent::get_agent_status,
             commands::agent::list_conversations,
             commands::agent::create_conversation,
+            commands::agent::rename_conversation,
             commands::agent::delete_conversation,
             commands::agent::get_conversation,
             commands::agent::send_message,
@@ -346,13 +357,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::window::minimize_window,
             commands::window::maximize_window,
             commands::window::list_windows,
+            // Embedded browser operations
+            commands::browser::browser_open,
+            commands::browser::browser_navigate,
+            commands::browser::browser_back,
+            commands::browser::browser_forward,
+            commands::browser::browser_reload,
+            commands::browser::browser_set_bounds,
+            commands::browser::browser_set_visible,
+            commands::browser::browser_close,
+            commands::browser::browser_list,
+            commands::browser::browser_get_console_logs,
+            commands::browser::browser_take_screenshot,
+            commands::browser::browser_pop_out,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
 
-            // Set app handle on terminal manager, agent engine, and file watcher for event emission
+            // Set app handle on terminal manager, browser manager, agent engine, and file watcher for event emission
             let state = app.state::<AppState>();
             state.terminal_manager.set_app_handle(handle.clone());
+            state.browser_manager.set_app_handle(handle.clone());
             state.agent_engine.set_app_handle(handle.clone());
             state.fs_watcher.set_app_handle(handle.clone());
             if let Err(error) = start_config_file_watcher(
@@ -516,8 +541,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .run(|app_handle, event| {
             // Terminals are setsid'd, so they outlive the app unless killed here.
             if let tauri::RunEvent::Exit = event {
-                let manager = app_handle.state::<AppState>().terminal_manager.clone();
-                tauri::async_runtime::block_on(manager.kill_all_terminals());
+                let state = app_handle.state::<AppState>();
+                let manager = state.terminal_manager.clone();
+                let browser_mgr = state.browser_manager.clone();
+                tauri::async_runtime::block_on(async move {
+                    manager.kill_all_terminals().await;
+                    browser_mgr.close_all_sessions().await;
+                });
             }
         });
 

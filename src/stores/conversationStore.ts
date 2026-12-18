@@ -12,6 +12,7 @@ import * as agentIpc from '../ipc/agent';
 import { formatTauriError, isTauri } from '../utils/tauri';
 import { useAppStore } from './appStore';
 import { useTerminalStore } from './terminalStore';
+import { useBrowserStore } from './browserStore';
 import {
   appendThinkingBubble,
   dismissThinkingBubble as removeThinkingBubble,
@@ -55,6 +56,10 @@ interface ConversationState {
     contextLimit: number;
   };
   tokenSpeedHistoryByConversation: Record<string, number[]>;
+  pendingReferencesByConversation: Record<
+    string,
+    Array<{ conversation_id: string; title: string; excerpt?: string }>
+  >;
   loading: boolean;
   error: string | null;
 
@@ -74,6 +79,13 @@ interface ConversationState {
     workspacePath?: string | null,
     worktreeMode?: WorktreeMode | null
   ) => Promise<Conversation | null>;
+  renameConversation: (conversationId: string, title: string) => Promise<Conversation | null>;
+  addReferencedConversation: (
+    targetConversationId: string,
+    ref: { conversation_id: string; title: string; excerpt?: string }
+  ) => void;
+  removeReferencedConversation: (targetConversationId: string, refConversationId: string) => void;
+  clearReferencedConversations: (targetConversationId: string) => void;
   deleteConversation: (conversationId: string) => Promise<void>;
   setActiveConversation: (conversationId: string | null) => void;
   sendMessage: (
@@ -84,7 +96,8 @@ interface ConversationState {
     workspacePath?: string,
     projectId?: string | null,
     worktreeMode?: WorktreeMode | null,
-    images?: string[]
+    images?: string[],
+    referencedConversations?: Array<{ conversation_id: string; excerpt?: string | null }>
   ) => Promise<void>;
   regenerateLastResponse: (
     conversationId?: string,
@@ -187,6 +200,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
       contextLimit: DEFAULT_CONTEXT_LIMIT,
     },
     tokenSpeedHistoryByConversation: {},
+    pendingReferencesByConversation: {},
     loading: false,
     error: null,
 
@@ -485,6 +499,18 @@ export const useConversationStore = create<ConversationState>((set, get) => {
       });
       unlisteners.push(un9);
 
+      const un10 = await agentIpc.onAgentOpenBrowser((ev) => {
+        if (ev.session) {
+          useBrowserStore
+            .getState()
+            .registerSession(ev.session, ev.conversation_id, true);
+        }
+        const app = useAppStore.getState();
+        app.setArtifactPaneTab('browser');
+        app.setArtifactPaneOpen(true);
+      });
+      unlisteners.push(un10);
+
       activeListenerCleanup = () => {
         flushStreamDeltas();
         for (const unlisten of unlisteners) unlisten();
@@ -660,6 +686,89 @@ export const useConversationStore = create<ConversationState>((set, get) => {
       }
     },
 
+    addReferencedConversation: (targetConversationId, ref) => {
+      if (!targetConversationId || !ref.conversation_id || targetConversationId === ref.conversation_id) {
+        return;
+      }
+      set((state) => {
+        const existing = state.pendingReferencesByConversation[targetConversationId] || [];
+        if (existing.some((r) => r.conversation_id === ref.conversation_id)) {
+          return state;
+        }
+        return {
+          pendingReferencesByConversation: {
+            ...state.pendingReferencesByConversation,
+            [targetConversationId]: [...existing, ref],
+          },
+        };
+      });
+    },
+
+    removeReferencedConversation: (targetConversationId, refConversationId) => {
+      set((state) => {
+        const existing = state.pendingReferencesByConversation[targetConversationId] || [];
+        const next = existing.filter((r) => r.conversation_id !== refConversationId);
+        return {
+          pendingReferencesByConversation: {
+            ...state.pendingReferencesByConversation,
+            [targetConversationId]: next,
+          },
+        };
+      });
+    },
+
+    clearReferencedConversations: (targetConversationId) => {
+      set((state) => {
+        if (!(targetConversationId in state.pendingReferencesByConversation)) {
+          return state;
+        }
+        const next = { ...state.pendingReferencesByConversation };
+        delete next[targetConversationId];
+        return { pendingReferencesByConversation: next };
+      });
+    },
+
+    renameConversation: async (conversationId, title) => {
+      const trimmed = title.trim();
+      if (!trimmed) {
+        return null;
+      }
+      if (!isTauri()) {
+        let updatedConv: Conversation | null = null;
+        set((state) => {
+          const updated = state.conversations.map((c) => {
+            if (c.id !== conversationId) return c;
+            updatedConv = {
+              ...c,
+              title: trimmed,
+              updated_at: new Date().toISOString(),
+            };
+            return updatedConv;
+          });
+          return {
+            conversations: updated,
+            activeConversation:
+              state.activeConversationId === conversationId && updatedConv
+                ? updatedConv
+                : state.activeConversation,
+          };
+        });
+        return updatedConv;
+      }
+      try {
+        const updated = await agentIpc.renameConversation(conversationId, trimmed);
+        set((state) => ({
+          conversations: upsertConversation(state.conversations, updated),
+          activeConversation:
+            state.activeConversationId === updated.id ? updated : state.activeConversation,
+        }));
+        return updated;
+      } catch (error) {
+        set({ error: formatTauriError(error) });
+        return null;
+      }
+    },
+
     deleteConversation: async (conversationId) => {
       try {
         if (isTauri()) {
@@ -732,7 +841,8 @@ export const useConversationStore = create<ConversationState>((set, get) => {
       workspacePath,
       projectId,
       worktreeMode,
-      images: string[] = []
+      images: string[] = [],
+      referencedConversations: Array<{ conversation_id: string; excerpt?: string | null }> = []
     ) => {
       const stateSnapshot = get();
       if (
@@ -826,6 +936,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
           workspace_path: workspacePath ?? null,
           project_id: projectId ?? null,
           worktree_mode: effectiveMode ?? null,
+          referenced_conversations: referencedConversations,
         });
         set((state) => ({
           tasks: upsertTask(state.tasks, task),

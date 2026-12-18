@@ -43,6 +43,47 @@ observation is not a universal claim.
 
 ## Prioritized feature requests
 
-None currently scheduled. (Entry 12 and Co-op Terminal Phases 1–4 shipped in
-`v0.1.25`; live `btop` binary capture remains to be verified on a host with
-`btop` installed.)
+(Entry 12 and Co-op Terminal Phases 1–4 shipped in `v0.1.25`; live `btop` binary capture remains to be verified on a host with `btop` installed.)
+
+### Remove Bottom Terminal Drawer
+- **What:** Remove `TerminalDrawer.tsx` and its bottom drawer surface, along with `terminalOpen`, `setTerminalOpen`, and `toggleTerminal` in `src/stores/appStore.ts` and the `'drawer'` variant of `TerminalSurface` in `src/stores/terminalStore.ts`.
+- **Why:** The bottom drawer is redundant with the Aux Pane Terminal tab and clutters the chat view.
+- **Decision:** Consolidate all interactive terminals into the Aux Pane Terminal tab and remove the bottom drawer and its state (`App.tsx`, `Sidebar.tsx` expanded/collapsed buttons, `MainContent.tsx` header button, `CommandPalette.tsx`, `ArtifactPane.tsx` empty-tasks button and surface effect, `TerminalViewport.tsx`, and `tests/frontend/terminalDrawer.test.ts`).
+- **Done when:** `TerminalDrawer.tsx` and `terminalOpen` drawer state are removed, all terminal entry points target the Aux Pane Terminal tab, and frontend tests pass without drawer references.
+- **Target:** Unscheduled.
+
+### Wire All Terminal Entry Points to Open Aux Pane Terminal Directly
+- **What:** Route the top-right header terminal icon (`MainContent.tsx`), sidebar terminal buttons (`Sidebar.tsx` collapsed and expanded), Command Palette `toggle-terminal`, and `Ctrl+`` (`App.tsx`) to a shared action that opens the Aux Pane directly on the `'terminal'` tab (matching `onAgentOpenTerminal` in `conversationStore.ts`).
+- **Why:** Currently these entry points toggle the bottom drawer (`toggleTerminal`) instead of opening the Aux Pane Terminal tab like `open_terminal` does.
+- **Decision:** Share one store action that sets `activeSurface('artifact')`, `artifactPaneTab('terminal')`, and `artifactPaneOpen(true)` (toggling closed if the Aux Pane is already open on `'terminal'`, and auto-spawning a shell if the active conversation has no visible terminal yet).
+- **Done when:** Clicking any terminal button or pressing `Ctrl+`` opens the Aux Pane Terminal tab immediately with a usable shell, and toggles closed when already viewing the Terminal tab.
+- **Target:** Unscheduled.
+
+### Persist Aux Pane Terminal State Per Conversation
+- **What:** Scope Aux Pane open/close and active tab state (`artifactPaneOpen`, `artifactPaneTab`, and optionally `activeTerminalId`) per conversation in `src/stores/appStore.ts` instead of using global booleans.
+- **Why:** Today `artifactPaneOpen` and `artifactPaneTab` are global in `appStore.ts`, so switching chats shares pane visibility/tab state across unrelated conversations and loses a chat's open terminal view when you switch away or close the pane elsewhere.
+- **Decision:** Store per-conversation Aux Pane state keyed by `conversationId` (plus a fallback key when no conversation is active) while keeping PTYs and `TerminalViewportManager` xterm instances alive in the background across switches.
+- **Done when:** Switching away from a chat with an open Terminal tab and switching back restores its open Terminal tab (and active terminal selection) without collapsing or leaking into other chats.
+- **Target:** Unscheduled.
+
+### Isolate Composer Drafts Per Conversation
+- **What:** Scope `composerDraft` / `setComposerDraft` in `src/stores/appStore.ts` per conversation (`composerDrafts: Record<string, string>` keyed by `conversationId`, with a fallback key for new/unassigned chats) instead of a single global string.
+- **Why:** `MainContent.tsx` aliases `input` / `setInput` to the single global `composerDraft` in `appStore.ts`, so typing a draft in Chat A and switching to Chat B carries the unsent text into Chat B.
+- **Decision:** Keep draft state in `appStore.ts` (rather than `MainContent` local state) so `TerminalViewport.tsx` `draft_writeback` continues to work against the active conversation, and clear a conversation's draft when sent or when the conversation is deleted.
+- **Done when:** Unsent composer text is isolated per conversation, survives switching back and forth between chats, and `draft_writeback` still writes only to the active conversation's draft.
+- **Target:** Unscheduled.
+
+### Replace the iframe-based Aux Pane Browser with a native embedded browser (WebKit child webview)
+- **What:** Replace the non-working `<iframe>` `BrowserView` (`src/components/ArtifactPane.tsx`) with a real embedded browser backend behind a `BrowserBackend` trait, implemented per `docs/BROWSER_ENGINE_PLAN.md`: Tauri v2 native child webview (WKWebView / WebView2 / WebKitGTK) with zero binary overhead, wired fully into internal plumbing — `BrowserManager` (Rust), per-conversation `browserStore.ts`, in-process MCP server exposing `mcp__browser__*` tools (navigate, snapshot, click, fill, screenshot, console logs), `open_browser` agent tool, and `/browser` subagent routing to drive the embedded browser. Servo is explicitly deferred as a future pluggable backend (`--features servo-browser`).
+- **Why:** The iframe browser is blocked by the app CSP, remote X-Frame-Options/frame-ancestors, and cross-origin policy, so it cannot render most sites and cannot be controlled by the agent at all. A native child webview bypasses frame restrictions, adds no binary weight (wry/tauri already in Cargo.lock), and gives the agent and MCP tools a real browser surface.
+- **Environment:** Assessed on macOS aarch64, Supergravity `v0.1.28`, Tauri 2.12.7 + wry 0.57.3 (Cargo.lock). Servo crate feasibility (v0.9.0, MPL-2.0, aarch64-apple-darwin) verified via web search; full comparison in `docs/BROWSER_ENGINE_PLAN.md`.
+- **Decision:** Implement the Tauri v2 child-webview backend now per the phased plan (~14–18 eng days, 4 phases: BrowserManager + store; MCP surface; agent/`/browser` wiring; UI with back/forward/reload/open-external). Keep the backend behind a trait so Servo can be swapped in later. Ship with this release so it can be verified on macOS and Windows.
+- **Done when:** The Aux Pane Browser renders real sites (e.g. github.com) natively; `open_browser` agent tool and `mcp__browser__*` MCP tools drive the embedded browser; per-conversation browser state persists across chat switches; verified on macOS aarch64 and Windows.
+- **Target:** This release (v0.1.29), then Mac + Windows verification.
+
+### Scheduled Tasks Audit & Wiring to Skills and Chat
+- **What:** Audit and close the gaps in scheduled tasks across `src/agent/mod.rs`, `src/config/mod.rs`, `src/components/Sidebar.tsx`, and `resources/builtin-skills/automation/SKILL.md`.
+- **Why:** Currently `schedule` in `src/agent/mod.rs` is create-only (no `list`, `update`, `enable`/`disable`, `delete`, or `run_now` actions) and is gated behind narrow trigger keywords (`"schedule"`, `"scheduled"`, `"timer"`); `Sidebar.tsx` only supports add and delete (no "Run now", toggle, or link to last run); `ScheduledTaskConfig` lacks skill/model/last-run fields; and `automation/SKILL.md` still documents legacy `sidecar.json` (`"builtin": "schedule"`) instead of `config.workspace.scheduled_tasks`.
+- **Decision:** Align `automation/SKILL.md` with the native scheduler, extend the `schedule` tool with `list`/`update`/`delete`/`run_now` actions and broader trigger keywords, add optional skill/model/last-run metadata to `ScheduledTaskConfig`, and add "Run now", enable/disable, and last-run navigation to the Sidebar UI.
+- **Done when:** Agents can list, manage, and trigger scheduled tasks from chat; users can run or toggle tasks from the Sidebar and jump to their last run; and `automation/SKILL.md` matches the native implementation.
+- **Target:** Unscheduled.

@@ -7,15 +7,16 @@ description: >-
 
 # Internal agent tools
 
-This manifest covers the 34 static tools defined by
+This manifest covers the 36 static tools defined by
 `build_tool_definitions` in `src/agent/mod.rs`. Parameters preserve the exact
 schema casing. `[]` marks fields on each array item; a dot marks fields of a
 nested object. Required status applies to the object containing that field.
 
-## Always available (20)
+## Always available (21)
 
 | Tool | Required parameters | Optional parameters | Available when |
 | --- | --- | --- | --- |
+| `read_conversation_history` | `conversation_id` | `offset`, `limit` | `always` |
 | `read_file` | `Path` | `MaxChars`, `StartLine`, `EndLine`, `ByteOffset` | `always` |
 | `search_files` | `directory`, `pattern` | `MaxResults`, `file_pattern` | `always` |
 | `search_web` | `query` | `domain` | `always` |
@@ -37,7 +38,7 @@ nested object. Required status applies to the object containing that field.
 | `search_skills` | `Query` | `Limit` | `always` |
 | `search_mcp_tools` | `Query` | `Server`, `Limit` | `always` |
 
-## Available only when `enable_write` is true (14)
+## Available only when `enable_write` is true (15)
 
 | Tool | Required parameters | Optional parameters | Available when |
 | --- | --- | --- | --- |
@@ -48,6 +49,7 @@ nested object. Required status applies to the object containing that field.
 | `write_terminal` | — | `TerminalId`, `Data`, `Keys`, `ExpectBuffer`, `WaitForChangeMs`, `IncludeScreen`, `MaxChars`, `SinceFingerprint`, `IncludeRowNumbers` | `enable_write` |
 | `terminal_selection_writeback` | `Replacement`, `Mode` | `TerminalId` | `enable_write` |
 | `open_terminal` | — | `Command`, `Cwd`, `TerminalId` | `enable_write` |
+| `open_browser` | `Url` | `PageId`, `NewTab` | `enable_write` |
 | `invoke_subagent` | `TypeName`, `Role`, `Prompt` | `Model`, `Workspace` | `enable_write` |
 | `define_subagent` | `Name`, `Description`, `SystemPrompt` | `EnableWriteTools`, `EnableMCPTools` | `enable_write` |
 | `send_message` | `Recipient`, `Message` | — | `enable_write` |
@@ -72,7 +74,7 @@ result was complete.
 
 `mcp__<server>__<tool>` entries are added dynamically only when `enable_mcp` is
 true. Their names and parameter schemas come from the configured MCP servers,
-so they are not part of the 34 static tools above. When more than 12 MCP tools
+so they are not part of the 36 static tools above. When more than 12 MCP tools
 are connected, only the top request-matched and recently activated MCP tools
 (capped at 15 active schemas in LRU order) are attached per turn; call
 `search_mcp_tools` to discover and activate additional tools on demand.

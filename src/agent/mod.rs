@@ -168,6 +168,26 @@ fn is_terminal_observation_tool(name: &str) -> bool {
     )
 }
 
+fn is_browser_observation_tool(name: &str) -> bool {
+    name == "mcp__browser__take_snapshot"
+}
+
+fn summarize_masked_browser_observation(tool_name: &str, content: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(content) {
+        let res = v.get("result").unwrap_or(&v);
+        let url = res.get("url").and_then(|s| s.as_str()).unwrap_or("");
+        let gen = res.get("generation").and_then(|n| n.as_u64()).unwrap_or(0);
+        return format!(
+            "[older browser snapshot masked: tool={tool_name}, url={url}, gen={gen}, {} chars omitted]",
+            content.len()
+        );
+    }
+    format!(
+        "[older browser snapshot masked: tool={tool_name}, {} chars omitted]",
+        content.len()
+    )
+}
+
 fn summarize_masked_terminal_observation(tool_name: &str, content: &str) -> String {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(content) {
         let mut parts = Vec::new();
@@ -315,9 +335,11 @@ fn masked_contents_for_llm<'a>(
 ) -> Vec<std::borrow::Cow<'a, str>> {
     let read_paths = collect_read_file_paths(messages);
     let mut keep_terminal_indices = std::collections::HashSet::new();
+    let mut keep_browser_indices = std::collections::HashSet::new();
     let mut keep_skill_indices = std::collections::HashSet::new();
     let mut skill_labels: HashMap<usize, String> = HashMap::new();
     let mut seen_terminal = 0usize;
+    let mut seen_browser = 0usize;
     let mut seen_skills = 0usize;
 
     for (idx, m) in messages.iter().enumerate().rev() {
@@ -329,6 +351,11 @@ fn masked_contents_for_llm<'a>(
             if seen_terminal < keep_recent {
                 keep_terminal_indices.insert(idx);
                 seen_terminal += 1;
+            }
+        } else if tool_name.is_some_and(is_browser_observation_tool) {
+            if seen_browser < 1 {
+                keep_browser_indices.insert(idx);
+                seen_browser += 1;
             }
         } else if tool_name == Some("read_file") {
             let path_hint = m
@@ -358,6 +385,21 @@ fn masked_contents_for_llm<'a>(
                     .filter(|n| is_terminal_observation_tool(n))
                 {
                     return std::borrow::Cow::Owned(summarize_masked_terminal_observation(
+                        tool_name,
+                        &m.content,
+                    ));
+                }
+            }
+            if m.role == "tool"
+                && !keep_browser_indices.contains(&idx)
+                && m.content.len() > TERMINAL_OBSERVATION_MASK_MIN_CHARS
+            {
+                if let Some(tool_name) = m
+                    .tool_name
+                    .as_deref()
+                    .filter(|n| is_browser_observation_tool(n))
+                {
+                    return std::borrow::Cow::Owned(summarize_masked_browser_observation(
                         tool_name,
                         &m.content,
                     ));
@@ -560,6 +602,16 @@ pub struct Conversation {
     /// read-only background context so it never masquerades as a user directive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compacted_summary: Option<String>,
+    /// IDs of conversations quoted/referenced by this conversation.
+    #[serde(default)]
+    pub referenced_conversation_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConversationReference {
+    pub conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -605,6 +657,8 @@ pub struct StartAgentTaskRequest {
     pub project_id: Option<String>,
     #[serde(default)]
     pub worktree_mode: Option<crate::config::WorktreeMode>,
+    #[serde(default)]
+    pub referenced_conversations: Vec<ConversationReference>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -621,6 +675,8 @@ pub struct SendMessageRequest {
     pub project_id: Option<String>,
     #[serde(default)]
     pub worktree_mode: Option<crate::config::WorktreeMode>,
+    #[serde(default)]
+    pub referenced_conversations: Vec<ConversationReference>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -724,6 +780,7 @@ struct AgentEngineInner {
     mcp_client: Arc<MCPClientManager>,
     skill_manager: Arc<SkillManager>,
     terminal_manager: Arc<TerminalManager>,
+    browser_manager: Arc<crate::browser::BrowserManager>,
     app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
 }
 
@@ -734,6 +791,25 @@ impl AgentEngine {
         mcp_client: Arc<MCPClientManager>,
         skill_manager: Arc<SkillManager>,
         terminal_manager: Arc<TerminalManager>,
+    ) -> Result<Arc<Self>> {
+        Self::new_with_browser(
+            config,
+            llm_providers,
+            mcp_client,
+            skill_manager,
+            terminal_manager,
+            crate::browser::BrowserManager::new_wry(),
+        )
+        .await
+    }
+
+    pub async fn new_with_browser(
+        config: Arc<ConfigManager>,
+        llm_providers: Arc<LLMProviderManager>,
+        mcp_client: Arc<MCPClientManager>,
+        skill_manager: Arc<SkillManager>,
+        terminal_manager: Arc<TerminalManager>,
+        browser_manager: Arc<crate::browser::BrowserManager>,
     ) -> Result<Arc<Self>> {
         let mut default_defs = HashMap::new();
         default_defs.insert(
@@ -760,8 +836,8 @@ impl AgentEngine {
             "browser".to_string(),
             SubagentDefinition {
                 name: "browser".to_string(),
-                description: "Web/browser research subagent with web search and MCP tools".to_string(),
-                system_prompt: "You are a browser/web research subagent. Use search_web and available browser MCP tools to gather information.".to_string(),
+                description: "Web/browser research and UI testing subagent using Supergravity's embedded Aux Pane browser (mcp__browser__*) and web search".to_string(),
+                system_prompt: "You are a browser/web research and UI testing subagent. Prefer Supergravity's built-in embedded Aux Pane browser tools (search_mcp_tools with Server=\"browser\" -> mcp__browser__navigate_page, mcp__browser__take_snapshot, mcp__browser__click, mcp__browser__fill, mcp__browser__take_screenshot, mcp__browser__get_console_logs) for rendering pages, localhost dev servers, console checks, and UI interaction. Use search_web/fetch_url for fast text-only lookups. Only use external chrome-devtools MCP tools if the user explicitly asks for Chrome extensions or external Chrome profiles.".to_string(),
                 enable_write_tools: false,
                 enable_mcp_tools: true,
             },
@@ -788,6 +864,7 @@ impl AgentEngine {
             mcp_client,
             skill_manager,
             terminal_manager,
+            browser_manager,
             app_handle: Arc::new(RwLock::new(None)),
         };
 
@@ -830,6 +907,13 @@ impl AgentEngine {
                     }
                     if let Some(wt_mode) = &request.worktree_mode {
                         c.worktree_mode = Some(wt_mode.clone());
+                    }
+                    for r in &request.referenced_conversations {
+                        if !r.conversation_id.trim().is_empty()
+                            && !c.referenced_conversation_ids.contains(&r.conversation_id)
+                        {
+                            c.referenced_conversation_ids.push(r.conversation_id.clone());
+                        }
                     }
                     let is_compact_request =
                         AgentEngineInner::parse_compact_command(&request.prompt).is_some();
@@ -907,6 +991,12 @@ impl AgentEngine {
                 background_tasks: Vec::new(),
                 acceptance_criteria: Vec::new(),
                 compacted_summary: None,
+                referenced_conversation_ids: request
+                    .referenced_conversations
+                    .iter()
+                    .map(|r| r.conversation_id.clone())
+                    .filter(|id| !id.trim().is_empty())
+                    .collect(),
             };
             self.inner.ensure_project_worktrees(&mut conversation).await;
             let conv_id = conversation.id.clone();
@@ -947,6 +1037,7 @@ impl AgentEngine {
         let system_prompt = request.system_prompt;
         let provider_id = request.provider_id;
         let model = request.model;
+        let referenced_conversations = request.referenced_conversations;
 
         let task_id_for_map = task_id.clone();
         let handles_map = self.inner.task_handles.clone();
@@ -956,7 +1047,17 @@ impl AgentEngine {
             let tokens_cleanup = inner.task_cancel_tokens.clone();
             let timeout_cleanup = inner.task_approval_timed_out.clone();
             let _ = inner
-                .run_agent_loop(task_id, prompt, system_prompt, provider_id, model, true, true, false)
+                .run_agent_loop(
+                    task_id,
+                    prompt,
+                    system_prompt,
+                    provider_id,
+                    model,
+                    true,
+                    true,
+                    false,
+                    referenced_conversations,
+                )
                 .await;
             handles_cleanup.write().await.remove(&task_id_cleanup);
             tokens_cleanup.write().await.remove(&task_id_cleanup);
@@ -1238,6 +1339,7 @@ impl AgentEngine {
             background_tasks: Vec::new(),
             acceptance_criteria: Vec::new(),
             compacted_summary: None,
+            referenced_conversation_ids: Vec::new(),
         };
 
         self.inner.ensure_project_worktrees(&mut conversation).await;
@@ -1251,6 +1353,29 @@ impl AgentEngine {
         self.inner.emit_conversation(&conversation).await;
 
         Ok(conversation)
+    }
+
+    pub async fn rename_conversation(
+        &self,
+        conversation_id: &str,
+        title: &str,
+    ) -> Result<Conversation> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Conversation title cannot be empty");
+        }
+        let updated = {
+            let mut convs = self.inner.conversations.write().await;
+            let Some(c) = convs.get_mut(conversation_id) else {
+                anyhow::bail!("Conversation not found: {}", conversation_id);
+            };
+            c.title = trimmed.to_string();
+            c.updated_at = Utc::now();
+            c.clone()
+        };
+        let _ = self.inner.persist_conversation(&updated).await;
+        self.inner.emit_conversation(&updated).await;
+        Ok(updated)
     }
 
     pub async fn move_conversation_to_project(
@@ -1301,6 +1426,7 @@ impl AgentEngine {
                 workspace_path: request.workspace_path,
                 project_id: request.project_id,
                 worktree_mode: request.worktree_mode,
+                referenced_conversations: request.referenced_conversations,
             })
             .await?;
 
@@ -1502,6 +1628,7 @@ impl AgentEngine {
                                     workspace_path: None,
                                     project_id: proj_id,
                                     worktree_mode: None,
+                                    referenced_conversations: Vec::new(),
                                 })
                                 .await
                             {
@@ -1578,6 +1705,7 @@ fn spawn_delayed_agent_task(
                 workspace_path: None,
                 project_id,
                 worktree_mode: None,
+                referenced_conversations: Vec::new(),
             })
             .await
         {
@@ -2437,6 +2565,19 @@ impl AgentEngineInner {
     ) -> Vec<ToolDefinition> {
         let mut tools = vec![
             Self::tool_def(
+                "read_conversation_history",
+                "Read paginated text-only user/assistant turns from another conversation by conversation_id. Images and raw tool outputs are stripped.",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "conversation_id": { "type": "string", "description": "ID of the conversation to read" },
+                        "offset": { "type": "integer", "description": "0-based turn offset (default 0)" },
+                        "limit": { "type": "integer", "description": "Maximum number of turns to return (default 20, max 50)" }
+                    },
+                    "required": ["conversation_id"]
+                }),
+            ),
+            Self::tool_def(
                 "read_file",
                 "Read the contents of a file on disk. Supports optional StartLine, EndLine, and ByteOffset. Without a line range, output is capped at MaxChars (default 16000, max 50000) with a truncation marker.",
                 serde_json::json!({
@@ -2893,6 +3034,19 @@ impl AgentEngineInner {
                     }),
                 ),
                 Self::tool_def(
+                    "open_browser",
+                    "Open a URL in Supergravity's embedded Aux Pane Browser (native webview) and activate browser inspection/interaction MCP tools (take_snapshot, click, fill, take_screenshot, get_console_logs).",
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "Url": { "type": "string", "description": "URL to open (http://, https://, or localhost)." },
+                            "PageId": { "type": "string", "description": "Optional existing browser pageId to reuse." },
+                            "NewTab": { "type": "boolean", "description": "Open in a new browser tab instead of reusing the active tab." }
+                        },
+                        "required": ["Url"]
+                    }),
+                ),
+                Self::tool_def(
                     "invoke_subagent",
                     "Launch a child subagent (e.g. self, research, browser, or custom) with its own isolated context.",
                     serde_json::json!({
@@ -3339,7 +3493,7 @@ impl AgentEngineInner {
         descendants
     }
 
-    async fn resolve_approval_target(&self, conversation_id: &str) -> (String, Option<String>) {
+    async fn root_conversation_id(&self, conversation_id: &str) -> String {
         let parents = self.conversation_parents.read().await;
         let mut current = conversation_id.to_string();
         let mut visited = HashSet::new();
@@ -3354,7 +3508,11 @@ impl AgentEngineInner {
                 break;
             }
         }
-        drop(parents);
+        current
+    }
+
+    async fn resolve_approval_target(&self, conversation_id: &str) -> (String, Option<String>) {
+        let current = self.root_conversation_id(conversation_id).await;
 
         if current == conversation_id {
             return (current, None);
@@ -3554,6 +3712,140 @@ impl AgentEngineInner {
         outcome
     }
 
+    const REFERENCED_CONVERSATION_MAX_TURNS: usize = 6;
+    const REFERENCED_CONVERSATION_MAX_CHARS: usize = 3000;
+
+    fn truncate_chars_with_ellipsis(text: &str, max_chars: usize) -> String {
+        if text.chars().count() <= max_chars {
+            return text.to_string();
+        }
+        let mut out: String = text.chars().take(max_chars).collect();
+        out.push_str("...");
+        out
+    }
+
+    fn text_only_turns(conv: &Conversation) -> Vec<(&str, &str)> {
+        conv.archived_messages
+            .iter()
+            .chain(conv.messages.iter())
+            .filter(|m| {
+                (m.role == "user" || m.role == "assistant")
+                    && m.tool_calls.is_none()
+                    && !m.content.trim().is_empty()
+            })
+            .map(|m| (m.role.as_str(), m.content.trim()))
+            .collect()
+    }
+
+    fn build_referenced_conversation_digest(
+        conv: &Conversation,
+        excerpt: Option<&str>,
+    ) -> String {
+        let mut body = String::new();
+        if let Some(summary) = conv
+            .compacted_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body.push_str("Summary:\n");
+            body.push_str(summary);
+            body.push_str("\n\n");
+        }
+        if let Some(excerpt) = excerpt.map(str::trim).filter(|s| !s.is_empty()) {
+            body.push_str("Selected excerpt:\n");
+            body.push_str(excerpt);
+            body.push_str("\n\n");
+        }
+
+        let turns = Self::text_only_turns(conv);
+        if !turns.is_empty() {
+            let start = turns.len().saturating_sub(Self::REFERENCED_CONVERSATION_MAX_TURNS);
+            body.push_str("Recent turns (text-only):\n");
+            for (role, content) in &turns[start..] {
+                let label = if *role == "user" { "User" } else { "Assistant" };
+                body.push_str(&format!("{label}: {content}\n"));
+            }
+        } else if body.is_empty() {
+            body.push_str("(No text turns yet.)\n");
+        }
+
+        let capped_body =
+            Self::truncate_chars_with_ellipsis(body.trim_end(), Self::REFERENCED_CONVERSATION_MAX_CHARS);
+        format!(
+            "<referenced_conversation id=\"{}\" title=\"{}\">\n{}\n</referenced_conversation>",
+            conv.id, conv.title, capped_body
+        )
+    }
+
+    async fn build_referenced_conversations_block(
+        &self,
+        refs: &[ConversationReference],
+    ) -> Option<String> {
+        if refs.is_empty() {
+            return None;
+        }
+        let convs = self.conversations.read().await;
+        let mut digests = Vec::new();
+        let mut seen = HashSet::new();
+        for r in refs {
+            let cid = r.conversation_id.trim();
+            if cid.is_empty() || !seen.insert(cid.to_string()) {
+                continue;
+            }
+            if let Some(conv) = convs.get(cid) {
+                digests.push(Self::build_referenced_conversation_digest(
+                    conv,
+                    r.excerpt.as_deref(),
+                ));
+            }
+        }
+        if digests.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "Referenced conversation context (read-only background; use read_conversation_history for earlier turns):\n\n{}",
+                digests.join("\n\n")
+            ))
+        }
+    }
+
+    async fn read_conversation_history_text(
+        &self,
+        conversation_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> String {
+        let clamped_limit = limit.clamp(1, 50);
+        let convs = self.conversations.read().await;
+        let Some(conv) = convs.get(conversation_id) else {
+            return format!("Error: Conversation not found: {}", conversation_id);
+        };
+        let turns = Self::text_only_turns(conv);
+        let total = turns.len();
+        if offset >= total {
+            return format!(
+                "Conversation \"{}\" ({}) has {} text-only turns; offset {} is at or past the end.",
+                conv.title, conv.id, total, offset
+            );
+        }
+        let end = (offset + clamped_limit).min(total);
+        let mut out = format!(
+            "Conversation \"{}\" ({}) — turns {}..{} of {} (text-only, images/tool outputs stripped):\n",
+            conv.title, conv.id, offset, end, total
+        );
+        for (idx, (role, content)) in turns[offset..end].iter().enumerate() {
+            let label = if *role == "user" { "User" } else { "Assistant" };
+            let line = format!("[{}] {}: {}\n", offset + idx, label, content);
+            if out.chars().count() + line.chars().count() > 16_000 {
+                out.push_str("...[truncated at 16000 chars; request a smaller limit]");
+                break;
+            }
+            out.push_str(&line);
+        }
+        out
+    }
+
     async fn run_agent_loop(
         &self,
         task_id: String,
@@ -3564,6 +3856,7 @@ impl AgentEngineInner {
         enable_write: bool,
         enable_mcp: bool,
         append_user_msg: bool,
+        referenced_conversations: Vec<ConversationReference>,
     ) -> Result<String> {
         let conversation_id = {
             let mut tasks = self.tasks.write().await;
@@ -3988,6 +4281,28 @@ impl AgentEngineInner {
                 );
             }
 
+            if let Some(ref_block) = self
+                .build_referenced_conversations_block(&referenced_conversations)
+                .await
+            {
+                let insert_pos = llm_messages
+                    .iter()
+                    .rposition(|m| matches!(m.role, MessageRole::User))
+                    .unwrap_or_else(|| 1.min(llm_messages.len()));
+                llm_messages.insert(
+                    insert_pos,
+                    ChatMessage {
+                        role: MessageRole::User,
+                        content: ref_block,
+                        images: vec![],
+                        reasoning_content: None,
+                        name: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                    },
+                );
+            }
+
             let request_images: Vec<String> = llm_messages
                 .iter()
                 .flat_map(|m| m.images.clone())
@@ -4361,6 +4676,7 @@ impl AgentEngineInner {
                 }
                 if tc.function.name == "search_mcp_tools"
                     || tc.function.name == "open_terminal"
+                    || tc.function.name == "open_browser"
                     || is_terminal_pack_tool(&tc.function.name)
                     || is_orchestration_pack_tool(&tc.function.name)
                 {
@@ -4582,6 +4898,26 @@ impl AgentEngineInner {
             return blocked_reason;
         }
         let result = match name {
+            "read_conversation_history" => {
+                let cid = args
+                    .get("conversation_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if cid.is_empty() {
+                    "Error: Missing required 'conversation_id' argument for read_conversation_history.".to_string()
+                } else {
+                    let offset = args
+                        .get("offset")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+                    let limit = args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(20) as usize;
+                    self.read_conversation_history_text(cid, offset, limit).await
+                }
+            }
             "read_file" => {
                 let path = args.get("Path").or_else(|| args.get("path")).and_then(|v| v.as_str()).unwrap_or("");
                 if path.trim().is_empty() {
@@ -5200,6 +5536,92 @@ impl AgentEngineInner {
                         terminal.id, terminal.shell
                     ),
                 }
+            }
+            "open_browser" => {
+                let raw_url = args
+                    .get("Url")
+                    .or_else(|| args.get("url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if raw_url.is_empty() {
+                    return "Missing required parameter: Url".to_string();
+                }
+                let page_id = args
+                    .get("PageId")
+                    .or_else(|| args.get("pageId"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let new_tab = args
+                    .get("NewTab")
+                    .or_else(|| args.get("newTab"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let target_conv = self.root_conversation_id(conversation_id).await;
+                let session_res = if new_tab {
+                    self.browser_manager
+                        .open_session(raw_url, Some(&target_conv), None, None, true)
+                        .await
+                } else if let Some(pid) = page_id {
+                    match self
+                        .browser_manager
+                        .resolve_or_latest_session(Some(&target_conv), Some(pid))
+                        .await
+                    {
+                        Ok(existing) => self.browser_manager.navigate(&existing.id, raw_url).await,
+                        Err(e) => Err(e),
+                    }
+                } else if let Ok(existing) = self
+                    .browser_manager
+                    .resolve_or_latest_session(Some(&target_conv), None)
+                    .await
+                {
+                    self.browser_manager.navigate(&existing.id, raw_url).await
+                } else {
+                    self.browser_manager
+                        .open_session(raw_url, Some(&target_conv), None, None, true)
+                        .await
+                };
+
+                let session = match session_res {
+                    Ok(s) => s,
+                    Err(e) => return format!("Failed to open browser: {e}"),
+                };
+
+                if let Some(app_handle) = self.app_handle.read().await.clone() {
+                    let _ = app_handle.emit(
+                        "agent-open-browser",
+                        serde_json::json!({
+                            "conversation_id": target_conv,
+                            "session": session,
+                        }),
+                    );
+                }
+
+                let browser_hot_tools: Vec<String> = [
+                    "mcp__browser__take_snapshot",
+                    "mcp__browser__take_screenshot",
+                    "mcp__browser__get_console_logs",
+                    "mcp__browser__click",
+                    "mcp__browser__fill",
+                    "mcp__browser__navigate_page",
+                ]
+                .into_iter()
+                .map(ToString::to_string)
+                .collect();
+                let _ = self
+                    .touch_active_mcp_tools(conversation_id, &browser_hot_tools)
+                    .await;
+
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "page_id": session.id,
+                    "url": session.url,
+                    "status": "opened_in_aux_pane",
+                    "activated_tools": browser_hot_tools,
+                }))
+                .unwrap_or_default()
             }
             "ask_question" => {
                 let question_id = Uuid::new_v4().to_string();
@@ -6090,13 +6512,17 @@ impl AgentEngineInner {
                     .await;
                 let rest = &other["mcp__".len()..];
                 if let Some((server_id, tool_name)) = rest.split_once("__") {
+                    let target_conv = self.root_conversation_id(conversation_id).await;
                     match self
                         .mcp_client
-                        .call_tool(MCPToolCallRequest {
-                            server_id: server_id.to_string(),
-                            tool_name: tool_name.to_string(),
-                            arguments: args.clone(),
-                        })
+                        .call_tool_with_context(
+                            MCPToolCallRequest {
+                                server_id: server_id.to_string(),
+                                tool_name: tool_name.to_string(),
+                                arguments: args.clone(),
+                            },
+                            Some(&target_conv),
+                        )
                         .await
                     {
                         Ok(resp) => serde_json::to_string_pretty(&resp).unwrap_or_default(),
@@ -6463,6 +6889,7 @@ impl AgentEngineInner {
             background_tasks: Vec::new(),
             acceptance_criteria: Vec::new(),
             compacted_summary: None,
+            referenced_conversation_ids: Vec::new(),
         };
         self.conversations.write().await.insert(conv_id.clone(), conv);
         self.conversation_parents
@@ -6508,6 +6935,7 @@ impl AgentEngineInner {
             def.enable_write_tools,
             def.enable_mcp_tools,
             true,
+            Vec::new(),
         ))
         .await;
 
@@ -6563,6 +6991,7 @@ impl AgentEngineInner {
             true,
             true,
             true,
+            Vec::new(),
         ))
         .await;
         self.task_cancel_tokens.write().await.remove(&task_id);
@@ -7698,6 +8127,7 @@ mod tests {
             background_tasks: Vec::new(),
             acceptance_criteria: Vec::new(),
             compacted_summary: None,
+            referenced_conversation_ids: Vec::new(),
         };
 
         // The prompt must name every tool the model actually receives, so the
@@ -7812,6 +8242,7 @@ mod tests {
             background_tasks: Vec::new(),
             acceptance_criteria: Vec::new(),
             compacted_summary: None,
+            referenced_conversation_ids: Vec::new(),
         };
 
         let prompt = engine
@@ -7958,6 +8389,7 @@ mod tests {
             background_tasks: vec![],
             acceptance_criteria: vec![],
             compacted_summary: None,
+            referenced_conversation_ids: Vec::new(),
         };
 
         // 30 messages * ~500 chars / 3 ≈ 5000 tokens; with effective_ctx = 2000 (80% = 1600), must compact
@@ -8137,6 +8569,7 @@ mod tests {
             background_tasks: vec![],
             acceptance_criteria: vec![],
             compacted_summary: None,
+            referenced_conversation_ids: Vec::new(),
         };
 
         let compacted = engine
@@ -8304,6 +8737,7 @@ mod tests {
             background_tasks: vec![],
             acceptance_criteria: vec![],
             compacted_summary: None,
+            referenced_conversation_ids: Vec::new(),
         };
 
         let compacted = engine
@@ -8715,6 +9149,7 @@ mod tests {
                     background_tasks: vec![],
                     acceptance_criteria: vec![],
                     compacted_summary: None,
+                    referenced_conversation_ids: Vec::new(),
                 },
             );
 
@@ -8884,6 +9319,7 @@ mod tests {
                 workspace_path: None,
                 project_id: None,
                 worktree_mode: None,
+                referenced_conversations: Vec::new(),
             })
             .await
             .unwrap_err();
@@ -10029,6 +10465,7 @@ mod tests {
             background_tasks: vec![],
             acceptance_criteria: vec![],
             compacted_summary: None,
+            referenced_conversation_ids: Vec::new(),
         };
 
         // Plain prompt with no open terminal -> neither pack active.
@@ -10130,12 +10567,379 @@ mod tests {
             background_tasks: vec![],
             acceptance_criteria: vec![],
             compacted_summary: None,
+            referenced_conversation_ids: Vec::new(),
         };
 
         let prompt = engine.inner.build_system_prompt(&conv, None).await;
         assert!(prompt.contains("Shell & Environment:"));
         assert!(prompt.contains("run_shell_command executes via"));
         assert!(prompt.contains("Interactive terminals (open_terminal / write_terminal):"));
+    }
+
+    #[tokio::test]
+    async fn rename_conversation_persists_trimmed_title_and_rejects_blank() {
+        let _lock = TEST_ENV_LOCK.lock().await;
+        let temp = tempfile::TempDir::new().unwrap();
+        let (_restore, _home) = isolate_home(&temp).await;
+        let config_path = temp.path().join("config.toml");
+        let config = crate::config::ConfigManager::new_with_path(&config_path)
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone())
+            .await
+            .unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone())
+            .await
+            .unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone())
+            .await
+            .unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals)
+            .await
+            .unwrap();
+
+        let conv = engine
+            .create_conversation(Some("Initial Title".to_string()), None, None)
+            .await
+            .unwrap();
+
+        let renamed = engine
+            .rename_conversation(&conv.id, "  Renamed Title  ")
+            .await
+            .unwrap();
+        assert_eq!(renamed.title, "Renamed Title");
+        assert_eq!(
+            engine.get_conversation(&conv.id).await.unwrap().title,
+            "Renamed Title"
+        );
+
+        let err = engine
+            .rename_conversation(&conv.id, "   \t\n  ")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("empty"));
+        assert_eq!(
+            engine.get_conversation(&conv.id).await.unwrap().title,
+            "Renamed Title"
+        );
+    }
+
+    #[tokio::test]
+    async fn referenced_conversation_digest_caps_length_strips_images_and_tools_and_ignores_missing_ids() {
+        let _lock = TEST_ENV_LOCK.lock().await;
+        let temp = tempfile::TempDir::new().unwrap();
+        let (_restore, _home) = isolate_home(&temp).await;
+        let config_path = temp.path().join("config.toml");
+        let config = crate::config::ConfigManager::new_with_path(&config_path)
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone())
+            .await
+            .unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone())
+            .await
+            .unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone())
+            .await
+            .unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals)
+            .await
+            .unwrap();
+
+        let now = chrono::Utc::now();
+        let long_text = "x".repeat(2500);
+        let source = Conversation {
+            id: "ref-src-1".to_string(),
+            title: "Source Chat".to_string(),
+            messages: vec![
+                ConversationMessage {
+                    id: "m1".to_string(),
+                    role: "user".to_string(),
+                    content: "Question with image".to_string(),
+                    images: vec!["data:image/png;base64,SECRET_IMAGE_PAYLOAD".to_string()],
+                    reasoning_content: None,
+                    created_at: now,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    tool_name: None,
+                },
+                ConversationMessage {
+                    id: "m2".to_string(),
+                    role: "assistant".to_string(),
+                    content: "Calling tool".to_string(),
+                    images: vec![],
+                    reasoning_content: None,
+                    created_at: now,
+                    tool_calls: Some(vec![serde_json::json!({"id": "tc1"})]),
+                    tool_call_id: None,
+                    tool_name: None,
+                },
+                ConversationMessage {
+                    id: "m3".to_string(),
+                    role: "tool".to_string(),
+                    content: "SECRET_TOOL_OUTPUT".to_string(),
+                    images: vec![],
+                    reasoning_content: None,
+                    created_at: now,
+                    tool_calls: None,
+                    tool_call_id: Some("tc1".to_string()),
+                    tool_name: Some("read_file".to_string()),
+                },
+                ConversationMessage {
+                    id: "m4".to_string(),
+                    role: "assistant".to_string(),
+                    content: long_text.clone(),
+                    images: vec![],
+                    reasoning_content: None,
+                    created_at: now,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    tool_name: None,
+                },
+                ConversationMessage {
+                    id: "m5".to_string(),
+                    role: "user".to_string(),
+                    content: long_text,
+                    images: vec![],
+                    reasoning_content: None,
+                    created_at: now,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    tool_name: None,
+                },
+            ],
+            archived_messages: vec![],
+            created_at: now,
+            updated_at: now,
+            system_prompt: None,
+            provider_id: None,
+            model: None,
+            workspace_path: None,
+            project_id: None,
+            worktree_mode: None,
+            worktree_paths: vec![],
+            files_changed: vec![],
+            subagents: vec![],
+            background_tasks: vec![],
+            acceptance_criteria: vec![],
+            compacted_summary: Some("Compact summary of prior work.".to_string()),
+            referenced_conversation_ids: vec![],
+        };
+        engine
+            .inner
+            .conversations
+            .write()
+            .await
+            .insert(source.id.clone(), source);
+
+        let block = engine
+            .inner
+            .build_referenced_conversations_block(&[
+                ConversationReference {
+                    conversation_id: "ref-src-1".to_string(),
+                    excerpt: None,
+                },
+                ConversationReference {
+                    conversation_id: "deleted-missing-id".to_string(),
+                    excerpt: None,
+                },
+            ])
+            .await
+            .expect("valid reference produces digest block");
+
+        assert!(block.contains("<referenced_conversation id=\"ref-src-1\" title=\"Source Chat\">"));
+        assert!(block.contains("Summary:\nCompact summary of prior work."));
+        assert!(!block.contains("SECRET_IMAGE_PAYLOAD"));
+        assert!(!block.contains("SECRET_TOOL_OUTPUT"));
+        assert!(!block.contains("deleted-missing-id"));
+        assert!(block.contains("..."));
+        assert!(block.chars().count() < 3400);
+
+        // Missing-only references omit silently with None.
+        assert!(engine
+            .inner
+            .build_referenced_conversations_block(&[ConversationReference {
+                conversation_id: "missing-only".to_string(),
+                excerpt: None,
+            }])
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn read_conversation_history_paginates_and_handles_missing_id() {
+        let _lock = TEST_ENV_LOCK.lock().await;
+        let temp = tempfile::TempDir::new().unwrap();
+        let (_restore, _home) = isolate_home(&temp).await;
+        let config_path = temp.path().join("config.toml");
+        let config = crate::config::ConfigManager::new_with_path(&config_path)
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone())
+            .await
+            .unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone())
+            .await
+            .unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone())
+            .await
+            .unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals)
+            .await
+            .unwrap();
+
+        let now = chrono::Utc::now();
+        let conv = Conversation {
+            id: "hist-1".to_string(),
+            title: "History Chat".to_string(),
+            messages: (0..5)
+                .map(|i| ConversationMessage {
+                    id: format!("m{i}"),
+                    role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
+                    content: format!("Turn {i}"),
+                    images: vec!["data:image/png;base64,STRIP_ME".to_string()],
+                    reasoning_content: None,
+                    created_at: now,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    tool_name: None,
+                })
+                .collect(),
+            archived_messages: vec![],
+            created_at: now,
+            updated_at: now,
+            system_prompt: None,
+            provider_id: None,
+            model: None,
+            workspace_path: None,
+            project_id: None,
+            worktree_mode: None,
+            worktree_paths: vec![],
+            files_changed: vec![],
+            subagents: vec![],
+            background_tasks: vec![],
+            acceptance_criteria: vec![],
+            compacted_summary: None,
+            referenced_conversation_ids: vec![],
+        };
+        engine
+            .inner
+            .conversations
+            .write()
+            .await
+            .insert(conv.id.clone(), conv);
+
+        let page = engine
+            .inner
+            .read_conversation_history_text("hist-1", 1, 2)
+            .await;
+        assert!(page.contains("turns 1..3 of 5"));
+        assert!(page.contains("[1] Assistant: Turn 1"));
+        assert!(page.contains("[2] User: Turn 2"));
+        assert!(!page.contains("Turn 0"));
+        assert!(!page.contains("STRIP_ME"));
+
+        let missing = engine
+            .inner
+            .read_conversation_history_text("does-not-exist", 0, 10)
+            .await;
+        assert!(missing.contains("Conversation not found: does-not-exist"));
+    }
+
+    #[test]
+    fn conversation_and_requests_deserialize_without_new_reference_fields() {
+        let now = chrono::Utc::now().to_rfc3339();
+        let old_conv_json = serde_json::json!({
+            "id": "c1",
+            "title": "Legacy",
+            "messages": [],
+            "created_at": now,
+            "updated_at": now
+        });
+        let conv: Conversation = serde_json::from_value(old_conv_json).unwrap();
+        assert!(conv.referenced_conversation_ids.is_empty());
+
+        let old_send_json = serde_json::json!({
+            "conversation_id": "c1",
+            "content": "hello",
+            "provider_id": null,
+            "model": null,
+            "workspace_path": null
+        });
+        let send_req: SendMessageRequest = serde_json::from_value(old_send_json).unwrap();
+        assert!(send_req.referenced_conversations.is_empty());
+
+        let old_start_json = serde_json::json!({
+            "conversation_id": null,
+            "prompt": "hello",
+            "system_prompt": null,
+            "provider_id": null,
+            "model": null,
+            "workspace_path": null
+        });
+        let start_req: StartAgentTaskRequest = serde_json::from_value(old_start_json).unwrap();
+        assert!(start_req.referenced_conversations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn browser_mcp_server_discovered_via_search_mcp_tools_and_open_browser_gated() {
+        let _lock = TEST_ENV_LOCK.lock().await;
+        let temp = tempfile::TempDir::new().unwrap();
+        let (_restore, _home) = isolate_home(&temp).await;
+        let config_path = temp.path().join("config.toml");
+        let config = crate::config::ConfigManager::new_with_path(&config_path)
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone())
+            .await
+            .unwrap();
+        let browser_mgr = crate::browser::BrowserManager::new_wry();
+        mcp.register_in_process_server(crate::browser::mcp::BrowserMcpServer::new(
+            browser_mgr.clone(),
+        ))
+        .await;
+        let skills = crate::skills::SkillManager::new(config.clone())
+            .await
+            .unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone())
+            .await
+            .unwrap();
+        let engine = AgentEngine::new_with_browser(
+            config,
+            llm,
+            mcp.clone(),
+            skills,
+            terminals,
+            browser_mgr,
+        )
+        .await
+        .unwrap();
+
+        let write_defs = engine.inner.build_tool_definitions(true, false).await;
+        assert!(write_defs.iter().any(|t| t.function.name == "open_browser"));
+        let ro_defs = engine.inner.build_tool_definitions(false, false).await;
+        assert!(!ro_defs.iter().any(|t| t.function.name == "open_browser"));
+
+        let browser_sub = engine.inner.subagent_defs.read().await.get("browser").cloned().unwrap();
+        assert!(!browser_sub.enable_write_tools);
+        assert!(browser_sub.enable_mcp_tools);
+        assert!(browser_sub.system_prompt.contains("mcp__browser__"));
+
+        let all_tools = mcp.list_tools(None).await;
+        let ranked = AgentEngineInner::rank_mcp_tools(&all_tools, "screenshot dom console", Some("browser"), 5);
+        assert!(!ranked.is_empty());
     }
 }
 

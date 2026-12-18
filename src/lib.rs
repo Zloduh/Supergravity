@@ -1,6 +1,7 @@
 //! Supergravity Library Crate
 
 pub mod agent;
+pub mod browser;
 pub mod commands;
 pub mod config;
 pub mod fs;
@@ -19,5 +20,6 @@ pub struct AppState {
     pub agent_engine: Arc<agent::AgentEngine>,
     pub skill_manager: Arc<skills::SkillManager>,
     pub terminal_manager: Arc<terminal::TerminalManager>,
+    pub browser_manager: Arc<browser::BrowserManager>,
     pub fs_watcher: Arc<fs::FileWatcher>,
 }

@@ -81,6 +81,12 @@ export interface Conversation {
   subagents?: SubagentInfo[];
   background_tasks?: BgTaskSummary[];
   compacted_summary?: string | null;
+  referenced_conversation_ids?: string[];
+}
+
+export interface ConversationReference {
+  conversation_id: string;
+  excerpt?: string | null;
 }
 
 export interface StartAgentTaskRequest {
@@ -94,6 +100,7 @@ export interface StartAgentTaskRequest {
   workspace_path?: string | null;
   project_id?: string | null;
   worktree_mode?: WorktreeMode | null;
+  referenced_conversations?: ConversationReference[];
 }
 
 export interface SendMessageRequest {
@@ -106,6 +113,7 @@ export interface SendMessageRequest {
   workspace_path?: string | null;
   project_id?: string | null;
   worktree_mode?: WorktreeMode | null;
+  referenced_conversations?: ConversationReference[];
 }
 
 export interface ArtifactInfo {
