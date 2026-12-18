@@ -24,6 +24,9 @@ fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
                 || (octets[0] == 100 && octets[1] == 100 && octets[2] == 100 && octets[3] == 200)
         }
         IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_cloud_metadata_ip(IpAddr::V4(mapped));
+            }
             let segs = v6.segments();
             // AWS EC2 IPv6 IMDS: fd00:ec2::254
             segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
@@ -105,6 +108,41 @@ pub(super) fn validate_fetch_url(raw_url: &str) -> FetchUrlPolicy {
         }
         if is_private_or_loopback_ip(ip) {
             return FetchUrlPolicy::RequiresApproval;
+        }
+    }
+    FetchUrlPolicy::Allowed
+}
+
+pub(super) async fn validate_fetch_url_with_dns(raw_url: &str) -> FetchUrlPolicy {
+    let base = validate_fetch_url(raw_url);
+    if !matches!(base, FetchUrlPolicy::Allowed) {
+        return base;
+    }
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return base;
+    };
+    let Some(host) = parsed.host_str() else {
+        return base;
+    };
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let lookup_target = (host, port);
+    if let Ok(Ok(addrs)) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host(lookup_target),
+    )
+    .await
+    {
+        for addr in addrs {
+            if is_cloud_metadata_ip(addr.ip()) {
+                return FetchUrlPolicy::Blocked(format!(
+                    "cloud metadata IP '{}' (resolved from '{}') is blocked",
+                    addr.ip(),
+                    host
+                ));
+            }
+            if is_private_or_loopback_ip(addr.ip()) {
+                return FetchUrlPolicy::RequiresApproval;
+            }
         }
     }
     FetchUrlPolicy::Allowed
@@ -211,7 +249,7 @@ impl AgentEngineInner {
 
     pub(super) async fn execute_fetch_url(&self, url: &str, max_chars: usize) -> String {
         const MAX_FETCH_BODY_BYTES: usize = 2 * 1024 * 1024;
-        let initial_policy = validate_fetch_url(url);
+        let initial_policy = validate_fetch_url_with_dns(url).await;
         if let FetchUrlPolicy::Blocked(reason) = &initial_policy {
             return format!("Fetch blocked: {}", reason);
         }
@@ -231,12 +269,15 @@ impl AgentEngineInner {
             }
         });
 
-        let client = reqwest::Client::builder()
+        let client = match reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .redirect(redirect_policy)
             .user_agent("Supergravity/0.1")
             .build()
-            .unwrap_or_default();
+        {
+            Ok(c) => c,
+            Err(e) => return format!("Fetch failed: could not build HTTP client: {}", e),
+        };
 
         match client.get(url).send().await {
             Ok(mut resp) => {
@@ -302,5 +343,26 @@ impl AgentEngineInner {
             }
             Err(e) => format!("Fetch error: {}", e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_fetch_url_blocks_ipv4_mapped_ipv6_metadata() {
+        assert!(matches!(
+            validate_fetch_url("http://[::ffff:169.254.169.254]/latest/meta-data/"),
+            FetchUrlPolicy::Blocked(_)
+        ));
+        assert!(matches!(
+            validate_fetch_url("http://[fd00:ec2::254]/latest/meta-data/"),
+            FetchUrlPolicy::Blocked(_)
+        ));
+        assert!(matches!(
+            validate_fetch_url("http://[::ffff:127.0.0.1]:8080/"),
+            FetchUrlPolicy::RequiresApproval
+        ));
     }
 }

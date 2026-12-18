@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { MainContent } from './components/MainContent';
-import { TerminalDrawer } from './components/TerminalDrawer';
 import { TerminalViewportManager } from './components/TerminalViewport';
 import { CommandPalette } from './components/CommandPalette';
 import { ArtifactPane } from './components/ArtifactPane';
@@ -13,6 +12,7 @@ import {
   useConversationStore,
 } from './stores/conversationStore';
 import { useTerminalStore } from './stores/terminalStore';
+import { toggleAuxTerminal } from './stores/terminalActions';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { safeListen } from './utils/tauri';
 import { buildApprovalShortcuts } from './utils/approvalShortcuts';
@@ -21,18 +21,15 @@ function App() {
   const [initialized, setInitialized] = useState(false);
   const {
     sidebarOpen,
-    terminalOpen,
     commandPaletteOpen,
     theme,
     config,
     settingsOpen,
     activeWorkspace,
     setSidebarOpen,
-    setTerminalOpen,
     setCommandPaletteOpen,
     setSettingsOpen,
     toggleSidebar,
-    toggleTerminal,
     toggleCommandPalette,
     toggleArtifactPane,
     fetchConfig,
@@ -79,7 +76,7 @@ function App() {
       key: '`',
       mod: true,
       allowInInput: true,
-      handler: () => toggleTerminal(),
+      handler: () => toggleAuxTerminal(),
     },
     {
       key: ',',
@@ -170,7 +167,7 @@ function App() {
       if (payload === 'command-palette') {
         setCommandPaletteOpen(true);
       } else if (payload === 'toggle-terminal') {
-        setTerminalOpen(!useAppStore.getState().terminalOpen);
+        toggleAuxTerminal();
       }
     });
     const configUpdatedUnlistenPromise = safeListen<void>('config-updated', () => {
@@ -205,7 +202,6 @@ function App() {
     fetchSkills,
     fetchMCPServers,
     setCommandPaletteOpen,
-    setTerminalOpen,
   ]);
 
   if (!initialized) {
@@ -235,7 +231,6 @@ function App() {
           <MainContent />
           <ArtifactPane />
         </div>
-        <TerminalDrawer isOpen={terminalOpen} onClose={() => setTerminalOpen(false)} />
       </div>
       <CommandPalette isOpen={commandPaletteOpen} onClose={() => setCommandPaletteOpen(false)} />
       <SettingsModal />

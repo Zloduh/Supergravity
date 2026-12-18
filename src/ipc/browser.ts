@@ -88,16 +88,6 @@ export async function browserGetConsoleLogs(
   });
 }
 
-export async function browserTakeScreenshot(
-  sessionId: string,
-  filePath?: string | null
-): Promise<string> {
-  return safeInvoke<string>('browser_take_screenshot', {
-    session_id: sessionId,
-    file_path: filePath ?? null,
-  });
-}
-
 export async function browserPopOut(url: string): Promise<void> {
   return safeInvoke<void>('browser_pop_out', { url });
 }

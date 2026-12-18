@@ -184,13 +184,19 @@ pub struct ReadFileRangeResponse {
     pub end_line: u32,
 }
 
+const MAX_READ_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
 pub async fn read_file(request: ReadFileRequest) -> Result<ReadFileResponse> {
     let path = Path::new(&request.path);
+    let size = tokio::fs::metadata(path).await?.len();
+    if size > MAX_READ_FILE_BYTES {
+        anyhow::bail!(
+            "File too large to read into memory ({} bytes; limit is {} bytes)",
+            size,
+            MAX_READ_FILE_BYTES
+        );
+    }
     let bytes = tokio::fs::read(path).await?;
-    let size = tokio::fs::metadata(path)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(bytes.len() as u64);
 
     if is_binary_bytes(&bytes) {
         use base64::Engine;
@@ -619,7 +625,7 @@ fn should_ignore(name: &str, ignore_patterns: &[String]) -> bool {
             return true;
         }
         // Simple glob matching
-        if pattern.contains('*') && glob_match(pattern, name) {
+        if (pattern.contains('*') || pattern.contains('?')) && glob_match(pattern, name) {
             return true;
         }
     }
@@ -669,8 +675,11 @@ fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<()> {
         let source_path = entry.path();
         let dest_path = destination.join(entry.file_name());
 
-        let metadata = entry.metadata()?;
-        if metadata.is_dir() {
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
             copy_dir_recursive(&source_path, &dest_path)?;
         } else {
             std::fs::copy(&source_path, &dest_path)?;
@@ -1073,5 +1082,32 @@ mod tests {
             .filter_map(|e| e.ok())
             .collect();
         assert_eq!(entries.len(), 1, "no sibling temp files should remain");
+    }
+
+    #[test]
+    fn should_ignore_supports_question_mark_globs() {
+        let patterns = vec!["temp?.log".to_string()];
+        assert!(should_ignore("temp1.log", &patterns));
+        assert!(!should_ignore("temp12.log", &patterns));
+    }
+
+    #[tokio::test]
+    async fn copy_dir_recursive_skips_symlink_cycles() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "ok").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&src, src.join("loop")).unwrap();
+
+        copy_path(CopyPathRequest {
+            source: src.to_string_lossy().to_string(),
+            destination: dest.to_string_lossy().to_string(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "ok");
+        assert!(!dest.join("loop").exists());
     }
 }

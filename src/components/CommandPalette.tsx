@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { useAppStore } from '../stores/appStore';
 import { useConversationStore } from '../stores/conversationStore';
+import { toggleAuxTerminal } from '../stores/terminalActions';
 import * as fsIpc from '../ipc/fs';
 import * as windowIpc from '../ipc/window';
 import { isTauri } from '../utils/tauri';
@@ -185,7 +186,6 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
     setProjectModalOpen,
     setArtifactPaneOpen,
     setActiveArtifact,
-    toggleTerminal,
     toggleSidebar,
     toggleArtifactPane,
     setTheme,
@@ -259,7 +259,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
         setProjectModalOpen(true, null);
         break;
       case 'toggle-terminal':
-        toggleTerminal();
+        toggleAuxTerminal();
         break;
       case 'toggle-artifacts':
         toggleArtifactPane();

@@ -381,20 +381,18 @@ impl AgentEngineInner {
                                 .iter()
                                 .any(|wt| path_is_within_scope(w, wt))
                     });
-                    project
-                        .as_ref()
-                        .map(|project| {
-                            project
-                                .folders
+                    let project_in_scope = project.as_ref().is_some_and(|project| {
+                        project
+                            .folders
+                            .iter()
+                            .any(|folder| path_is_within_scope(w, &folder.path))
+                            || project
+                                .settings
+                                .allowed_paths
                                 .iter()
-                                .any(|folder| path_is_within_scope(w, &folder.path))
-                                || project
-                                    .settings
-                                    .allowed_paths
-                                    .iter()
-                                    .any(|allowed_path| path_is_within_scope(w, allowed_path))
-                        })
-                        .unwrap_or(conv_in_scope)
+                                .any(|allowed_path| path_is_within_scope(w, allowed_path))
+                    });
+                    conv_in_scope || project_in_scope
                 }
                 None => false,
             };

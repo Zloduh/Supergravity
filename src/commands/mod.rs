@@ -434,6 +434,25 @@ pub mod agent {
     }
 
     #[tauri::command(rename_all = "snake_case")]
+    pub async fn run_scheduled_task(
+        state: State<'_, AppState>,
+        task_id: String,
+    ) -> Result<String, String> {
+        let cfg = state.config.get().await;
+        let task = cfg
+            .workspace
+            .scheduled_tasks
+            .into_iter()
+            .find(|t| t.id == task_id)
+            .ok_or_else(|| format!("Scheduled task '{}' not found", task_id))?;
+        state
+            .agent_engine
+            .execute_scheduled_task(&task, "[Scheduled Task Manual Run]")
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
     pub async fn cancel_conversation_tasks(
         state: State<'_, AppState>,
         conversation_id: String,

@@ -18,7 +18,15 @@ export { formatTerminalStatus, getTerminalExitCode, isTerminalAlive };
 
 const MAX_OUTPUT_CHARS = 500_000;
 
-export type TerminalSurface = 'drawer' | 'artifact';
+export type TerminalSurface = 'artifact';
+
+const UNASSIGNED_TERMINAL_OWNER = '__default__';
+
+export function terminalOwnerKey(conversationId?: string | null): string {
+  return conversationId && conversationId.trim().length > 0
+    ? conversationId
+    : UNASSIGNED_TERMINAL_OWNER;
+}
 
 export interface ActiveTerminalHighlight extends TerminalHighlightEvent {
   expires_at: number;
@@ -27,6 +35,7 @@ export interface ActiveTerminalHighlight extends TerminalHighlightEvent {
 interface TerminalState {
   terminals: Terminal[];
   activeTerminalId: string | null;
+  activeTerminalByConversation: Record<string, string>;
   activeSurface: TerminalSurface | null;
   terminalOwners: Map<string, string>;
   terminalSelections: Map<string, string>;
@@ -59,7 +68,7 @@ interface TerminalState {
     rows: number
   ) => Promise<TerminalResizeResult | null>;
   killTerminal: (terminalId: string) => Promise<void>;
-  selectTerminal: (terminalId: string | null) => void;
+  selectTerminal: (terminalId: string | null, conversationId?: string | null) => void;
   syncUiFocusedTerminal: (
     terminalId: string | null,
     conversationId?: string | null
@@ -231,6 +240,7 @@ function notifyClearSubscribers(terminalId: string) {
 export const useTerminalStore = create<TerminalState>((set, get) => ({
   terminals: [],
   activeTerminalId: null,
+  activeTerminalByConversation: {},
   activeSurface: null,
   terminalOwners: new Map(),
   terminalSelections: new Map(),
@@ -388,10 +398,48 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
             terminalIds.has(terminalId)
           )
         );
+        const output = new Map(
+          [...state.output].filter(([terminalId]) => terminalIds.has(terminalId))
+        );
+        const outputTruncated = new Set(
+          [...state.outputTruncated].filter((terminalId) => terminalIds.has(terminalId))
+        );
+        const agentInputHud = new Map(
+          [...state.agentInputHud].filter(([terminalId]) => terminalIds.has(terminalId))
+        );
+        const terminalHighlights = new Map(
+          [...state.terminalHighlights].filter(([terminalId]) => terminalIds.has(terminalId))
+        );
+        const watchingTerminals = new Set(
+          [...state.watchingTerminals].filter((terminalId) => terminalIds.has(terminalId))
+        );
+        for (const [terminalId, timer] of hudExpiryTimers) {
+          if (!terminalIds.has(terminalId)) {
+            clearTimeout(timer);
+            hudExpiryTimers.delete(terminalId);
+          }
+        }
+        for (const [terminalId, timer] of highlightExpiryTimers) {
+          if (!terminalIds.has(terminalId)) {
+            clearTimeout(timer);
+            highlightExpiryTimers.delete(terminalId);
+          }
+        }
+        for (const terminalId of pendingOutputChunks.keys()) {
+          if (!terminalIds.has(terminalId)) {
+            pendingOutputChunks.delete(terminalId);
+            pendingOutputChars.delete(terminalId);
+          }
+        }
         return {
           terminals,
           terminalOwners,
           terminalSelections,
+          output,
+          outputTruncated,
+          agentInputHud,
+          terminalHighlights,
+          watchingTerminals,
           activeTerminalId:
             state.activeTerminalId && terminalIds.has(state.activeTerminalId)
               ? state.activeTerminalId
@@ -677,10 +725,26 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     });
   },
 
-  selectTerminal: (terminalId) => {
-    if (get().activeTerminalId !== terminalId) {
-      set({ activeTerminalId: terminalId });
-    }
+  selectTerminal: (terminalId, conversationId) => {
+    set((state) => {
+      const ownerKey =
+        conversationId !== undefined
+          ? terminalOwnerKey(conversationId)
+          : terminalOwnerKey(terminalId ? state.terminalOwners.get(terminalId) : null);
+      const nextByConv = { ...state.activeTerminalByConversation };
+      if (terminalId) {
+        nextByConv[ownerKey] = terminalId;
+      } else {
+        delete nextByConv[ownerKey];
+      }
+      if (state.activeTerminalId === terminalId && state.activeTerminalByConversation[ownerKey] === nextByConv[ownerKey]) {
+        return state;
+      }
+      return {
+        activeTerminalId: terminalId,
+        activeTerminalByConversation: nextByConv,
+      };
+    });
   },
 
   syncUiFocusedTerminal: async (terminalId, conversationId) => {
@@ -769,9 +833,16 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       }
       const nextClosed = new Set(state.closedTerminalIds);
       nextClosed.delete(terminal.id);
+      const nextByConv = activate
+        ? {
+            ...state.activeTerminalByConversation,
+            [terminalOwnerKey(conversationId ?? nextOwners.get(terminal.id))]: terminal.id,
+          }
+        : state.activeTerminalByConversation;
       return {
         terminals: nextTerminals,
         activeTerminalId: activate ? terminal.id : state.activeTerminalId,
+        activeTerminalByConversation: nextByConv,
         output: nextOutput,
         terminalOwners: nextOwners,
         closedTerminalIds: nextClosed,

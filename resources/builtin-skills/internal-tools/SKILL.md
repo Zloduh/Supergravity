@@ -54,7 +54,7 @@ nested object. Required status applies to the object containing that field.
 | `define_subagent` | `Name`, `Description`, `SystemPrompt` | `EnableWriteTools`, `EnableMCPTools` | `enable_write` |
 | `send_message` | `Recipient`, `Message` | — | `enable_write` |
 | `manage_subagents` | `Action` | `ConversationIds` | `enable_write` |
-| `schedule` | `Prompt` | `DurationSeconds`, `CronExpression`, `IsDaemon` | `enable_write` |
+| `schedule` | — | `Action`, `TaskId`, `Name`, `Prompt`, `DurationSeconds`, `CronExpression`, `Enabled`, `Skill`, `Model`, `IsDaemon` | `enable_write` |
 | `swarm` | `action` | `name`, `brief`, `workspace`, `title` | `enable_write` |
 | `manage_acceptance_criteria` | `action` | `id`, `description`, `completed` | `enable_write` |
 

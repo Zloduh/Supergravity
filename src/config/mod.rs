@@ -380,10 +380,14 @@ pub struct ScheduledTaskConfig {
     pub duration_seconds: Option<u64>,
     pub project_id: Option<String>,
     pub conversation_id: Option<String>,
+    pub skill: Option<String>,
+    pub model: Option<String>,
     pub enabled: bool,
     pub created_at: String,
     pub fired_at: Option<String>,
     pub expired_at: Option<String>,
+    pub last_run_at: Option<String>,
+    pub last_run_conversation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

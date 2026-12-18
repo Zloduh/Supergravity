@@ -6,6 +6,22 @@ permanent records after publication.
 
 ## Pending release
 
+### Embedded browser toolbar overflow fix (next patch)
+- **What:** Fixed `BrowserViewport.tsx` and `ArtifactPane.tsx` so the native child webview no longer overlaps or hides the browser navigation toolbar/address bar. Removed `animate-fade-in` (`translateY`) from `BrowserViewport`'s root, added `flex-shrink-0` to the tab strip/toolbar/banners/console, sequenced `setBounds` before `setVisible(true)`, deferred initial `openSession` visibility until post-tab-strip bounds are measured, synced bounds on layout/scroll changes, and disabled pane-level scroll overflow on the `browser` and `terminal` tabs.
+- **Evidence:** `npm test` (113 passed, including `tests/frontend/browserViewport.test.ts`); `npm run build` clean.
+
+### Aux Pane terminal consolidation & per-conversation UI state (next release)
+- **What:** Removed `TerminalDrawer.tsx` and all `'drawer'` surface state; routed all terminal entry points (`MainContent.tsx` header button, `Sidebar.tsx` buttons, `CommandPalette.tsx`, `ArtifactPane.tsx`, and `Ctrl+``) through `toggleAuxTerminal()` in `src/stores/terminalActions.ts` to open/toggle the Aux Pane Terminal tab directly (auto-spawning a shell when empty). Scoped Aux Pane open/tab state (`auxPaneByConversation`), active terminal selection (`activeTerminalByConversation`), and composer drafts (`composerDrafts`) per conversation in `appStore.ts` / `terminalStore.ts` / `conversationStore.ts`.
+- **Evidence:** `npm test` (113 passed, including `tests/frontend/terminalDrawer.test.ts`); `npm run build` clean.
+
+### Scheduled tasks audit & wiring to skills and chat (next release)
+- **What:** Extended `ScheduledTaskConfig` with optional `skill`, `model`, `last_run_at`, and `last_run_conversation_id`; broadened `ORCHESTRATION_PACK_TRIGGERS` in `src/agent/mod.rs`; extended the `schedule` tool with `create`, `list`, `update`, `delete`, and `run_now` actions (plus `internal-tools/SKILL.md` manifest update); added `run_scheduled_task` Tauri command and Sidebar UI controls for Run now, Enable/Disable, and Last run navigation; aligned `resources/builtin-skills/automation/SKILL.md` with the native scheduler.
+- **Evidence:** `cargo test --test skills_seeding_tests`, `cargo test --lib agent`, `cargo test --lib config`, `npm test`, `npm run build`.
+
+### Active-turn image scoping & image error recovery (next release)
+- **What:** Scoped LLM image attachments in `src/agent/mod.rs` to the active user turn (`active_turn_image_start_index`) so stale historical images are not re-sent on every subsequent turn, and added `recover_if_image_error` to strip rejected image attachments from the active turn with a clear error note when a provider rejects an image so the conversation is not permanently poisoned.
+- **Evidence:** `cargo test --lib agent` unit tests (`active_turn_image_window_excludes_stale_images_from_prior_turns`, `image_request_error_detection_and_strip_unpoisons_active_turn`).
+
 ### Embedded native browser for the Aux Pane Browser tab (v0.1.29)
 - **What:** Replaced the non-working `<iframe>` `BrowserView` with a native
   child webview backend (`src/browser/`: `BrowserBackend` trait,

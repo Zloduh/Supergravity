@@ -230,18 +230,18 @@ describe('appStore', () => {
     env.setHandler('disconnect_server', () => ({ ...server, status: 'disconnected' }));
     env.setHandler('remove_server', () => null);
 
-    await useAppStore.getState().addMCPServer({
+    await useAppStore.getState().addServer({
       id: 'mcp-1',
       name: 'Filesystem',
       transport: { type: 'stdio', command: 'npx', args: [] },
       enabled: true,
       auto_start: false,
     });
-    const connected = await useAppStore.getState().connectMCPServer('mcp-1');
+    const connected = await useAppStore.getState().connectServer('mcp-1');
     assert.equal(connected?.status, 'connected');
-    const disconnected = await useAppStore.getState().disconnectMCPServer('mcp-1');
+    const disconnected = await useAppStore.getState().disconnectServer('mcp-1');
     assert.equal(disconnected?.status, 'disconnected');
-    assert.equal(await useAppStore.getState().removeMCPServer('mcp-1'), true);
+    assert.equal(await useAppStore.getState().removeServer('mcp-1'), true);
 
     const skill = {
       id: 'skill-1',
@@ -263,7 +263,7 @@ describe('appStore', () => {
     assert.equal((await useAppStore.getState().reloadSkills()).length, 1);
 
     env.setReject('connect_server', 'connection refused');
-    const failedConnect = await useAppStore.getState().connectMCPServer('mcp-1');
+    const failedConnect = await useAppStore.getState().connectServer('mcp-1');
     assert.equal(failedConnect, null);
     assert.match(useAppStore.getState().lastError || '', /connection refused/);
     useAppStore.getState().clearError();

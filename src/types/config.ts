@@ -159,10 +159,14 @@ export interface ScheduledTaskConfig {
   duration_seconds?: number | null;
   project_id?: string | null;
   conversation_id?: string | null;
+  skill?: string | null;
+  model?: string | null;
   enabled: boolean;
   created_at: string;
   fired_at?: string | null;
   expired_at?: string | null;
+  last_run_at?: string | null;
+  last_run_conversation_id?: string | null;
 }
 
 export interface WorkspaceConfig {

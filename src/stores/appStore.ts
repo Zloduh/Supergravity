@@ -89,15 +89,30 @@ function cloneDefaultConfig(): AppConfig {
 
 export type AuxTab = 'artifacts' | 'changes' | 'subagents' | 'tasks' | 'files' | 'terminal' | 'browser';
 
+const UNASSIGNED_CONVERSATION_KEY = '__default__';
+
+export function conversationContextKey(conversationId?: string | null): string {
+  return conversationId && conversationId.trim().length > 0
+    ? conversationId
+    : UNASSIGNED_CONVERSATION_KEY;
+}
+
+export interface AuxPaneState {
+  open: boolean;
+  tab: AuxTab;
+}
+
 interface AppState {
   sidebarOpen: boolean;
-  terminalOpen: boolean;
+  activeConversationKey: string;
   composerDraft: string;
+  composerDrafts: Record<string, string>;
   commandPaletteOpen: boolean;
   settingsOpen: boolean;
   settingsTab: 'providers' | 'mcp' | 'skills';
   artifactPaneOpen: boolean;
   artifactPaneTab: AuxTab;
+  auxPaneByConversation: Record<string, AuxPaneState>;
   activeArtifact: { title: string; content: string; path?: string; language?: string } | null;
   artifacts: ArtifactItem[];
   theme: ThemeMode;
@@ -121,13 +136,14 @@ interface AppState {
   editingProjectId: string | null;
 
   setSidebarOpen: (open: boolean) => void;
-  setTerminalOpen: (open: boolean) => void;
   setComposerDraft: (draft: string) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean, tab?: 'providers' | 'mcp' | 'skills') => void;
   setProjectModalOpen: (open: boolean, projectId?: string | null) => void;
   setArtifactPaneOpen: (open: boolean) => void;
   setArtifactPaneTab: (tab: AuxTab) => void;
+  syncConversationContext: (conversationId?: string | null) => void;
+  clearConversationContext: (conversationId?: string | null) => void;
   setActiveArtifact: (
     artifact: { title: string; content: string; path?: string; language?: string } | null
   ) => void;
@@ -135,7 +151,6 @@ interface AppState {
   setActiveWorkspace: (path: string) => void;
   setSelectedModel: (model: string) => void;
   toggleSidebar: () => void;
-  toggleTerminal: () => void;
   toggleCommandPalette: () => void;
   toggleArtifactPane: () => void;
 
@@ -171,14 +186,9 @@ interface AppState {
   fetchMCPServers: () => Promise<void>;
   reloadMCPServers: () => Promise<MCPServer[]>;
   addServer: (config: MCPServerConfig) => Promise<MCPServer | null>;
-  addMCPServer: (config: MCPServerConfig) => Promise<MCPServer | null>;
   removeServer: (id: string) => Promise<boolean>;
-  removeMCPServer: (id: string) => Promise<boolean>;
   connectServer: (id: string) => Promise<MCPServer | null>;
-  connectMCPServer: (id: string) => Promise<MCPServer | null>;
   disconnectServer: (id: string) => Promise<MCPServer | null>;
-  disconnectMCPServer: (id: string) => Promise<MCPServer | null>;
-  listMcpTools: (serverId?: string) => Promise<MCPTool[]>;
 
   fetchArtifacts: (conversationId: string) => Promise<void>;
 
@@ -237,13 +247,15 @@ export const useAppStore = create<AppState>((set, get) => {
 
   return {
     sidebarOpen: true,
-    terminalOpen: false,
+    activeConversationKey: UNASSIGNED_CONVERSATION_KEY,
     composerDraft: '',
+    composerDrafts: {},
     commandPaletteOpen: false,
     settingsOpen: false,
     settingsTab: 'providers',
     artifactPaneOpen: false,
     artifactPaneTab: 'artifacts' as AuxTab,
+    auxPaneByConversation: {},
     activeArtifact: null,
     artifacts: [],
     theme: 'dark',
@@ -267,21 +279,95 @@ export const useAppStore = create<AppState>((set, get) => {
     editingProjectId: null,
 
     setSidebarOpen: (open) => set({ sidebarOpen: open }),
-    setTerminalOpen: (open) => set({ terminalOpen: open }),
-    setComposerDraft: (draft) => set({ composerDraft: draft }),
+    setComposerDraft: (draft) =>
+      set((state) => ({
+        composerDraft: draft,
+        composerDrafts: {
+          ...state.composerDrafts,
+          [state.activeConversationKey]: draft,
+        },
+      })),
     setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
     setSettingsOpen: (open, tab) =>
       set((s) => ({ settingsOpen: open, settingsTab: tab || s.settingsTab })),
     setProjectModalOpen: (open, projectId = null) =>
       set({ projectModalOpen: open, editingProjectId: open ? projectId ?? null : null }),
-    setArtifactPaneOpen: (open) => set({ artifactPaneOpen: open }),
-    setArtifactPaneTab: (tab) => set({ artifactPaneTab: tab }),
-    setActiveArtifact: (artifact) =>
+    setArtifactPaneOpen: (open) =>
       set((state) => ({
-        activeArtifact: artifact,
-        artifactPaneOpen: !!artifact,
-        artifactPaneTab: artifact ? 'artifacts' : state.artifactPaneTab,
+        artifactPaneOpen: open,
+        auxPaneByConversation: {
+          ...state.auxPaneByConversation,
+          [state.activeConversationKey]: {
+            open,
+            tab: state.artifactPaneTab,
+          },
+        },
       })),
+    setArtifactPaneTab: (tab) =>
+      set((state) => ({
+        artifactPaneTab: tab,
+        auxPaneByConversation: {
+          ...state.auxPaneByConversation,
+          [state.activeConversationKey]: {
+            open: state.artifactPaneOpen,
+            tab,
+          },
+        },
+      })),
+    setActiveArtifact: (artifact) =>
+      set((state) => {
+        const nextOpen = !!artifact;
+        const nextTab = artifact ? 'artifacts' : state.artifactPaneTab;
+        return {
+          activeArtifact: artifact,
+          artifactPaneOpen: nextOpen,
+          artifactPaneTab: nextTab,
+          auxPaneByConversation: {
+            ...state.auxPaneByConversation,
+            [state.activeConversationKey]: {
+              open: nextOpen,
+              tab: nextTab,
+            },
+          },
+        };
+      }),
+    syncConversationContext: (conversationId) =>
+      set((state) => {
+        const nextKey = conversationContextKey(conversationId);
+        if (nextKey === state.activeConversationKey) return state;
+        const savedAux = state.auxPaneByConversation[nextKey] ?? {
+          open: false,
+          tab: 'artifacts' as AuxTab,
+        };
+        return {
+          activeConversationKey: nextKey,
+          artifactPaneOpen: savedAux.open,
+          artifactPaneTab: savedAux.tab,
+          artifacts: [],
+          activeArtifact: null,
+          composerDraft: state.composerDrafts[nextKey] ?? '',
+        };
+      }),
+    clearConversationContext: (conversationId) =>
+      set((state) => {
+        const key = conversationContextKey(conversationId);
+        const nextDrafts = { ...state.composerDrafts };
+        delete nextDrafts[key];
+        const nextAux = { ...state.auxPaneByConversation };
+        delete nextAux[key];
+        const isCurrent = key === state.activeConversationKey;
+        return {
+          composerDrafts: nextDrafts,
+          auxPaneByConversation: nextAux,
+          ...(isCurrent
+            ? {
+                composerDraft: '',
+                artifactPaneOpen: false,
+                artifactPaneTab: 'artifacts' as AuxTab,
+              }
+            : {}),
+        };
+      }),
     setTheme: (theme) => {
       ensureSystemThemeListener();
       applyThemeToDocument(theme);
@@ -299,10 +385,22 @@ export const useAppStore = create<AppState>((set, get) => {
     },
     setSelectedModel: (model) => set({ selectedModel: model }),
     toggleSidebar: () => set((state) => ({ sidebarOpen: !state.sidebarOpen })),
-    toggleTerminal: () => set((state) => ({ terminalOpen: !state.terminalOpen })),
     toggleCommandPalette: () =>
       set((state) => ({ commandPaletteOpen: !state.commandPaletteOpen })),
-    toggleArtifactPane: () => set((state) => ({ artifactPaneOpen: !state.artifactPaneOpen })),
+    toggleArtifactPane: () =>
+      set((state) => {
+        const nextOpen = !state.artifactPaneOpen;
+        return {
+          artifactPaneOpen: nextOpen,
+          auxPaneByConversation: {
+            ...state.auxPaneByConversation,
+            [state.activeConversationKey]: {
+              open: nextOpen,
+              tab: state.artifactPaneTab,
+            },
+          },
+        };
+      }),
 
     clearError: () => set({ lastError: null }),
     clearActionStatus: () => set({ actionStatus: null }),
@@ -919,8 +1017,6 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    addMCPServer: async (config) => get().addServer(config),
-
     removeServer: async (id) => {
       set({ lastError: null });
       if (!isTauri()) {
@@ -940,8 +1036,6 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    removeMCPServer: async (id) => get().removeServer(id),
-
     connectServer: async (id) => {
       set({ lastError: null });
       if (!isTauri()) return null;
@@ -959,8 +1053,6 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     },
 
-    connectMCPServer: async (id) => get().connectServer(id),
-
     disconnectServer: async (id) => {
       set({ lastError: null });
       if (!isTauri()) return null;
@@ -974,18 +1066,6 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (err) {
         notifyAndSetError(err, 'Failed to disconnect MCP server');
         return null;
-      }
-    },
-
-    disconnectMCPServer: async (id) => get().disconnectServer(id),
-
-    listMcpTools: async (serverId) => {
-      if (!isTauri()) return [];
-      try {
-        return await mcpIpc.listTools(serverId ?? null);
-      } catch (err) {
-        notifyAndSetError(err, 'Failed to list MCP tools');
-        return [];
       }
     },
 
@@ -1079,7 +1159,6 @@ export const useAppStore = create<AppState>((set, get) => {
 
       const ok = await get().saveConfig({
         workspace: {
-          ...prevWs,
           projects: [newProj, ...existingProjects],
           active_project_id: newProj.id,
           default_path: firstPath || prevWs.default_path || null,
@@ -1127,7 +1206,6 @@ export const useAppStore = create<AppState>((set, get) => {
       });
       const ok = await get().saveConfig({
         workspace: {
-          ...prevWs,
           projects,
         },
       });
@@ -1146,7 +1224,6 @@ export const useAppStore = create<AppState>((set, get) => {
           : prevWs.active_project_id || null;
       const ok = await get().saveConfig({
         workspace: {
-          ...prevWs,
           projects: remaining,
           active_project_id: nextActiveId,
         },
@@ -1167,7 +1244,6 @@ export const useAppStore = create<AppState>((set, get) => {
       const firstFolder = proj?.folders?.[0]?.path;
       await get().saveConfig({
         workspace: {
-          ...prevWs,
           active_project_id: projectId,
           default_path: firstFolder || prevWs.default_path || null,
         },

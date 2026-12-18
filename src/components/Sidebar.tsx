@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useConversationStore } from '../stores/conversationStore';
 import { useAppStore } from '../stores/appStore';
+import { toggleAuxTerminal } from '../stores/terminalActions';
 import {
   MessageSquare,
   Plus,
@@ -24,9 +25,13 @@ import {
   AlertCircle,
   Pencil,
   MessageSquareQuote,
+  Play,
+  Power,
+  ExternalLink,
 } from 'lucide-react';
 import { cn } from '../utils/cn';
 import { isTauri, safeListen } from '../utils/tauri';
+import * as agentIpc from '../ipc/agent';
 import { scheduledTaskName, scheduledTaskStatus } from '../utils/scheduledTasks';
 
 interface SidebarProps {
@@ -52,12 +57,11 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
     fetchConfig,
     saveConfig,
     artifactPaneOpen,
-    terminalOpen,
+    artifactPaneTab,
     setSettingsOpen,
     setProjectModalOpen,
     setActiveProject,
     setCommandPaletteOpen,
-    toggleTerminal,
     toggleArtifactPane,
     providers,
     activeProviderId,
@@ -435,10 +439,10 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
           </button>
           <button
             type="button"
-            onClick={toggleTerminal}
+            onClick={toggleAuxTerminal}
             className={cn(
               'p-2 rounded-lg transition-colors animate-fade-in',
-              terminalOpen
+              artifactPaneOpen && artifactPaneTab === 'terminal'
                 ? 'bg-blue-600/20 text-blue-400'
                 : 'text-gray-400 hover:text-white hover:bg-gray-800/80'
             )}
@@ -809,7 +813,6 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
                         };
                         await saveConfig({
                           workspace: {
-                            ...config.workspace,
                             scheduled_tasks: [...scheduledTasks, nextTask],
                           },
                         });
@@ -853,22 +856,76 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
                       >
                         {scheduledTaskStatus(st)}
                       </div>
+                      {st.last_run_conversation_id && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void setActiveConversation(st.last_run_conversation_id!);
+                          }}
+                          className="mt-0.5 inline-flex items-center gap-1 text-[10px] text-blue-400 hover:text-blue-300"
+                          title={st.last_run_at ? `Last run: ${st.last_run_at}` : 'Open last run'}
+                        >
+                          <ExternalLink className="w-2.5 h-2.5" />
+                          <span>Last run</span>
+                        </button>
+                      )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await saveConfig({
-                          workspace: {
-                            ...config.workspace,
-                            scheduled_tasks: scheduledTasks.filter((x) => x.id !== st.id),
-                          },
-                        });
-                      }}
-                      className="p-1 text-gray-500 hover:text-red-400 rounded"
-                      aria-label={`Delete schedule ${st.name}`}
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
+                    <div className="flex items-center gap-0.5 flex-shrink-0">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (isTauri()) {
+                            const convId = await agentIpc.runScheduledTask(st.id).catch(() => null);
+                            await fetchConfig();
+                            if (convId) {
+                              await setActiveConversation(convId);
+                            }
+                          }
+                        }}
+                        className="p-1 text-gray-500 hover:text-emerald-400 rounded"
+                        aria-label={`Run schedule ${st.name} now`}
+                        title="Run now"
+                      >
+                        <Play className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await saveConfig({
+                            workspace: {
+                              scheduled_tasks: scheduledTasks.map((x) =>
+                                x.id === st.id ? { ...x, enabled: !x.enabled } : x
+                              ),
+                            },
+                          });
+                        }}
+                        className={cn(
+                          'p-1 rounded',
+                          st.enabled
+                            ? 'text-amber-400 hover:text-amber-300'
+                            : 'text-gray-500 hover:text-gray-300'
+                        )}
+                        aria-label={`${st.enabled ? 'Disable' : 'Enable'} schedule ${st.name}`}
+                        title={st.enabled ? 'Disable schedule' : 'Enable schedule'}
+                      >
+                        <Power className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await saveConfig({
+                            workspace: {
+                              scheduled_tasks: scheduledTasks.filter((x) => x.id !== st.id),
+                            },
+                          });
+                        }}
+                        className="p-1 text-gray-500 hover:text-red-400 rounded"
+                        aria-label={`Delete schedule ${st.name}`}
+                        title="Delete schedule"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
                   </div>
                 ))
               )}
@@ -914,10 +971,10 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
               </button>
               <button
                 type="button"
-                onClick={toggleTerminal}
+                onClick={toggleAuxTerminal}
                 className={cn(
                   'w-full flex items-center justify-between px-2.5 py-1.5 text-xs rounded-lg transition-colors',
-                  terminalOpen
+                  artifactPaneOpen && artifactPaneTab === 'terminal'
                     ? 'bg-gray-800 text-white'
                     : 'text-gray-400 hover:text-white hover:bg-gray-800/60'
                 )}

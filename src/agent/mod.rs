@@ -119,9 +119,10 @@ const TERMINAL_PACK_TRIGGERS: &[&str] = &[
 ];
 
 const ORCHESTRATION_PACK_TRIGGERS: &[&str] = &[
-    "cron", "delegate", "delegation", "multiagent", "periodic", "recurring", "remind", "reminder",
-    "schedule", "scheduled", "subagent", "subagents", "swarm", "teamwork", "timer", "timers",
-    "worker", "workers",
+    "automate", "automation", "automations", "cron", "daily", "delegate", "delegation", "every",
+    "hourly", "interval", "monthly", "multiagent", "periodic", "recurring", "remind", "reminder",
+    "repeat", "repeating", "schedule", "scheduled", "subagent", "subagents", "swarm", "teamwork",
+    "timer", "timers", "weekly", "worker", "workers",
 ];
 
 fn resolve_builtin_packs(conv: &Conversation, has_terminal: bool) -> BuiltinToolPacks {
@@ -1403,6 +1404,9 @@ impl AgentEngine {
             .lock()
             .await
             .remove(conversation_id);
+        if !AgentEngineInner::is_valid_conversation_id(conversation_id) {
+            return Err(anyhow::anyhow!("Invalid conversation_id '{}'", conversation_id));
+        }
         let dir = AgentEngineInner::brain_dir(conversation_id);
         if dir.exists() {
             let _ = tokio::fs::remove_dir_all(dir).await;
@@ -1494,6 +1498,9 @@ impl AgentEngine {
     }
 
     pub async fn list_artifacts(&self, conversation_id: &str) -> Result<Vec<ArtifactInfo>> {
+        if !AgentEngineInner::is_valid_conversation_id(conversation_id) {
+            return Err(anyhow::anyhow!("Invalid conversation_id '{}'", conversation_id));
+        }
         let dir = AgentEngineInner::brain_dir(conversation_id);
         let mut out = Vec::new();
         let mut seen_names = std::collections::HashSet::new();
@@ -1597,56 +1604,112 @@ impl AgentEngine {
                     if cron_matches(expr, &now) {
                         last_fired.insert(task.id.clone(), minute_key.clone());
                         let eng = engine.clone();
-                        let prompt = task.prompt.clone();
-                        let proj_id = task.project_id.clone();
-                        let origin_conv_id = task.conversation_id.clone();
+                        let task_clone = task.clone();
                         tokio::spawn(async move {
-                            // Link the scheduled run's conversation to its originating
-                            // conversation when one exists, so any approval prompts surface
-                            // where the user can answer them instead of timing out unseen.
-                            let reuse_conv_id = match origin_conv_id.as_deref() {
-                                Some(cid) if eng.inner.conversations.read().await.contains_key(cid) => {
-                                    let busy = eng.inner.tasks.read().await.values().any(|t| {
-                                        t.conversation_id == cid
-                                            && matches!(
-                                                t.status,
-                                                AgentTaskStatus::Pending | AgentTaskStatus::Running
-                                            )
-                                    });
-                                    if busy { None } else { Some(cid.to_string()) }
-                                }
-                                _ => None,
-                            };
-                            if let Ok(started) = eng
-                                .start_agent_task(StartAgentTaskRequest {
-                                    conversation_id: reuse_conv_id.clone(),
-                                    prompt: format!("[Scheduled Cron Task] {}", prompt),
-                                    images: vec![],
-                                    system_prompt: None,
-                                    provider_id: None,
-                                    model: None,
-                                    workspace_path: None,
-                                    project_id: proj_id,
-                                    worktree_mode: None,
-                                    referenced_conversations: Vec::new(),
-                                })
+                            if let Err(error) = eng
+                                .execute_scheduled_task(&task_clone, "[Scheduled Cron Task]")
                                 .await
                             {
-                                if reuse_conv_id.is_none() {
-                                    if let Some(origin) = origin_conv_id {
-                                        eng.inner
-                                            .conversation_parents
-                                            .write()
-                                            .await
-                                            .insert(started.conversation_id, origin);
-                                    }
-                                }
+                                tracing::error!(
+                                    task_id = %task_clone.id,
+                                    error = %error,
+                                    "Scheduled cron task failed to start"
+                                );
                             }
                         });
                     }
                 }
             }
         });
+    }
+
+    pub fn execute_scheduled_task<'a>(
+        &'a self,
+        task: &'a crate::config::ScheduledTaskConfig,
+        prefix: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
+        Box::pin(async move {
+            let reuse_conv_id = match task.conversation_id.as_deref() {
+                Some(cid) if self.inner.conversations.read().await.contains_key(cid) => {
+                    let busy = self.inner.tasks.read().await.values().any(|t| {
+                        t.conversation_id == cid
+                            && matches!(
+                                t.status,
+                                AgentTaskStatus::Pending | AgentTaskStatus::Running
+                            )
+                    });
+                    if busy { None } else { Some(cid.to_string()) }
+                }
+                _ => None,
+            };
+
+            let formatted_prompt = match task.skill.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(skill) => format!("/{} {} {}", skill, prefix, task.prompt),
+                None => format!("{} {}", prefix, task.prompt),
+            };
+
+            let started = self
+                .start_agent_task(StartAgentTaskRequest {
+                    conversation_id: reuse_conv_id.clone(),
+                    prompt: formatted_prompt,
+                    images: vec![],
+                    system_prompt: None,
+                    provider_id: None,
+                    model: task.model.clone().filter(|m| !m.trim().is_empty()),
+                    workspace_path: None,
+                    project_id: task.project_id.clone(),
+                    worktree_mode: None,
+                    referenced_conversations: Vec::new(),
+                })
+                .await?;
+
+            if reuse_conv_id.is_none() {
+                if let Some(origin) = task.conversation_id.clone() {
+                    self.inner
+                        .conversation_parents
+                        .write()
+                        .await
+                        .insert(started.conversation_id.clone(), origin);
+                }
+            }
+
+            let run_at = Utc::now().to_rfc3339();
+            let task_id = task.id.clone();
+            let conv_id = started.conversation_id.clone();
+            if let Err(error) = self
+                .inner
+                .config
+                .update(|config| {
+                    if let Some(entry) = config
+                        .workspace
+                        .scheduled_tasks
+                        .iter_mut()
+                        .find(|t| t.id == task_id)
+                    {
+                        entry.last_run_at = Some(run_at.clone());
+                        entry.last_run_conversation_id = Some(conv_id.clone());
+                    }
+                })
+                .await
+            {
+                tracing::warn!(
+                    task_id = %task.id,
+                    error = %error,
+                    "Failed to persist scheduled task last_run metadata"
+                );
+            } else if let Some(handle) = self.inner.app_handle.read().await.as_ref() {
+                let _ = handle.emit(
+                    "scheduled-task-updated",
+                    serde_json::json!({
+                        "task_id": task.id,
+                        "last_run_at": run_at,
+                        "last_run_conversation_id": started.conversation_id,
+                    }),
+                );
+            }
+
+            Ok(started.conversation_id)
+        })
     }
 }
 
@@ -1978,6 +2041,29 @@ impl Drop for ApprovalGuard {
     }
 }
 
+fn path_mentions_ssh(path: &str) -> bool {
+    let has_ssh_segment = |candidate: &str| {
+        candidate
+            .replace('\\', "/")
+            .split('/')
+            .any(|part| part == ".ssh")
+    };
+    if has_ssh_segment(path) {
+        return true;
+    }
+    let mut cur = Some(std::path::Path::new(path));
+    while let Some(p) = cur {
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            if has_ssh_segment(&canon.to_string_lossy()) {
+                return true;
+            }
+            break;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
 impl AgentEngineInner {
     async fn emit_conversation(&self, conv: &Conversation) {
         if let Some(handle) = self.app_handle.read().await.as_ref() {
@@ -2077,8 +2163,7 @@ impl AgentEngineInner {
         workspace_path: Option<&str>,
         target_path: &str,
     ) -> std::result::Result<(), String> {
-        let normalized_ssh_check = target_path.replace('\\', "/");
-        if normalized_ssh_check.split('/').any(|part| part == ".ssh") {
+        if path_mentions_ssh(target_path) {
             return Err("Access to ~/.ssh is blocked by Supergravity security policy.".to_string());
         }
         let agent_cfg = self.config.get_agent_config().await;
@@ -2096,10 +2181,13 @@ impl AgentEngineInner {
         if policy == "allow" || policy.is_empty() {
             return Ok(());
         }
-        let brain = Self::brain_dir(conversation_id);
-        if path_is_within_root(target_path, &brain.to_string_lossy())
-            || path_is_within_root(target_path, "/tmp")
-        {
+        if AgentEngineInner::is_valid_conversation_id(conversation_id) {
+            let brain = Self::brain_dir(conversation_id);
+            if path_is_within_root(target_path, &brain.to_string_lossy()) {
+                return Ok(());
+            }
+        }
+        if path_is_within_root(target_path, "/tmp") {
             return Ok(());
         }
         let mut allowed_roots: Vec<String> = Vec::new();
@@ -2125,13 +2213,10 @@ impl AgentEngineInner {
         {
             return Ok(());
         }
-        if policy == "deny" {
-            return Err(format!(
-                "File access outside project/workspace boundary denied by policy: {}",
-                target_path
-            ));
-        }
-        Ok(())
+        Err(format!(
+            "File access outside project/workspace boundary denied by policy ({}): {}",
+            policy, target_path
+        ))
     }
 
     async fn ensure_project_worktrees(&self, conv: &mut Conversation) {
@@ -3102,16 +3187,21 @@ impl AgentEngineInner {
                 ),
                 Self::tool_def(
                     "schedule",
-                    "Schedule a one-shot timer (DurationSeconds) or recurring cron job (CronExpression) that triggers an automated agent prompt.",
+                    "Create, list, update, delete, or run scheduled tasks (one-shot DurationSeconds timers or recurring CronExpression jobs).",
                     serde_json::json!({
                         "type": "object",
                         "properties": {
+                            "Action": { "type": "string", "enum": ["create", "list", "update", "delete", "run_now"] },
+                            "TaskId": { "type": "string" },
+                            "Name": { "type": "string" },
                             "Prompt": { "type": "string" },
                             "DurationSeconds": { "type": "integer" },
                             "CronExpression": { "type": "string" },
+                            "Enabled": { "type": "boolean" },
+                            "Skill": { "type": "string" },
+                            "Model": { "type": "string" },
                             "IsDaemon": { "type": "boolean" }
-                        },
-                        "required": ["Prompt"]
+                        }
                     }),
                 ),
                 Self::tool_def(
@@ -4129,9 +4219,11 @@ impl AgentEngineInner {
                 return Err(anyhow::anyhow!(err_msg));
             };
 
-            // Determine whether this turn carries image input (vision).
-            let has_images = conversation
-                .messages
+            // Determine whether the active turn carries image input (vision).
+            // Only attach images from the current user turn onwards so stale
+            // historical images are not re-sent on every subsequent turn.
+            let active_image_start = active_turn_image_start_index(&conversation.messages);
+            let has_images = conversation.messages[active_image_start..]
                 .iter()
                 .any(|m| !m.images.is_empty());
 
@@ -4240,10 +4332,20 @@ impl AgentEngineInner {
 
             let masked_contents =
                 masked_contents_for_llm(&conversation.messages, TERMINAL_OBSERVATION_WINDOW);
-            for (m, content) in conversation.messages.iter().zip(masked_contents.into_iter()) {
+            for (idx, (m, content)) in conversation
+                .messages
+                .iter()
+                .zip(masked_contents.into_iter())
+                .enumerate()
+            {
                 if m.role == "system" {
                     continue;
                 }
+                let turn_images = if idx >= active_image_start {
+                    m.images.clone()
+                } else {
+                    vec![]
+                };
                 llm_messages.push(ChatMessage {
                     role: match m.role.as_str() {
                         "user" => MessageRole::User,
@@ -4252,7 +4354,7 @@ impl AgentEngineInner {
                         _ => MessageRole::User,
                     },
                     content: content.into_owned(),
-                    images: m.images.clone(),
+                    images: turn_images,
                     reasoning_content: None,
                     name: m.tool_name.clone(),
                     tool_calls: m.tool_calls.clone().map(|calls| {
@@ -4307,6 +4409,8 @@ impl AgentEngineInner {
                 .iter()
                 .flat_map(|m| m.images.clone())
                 .collect();
+
+            let has_request_images = !request_images.is_empty();
 
             let llm_request = ChatCompletionRequest {
                 model: chosen_model,
@@ -4469,7 +4573,10 @@ impl AgentEngineInner {
                 };
 
                 if let Err(e) = stream_res {
-                    return self.fail_task(&task_id, e).await;
+                    let err = self
+                        .recover_if_image_error(&mut conversation, active_image_start, has_request_images, e)
+                        .await;
+                    return self.fail_task(&task_id, err).await;
                 }
 
                 full_content = acc_content;
@@ -4495,7 +4602,12 @@ impl AgentEngineInner {
                             native_tool_calls = choice.message.tool_calls.clone().unwrap_or_default();
                         }
                     }
-                    Err(e) => return self.fail_task(&task_id, e).await,
+                    Err(e) => {
+                        let err = self
+                            .recover_if_image_error(&mut conversation, active_image_start, has_request_images, e)
+                            .await;
+                        return self.fail_task(&task_id, err).await;
+                    }
                 }
             }
 
@@ -5547,6 +5659,35 @@ impl AgentEngineInner {
                 if raw_url.is_empty() {
                     return "Missing required parameter: Url".to_string();
                 }
+                let normalized_url = match crate::browser::normalize_and_validate_url(raw_url) {
+                    Ok(u) => u,
+                    Err(e) => return format!("Browser navigation blocked: {}", e),
+                };
+                if !normalized_url.eq_ignore_ascii_case("about:blank") {
+                    let url_policy = web::validate_fetch_url_with_dns(&normalized_url).await;
+                    if let web::FetchUrlPolicy::Blocked(reason) = &url_policy {
+                        return format!("Browser navigation blocked: {}", reason);
+                    }
+                    let force_ask = matches!(url_policy, web::FetchUrlPolicy::RequiresApproval);
+                    let summary = if force_ask {
+                        format!("Open local/private URL in embedded browser: {}", normalized_url)
+                    } else {
+                        format!("Open URL in embedded browser: {}", normalized_url)
+                    };
+                    if let Err(blocked) = self
+                        .authorize_internet_access(
+                            conversation_id,
+                            task_id,
+                            "Open browser",
+                            &format!("open_browser: {}", normalized_url),
+                            &summary,
+                            force_ask,
+                        )
+                        .await
+                    {
+                        return blocked;
+                    }
+                }
                 let page_id = args
                     .get("PageId")
                     .or_else(|| args.get("pageId"))
@@ -6272,66 +6413,259 @@ impl AgentEngineInner {
                 out
             }
             "schedule" => {
-                let prompt = args
-                    .get("Prompt")
+                let action = args
+                    .get("Action")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if prompt.is_empty() {
-                    return "Scheduled task prompt cannot be empty.".to_string();
-                }
-                let cron_expr = args
-                    .get("CronExpression")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string);
-                let dur_secs = args.get("DurationSeconds").and_then(|v| v.as_u64());
-                if cron_expr.is_some() == dur_secs.is_some() {
-                    return "Provide exactly one of CronExpression or DurationSeconds.".to_string();
-                }
-                let sched_id = format!("sched-{}", &Uuid::new_v4().simple().to_string()[..8]);
-                let created_at = Utc::now().to_rfc3339();
-                let mut project_id = None;
-                if let Err(error) =
-                    self.config
-                        .update(|config| {
-                            project_id = config.workspace.active_project_id.clone();
-                            config.workspace.scheduled_tasks.push(
-                                crate::config::ScheduledTaskConfig {
-                                    id: sched_id.clone(),
-                                    name: prompt.clone(),
-                                    prompt: prompt.clone(),
-                                    cron_expression: cron_expr.clone(),
-                                    duration_seconds: dur_secs,
-                                    project_id: project_id.clone(),
-                                    conversation_id: Some(conversation_id.to_string()),
-                                    enabled: true,
-                                    created_at,
-                                    fired_at: None,
-                                    expired_at: None,
-                                },
+                    .unwrap_or("create");
+                match action {
+                    "list" => {
+                        let cfg = self.config.get().await;
+                        serde_json::to_string_pretty(&cfg.workspace.scheduled_tasks)
+                            .unwrap_or_else(|_| "[]".to_string())
+                    }
+                    "delete" => {
+                        let target_id = args
+                            .get("TaskId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if target_id.is_empty() {
+                            return "TaskId is required for Action='delete'.".to_string();
+                        }
+                        let mut removed = false;
+                        if let Err(error) = self
+                            .config
+                            .update(|config| {
+                                let before = config.workspace.scheduled_tasks.len();
+                                config.workspace.scheduled_tasks.retain(|t| t.id != target_id);
+                                removed = config.workspace.scheduled_tasks.len() < before;
+                            })
+                            .await
+                        {
+                            return format!("Failed to delete scheduled task: {error:#}");
+                        }
+                        if !removed {
+                            return format!("Scheduled task '{}' not found.", target_id);
+                        }
+                        if let Some(handle) = self.app_handle.read().await.as_ref() {
+                            let _ = handle.emit(
+                                "scheduled-task-updated",
+                                serde_json::json!({ "task_id": target_id, "deleted": true }),
                             );
-                        })
-                        .await
-                {
-                    return format!("Failed to save scheduled task: {error:#}");
+                        }
+                        format!("Scheduled task '{}' deleted.", target_id)
+                    }
+                    "update" => {
+                        let target_id = args
+                            .get("TaskId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if target_id.is_empty() {
+                            return "TaskId is required for Action='update'.".to_string();
+                        }
+                        let mut found = false;
+                        if let Err(error) = self
+                            .config
+                            .update(|config| {
+                                if let Some(task) = config
+                                    .workspace
+                                    .scheduled_tasks
+                                    .iter_mut()
+                                    .find(|t| t.id == target_id)
+                                {
+                                    found = true;
+                                    if let Some(name) = args.get("Name").and_then(|v| v.as_str()) {
+                                        let trimmed = name.trim();
+                                        if !trimmed.is_empty() {
+                                            task.name = trimmed.to_string();
+                                        }
+                                    }
+                                    if let Some(prompt) = args.get("Prompt").and_then(|v| v.as_str())
+                                    {
+                                        let trimmed = prompt.trim();
+                                        if !trimmed.is_empty() {
+                                            task.prompt = trimmed.to_string();
+                                        }
+                                    }
+                                    if let Some(cron) =
+                                        args.get("CronExpression").and_then(|v| v.as_str())
+                                    {
+                                        let trimmed = cron.trim();
+                                        task.cron_expression = if trimmed.is_empty() {
+                                            None
+                                        } else {
+                                            Some(trimmed.to_string())
+                                        };
+                                    }
+                                    if let Some(enabled) =
+                                        args.get("Enabled").and_then(|v| v.as_bool())
+                                    {
+                                        task.enabled = enabled;
+                                    }
+                                    if let Some(skill) = args.get("Skill").and_then(|v| v.as_str())
+                                    {
+                                        let trimmed = skill.trim();
+                                        task.skill = if trimmed.is_empty() {
+                                            None
+                                        } else {
+                                            Some(trimmed.to_string())
+                                        };
+                                    }
+                                    if let Some(model) = args.get("Model").and_then(|v| v.as_str())
+                                    {
+                                        let trimmed = model.trim();
+                                        task.model = if trimmed.is_empty() {
+                                            None
+                                        } else {
+                                            Some(trimmed.to_string())
+                                        };
+                                    }
+                                }
+                            })
+                            .await
+                        {
+                            return format!("Failed to update scheduled task: {error:#}");
+                        }
+                        if !found {
+                            return format!("Scheduled task '{}' not found.", target_id);
+                        }
+                        if let Some(handle) = self.app_handle.read().await.as_ref() {
+                            let _ = handle.emit(
+                                "scheduled-task-updated",
+                                serde_json::json!({ "task_id": target_id }),
+                            );
+                        }
+                        format!("Scheduled task '{}' updated.", target_id)
+                    }
+                    "run_now" => {
+                        let target_id = args
+                            .get("TaskId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if target_id.is_empty() {
+                            return "TaskId is required for Action='run_now'.".to_string();
+                        }
+                        let cfg = self.config.get().await;
+                        let Some(task) = cfg
+                            .workspace
+                            .scheduled_tasks
+                            .into_iter()
+                            .find(|t| t.id == target_id)
+                        else {
+                            return format!("Scheduled task '{}' not found.", target_id);
+                        };
+                        let engine = AgentEngine {
+                            inner: self.clone(),
+                        };
+                        match engine
+                            .execute_scheduled_task(&task, "[Scheduled Task Manual Run]")
+                            .await
+                        {
+                            Ok(conv_id) => format!(
+                                "Triggered scheduled task '{}' in conversation '{}'.",
+                                target_id, conv_id
+                            ),
+                            Err(error) => {
+                                format!("Failed to run scheduled task '{}': {error:#}", target_id)
+                            }
+                        }
+                    }
+                    _ => {
+                        let prompt = args
+                            .get("Prompt")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if prompt.is_empty() {
+                            return "Scheduled task prompt cannot be empty.".to_string();
+                        }
+                        let name = args
+                            .get("Name")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| prompt.clone());
+                        let skill = args
+                            .get("Skill")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_string);
+                        let model = args
+                            .get("Model")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_string);
+                        let enabled = args.get("Enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                        let cron_expr = args
+                            .get("CronExpression")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_string);
+                        let dur_secs = args.get("DurationSeconds").and_then(|v| v.as_u64());
+                        if cron_expr.is_some() == dur_secs.is_some() {
+                            return "Provide exactly one of CronExpression or DurationSeconds."
+                                .to_string();
+                        }
+                        let sched_id =
+                            format!("sched-{}", &Uuid::new_v4().simple().to_string()[..8]);
+                        let created_at = Utc::now().to_rfc3339();
+                        let mut project_id = None;
+                        if let Err(error) = self
+                            .config
+                            .update(|config| {
+                                project_id = config.workspace.active_project_id.clone();
+                                config.workspace.scheduled_tasks.push(
+                                    crate::config::ScheduledTaskConfig {
+                                        id: sched_id.clone(),
+                                        name,
+                                        prompt: prompt.clone(),
+                                        cron_expression: cron_expr.clone(),
+                                        duration_seconds: dur_secs,
+                                        project_id: project_id.clone(),
+                                        conversation_id: Some(conversation_id.to_string()),
+                                        skill,
+                                        model,
+                                        enabled,
+                                        created_at,
+                                        fired_at: None,
+                                        expired_at: None,
+                                        last_run_at: None,
+                                        last_run_conversation_id: None,
+                                    },
+                                );
+                            })
+                            .await
+                        {
+                            return format!("Failed to save scheduled task: {error:#}");
+                        }
+                        if enabled {
+                            if let Some(secs) = dur_secs {
+                                spawn_delayed_agent_task(
+                                    self.clone(),
+                                    secs,
+                                    Some(conversation_id.to_string()),
+                                    project_id,
+                                    prompt.clone(),
+                                    sched_id.clone(),
+                                );
+                            }
+                        }
+                        format!(
+                            "Scheduled task '{}' created (cron={:?}, duration_seconds={:?})",
+                            sched_id, cron_expr, dur_secs
+                        )
+                    }
                 }
-                if let Some(secs) = dur_secs {
-                    spawn_delayed_agent_task(
-                        self.clone(),
-                        secs,
-                        Some(conversation_id.to_string()),
-                        project_id,
-                        prompt.clone(),
-                        sched_id.clone(),
-                    );
-                }
-                format!(
-                    "Scheduled task '{}' created (cron={:?}, duration_seconds={:?})",
-                    sched_id, cron_expr, dur_secs
-                )
             }
             "swarm" => {
                 let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
@@ -6640,10 +6974,29 @@ impl AgentEngineInner {
                 // Prune finished background commands before inserting a new one.
                 let mut finished_ids = Vec::new();
                 for (id, entry) in bg_map.iter() {
-                    if let Ok(status) = entry.status.try_lock() {
-                        if *status != "running" {
-                            finished_ids.push(id.clone());
+                    let mut is_finished = false;
+                    if let Ok(mut child_opt) = entry.child.try_lock() {
+                        if let Some(child) = child_opt.as_mut() {
+                            if let Ok(Some(exit)) = child.try_wait() {
+                                is_finished = true;
+                                if let Ok(mut status) = entry.status.try_lock() {
+                                    *status = "completed".to_string();
+                                }
+                                if let Ok(mut code) = entry.exit_code.try_lock() {
+                                    *code = Some(exit.code().unwrap_or(-1));
+                                }
+                            }
                         }
+                    }
+                    if !is_finished {
+                        if let Ok(status) = entry.status.try_lock() {
+                            if *status != "running" {
+                                is_finished = true;
+                            }
+                        }
+                    }
+                    if is_finished {
+                        finished_ids.push(id.clone());
                     }
                 }
                 for id in finished_ids {
@@ -7608,11 +7961,169 @@ impl AgentEngineInner {
         }
         compacted
     }
+
+    async fn recover_if_image_error(
+        &self,
+        conversation: &mut Conversation,
+        active_image_start: usize,
+        has_request_images: bool,
+        err: anyhow::Error,
+    ) -> anyhow::Error {
+        let msg = err.to_string();
+        if !has_request_images || !is_image_request_error(&msg) {
+            return err;
+        }
+        if strip_active_turn_images(&mut conversation.messages, active_image_start) {
+            conversation.updated_at = Utc::now();
+            self.conversations
+                .write()
+                .await
+                .insert(conversation.id.clone(), conversation.clone());
+            let _ = self.persist_conversation(conversation).await;
+            self.emit_conversation(conversation).await;
+        }
+        anyhow::anyhow!(
+            "Image rejected by provider ({msg}). The failing image attachment has been cleared from this message so you can retry or continue the conversation."
+        )
+    }
+}
+
+/// Returns the starting index of the active user turn so only images from the
+/// current turn (and any tool calls within it) are sent to the LLM.
+fn active_turn_image_start_index(messages: &[ConversationMessage]) -> usize {
+    messages
+        .iter()
+        .rposition(|m| m.role == "user")
+        .unwrap_or(0)
+}
+
+fn is_image_request_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    if lower.contains("could not process image")
+        || lower.contains("invalid image")
+        || lower.contains("image_url")
+        || lower.contains("failed to decode image")
+        || lower.contains("unsupported image")
+    {
+        return true;
+    }
+    lower.contains("image")
+        && (lower.contains("process")
+            || lower.contains("decode")
+            || lower.contains("format")
+            || lower.contains("invalid")
+            || lower.contains("corrupt")
+            || lower.contains("size")
+            || lower.contains("resolution")
+            || lower.contains("too large")
+            || lower.contains("not supported"))
+}
+
+fn strip_active_turn_images(
+    messages: &mut [ConversationMessage],
+    active_image_start: usize,
+) -> bool {
+    let mut stripped = false;
+    for msg in messages.iter_mut().skip(active_image_start) {
+        if !msg.images.is_empty() {
+            msg.images.clear();
+            if !msg.content.contains("attached image(s) were rejected") {
+                if !msg.content.is_empty() {
+                    msg.content.push_str("\n\n");
+                }
+                msg.content.push_str(
+                    "[Note: attached image(s) were rejected by the provider and removed so this conversation can continue.]",
+                );
+            }
+            stripped = true;
+        }
+    }
+    stripped
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_turn_image_window_excludes_stale_images_from_prior_turns() {
+        let messages = vec![
+            ConversationMessage {
+                id: "u1".to_string(),
+                role: "user".to_string(),
+                content: "check this screenshot".to_string(),
+                images: vec!["data:image/png;base64,OLD".to_string()],
+                reasoning_content: None,
+                created_at: Utc::now(),
+                tool_calls: None,
+                tool_call_id: None,
+                tool_name: None,
+            },
+            ConversationMessage {
+                id: "a1".to_string(),
+                role: "assistant".to_string(),
+                content: "looks good".to_string(),
+                images: vec![],
+                reasoning_content: None,
+                created_at: Utc::now(),
+                tool_calls: None,
+                tool_call_id: None,
+                tool_name: None,
+            },
+            ConversationMessage {
+                id: "u2".to_string(),
+                role: "user".to_string(),
+                content: "now run cargo test".to_string(),
+                images: vec![],
+                reasoning_content: None,
+                created_at: Utc::now(),
+                tool_calls: None,
+                tool_call_id: None,
+                tool_name: None,
+            },
+        ];
+        let start = active_turn_image_start_index(&messages);
+        assert_eq!(start, 2);
+        assert!(!messages[start..].iter().any(|m| !m.images.is_empty()));
+    }
+
+    #[test]
+    fn image_request_error_detection_and_strip_unpoisons_active_turn() {
+        assert!(is_image_request_error("400 Bad Request: Could not process image"));
+        assert!(is_image_request_error("invalid image_url payload"));
+        assert!(!is_image_request_error("rate limit exceeded"));
+
+        let mut messages = vec![
+            ConversationMessage {
+                id: "u1".to_string(),
+                role: "user".to_string(),
+                content: "prior".to_string(),
+                images: vec!["data:image/png;base64,PRIOR".to_string()],
+                reasoning_content: None,
+                created_at: Utc::now(),
+                tool_calls: None,
+                tool_call_id: None,
+                tool_name: None,
+            },
+            ConversationMessage {
+                id: "u2".to_string(),
+                role: "user".to_string(),
+                content: "bad image".to_string(),
+                images: vec!["data:image/png;base64,BAD".to_string()],
+                reasoning_content: None,
+                created_at: Utc::now(),
+                tool_calls: None,
+                tool_call_id: None,
+                tool_name: None,
+            },
+        ];
+        let start = active_turn_image_start_index(&messages);
+        assert!(strip_active_turn_images(&mut messages, start));
+        assert!(messages[1].images.is_empty());
+        assert!(messages[1].content.contains("rejected by the provider"));
+        // Prior turn history is untouched.
+        assert_eq!(messages[0].images.len(), 1);
+    }
 
     /// Serializes tests that mutate process-global env vars (HOME, brain dir)
     /// so they cannot race each other. Mirrors the pattern in
@@ -7903,6 +8414,7 @@ mod tests {
                 created_at: "2026-12-11T12:00:00Z".to_string(),
                 fired_at: None,
                 expired_at: None,
+                ..Default::default()
             });
 
         assert!(mark_one_shot_task_fired(
@@ -7934,6 +8446,7 @@ mod tests {
             created_at: "2026-12-10T12:00:00Z".to_string(),
             fired_at: None,
             expired_at: None,
+            ..Default::default()
         };
 
         assert!(mark_one_shot_task_expired(
@@ -7963,6 +8476,7 @@ mod tests {
                 created_at: created_at.to_string(),
                 fired_at: None,
                 expired_at: None,
+                ..Default::default()
             }
         };
         let pending = one_shot("pending", "2026-12-11T12:00:00Z", Some("conversation-1"));
@@ -8005,6 +8519,7 @@ mod tests {
                         created_at: "2026-12-11T12:00:00Z".to_string(),
                         fired_at: None,
                         expired_at: None,
+                        ..Default::default()
                     });
             })
             .await
@@ -9100,6 +9615,56 @@ mod tests {
             .check_file_boundary("conv-1", Some("/workspace/project"), "/tmp/scratch.txt")
             .await
             .is_ok());
+
+        // Symlink inside workspace pointing to .ssh is blocked even when policy=allow
+        #[cfg(unix)]
+        {
+            let ssh_dir = temp.path().join(".ssh");
+            std::fs::create_dir_all(&ssh_dir).unwrap();
+            let ssh_key = ssh_dir.join("id_rsa");
+            std::fs::write(&ssh_key, "SECRET").unwrap();
+            let link = temp.path().join("sneaky_key");
+            std::os::unix::fs::symlink(&ssh_key, &link).unwrap();
+            assert!(
+                engine
+                    .inner
+                    .check_file_boundary(
+                        "conv-1",
+                        Some(temp.path().to_str().unwrap()),
+                        link.to_str().unwrap()
+                    )
+                    .await
+                    .is_err(),
+                "expected symlink to .ssh to be blocked"
+            );
+        }
+
+        // policy=ask must not silently allow access outside workspace
+        engine
+            .inner
+            .config
+            .update(|cfg| {
+                cfg.agent.non_workspace_file_access = "ask".to_string();
+            })
+            .await
+            .unwrap();
+        assert!(
+            engine
+                .inner
+                .check_file_boundary("conv-1", Some("/workspace/project"), "/etc/passwd")
+                .await
+                .is_err(),
+            "expected policy=ask to fail closed outside workspace"
+        );
+
+        // brain_dir & delete_conversation reject empty and traversal IDs
+        assert!(!AgentEngineInner::is_valid_conversation_id(""));
+        assert!(!AgentEngineInner::is_valid_conversation_id("."));
+        assert!(!AgentEngineInner::is_valid_conversation_id(".."));
+        assert!(!AgentEngineInner::is_valid_conversation_id("a/b"));
+        assert!(AgentEngineInner::is_valid_conversation_id("conv-123"));
+        assert!(engine.delete_conversation("..").await.is_err());
+        assert!(engine.delete_conversation("").await.is_err());
     }
 
     #[tokio::test]

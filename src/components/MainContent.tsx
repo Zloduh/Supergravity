@@ -8,6 +8,7 @@ import {
   type PendingPlanReview,
 } from '../stores/conversationStore';
 import { useAppStore } from '../stores/appStore';
+import { toggleAuxTerminal } from '../stores/terminalActions';
 import { useAutoScroll } from '../hooks/useAutoScroll';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { TokenSpeedHistory } from './TokenSpeedHistory';
@@ -684,10 +685,9 @@ export function MainContent() {
     skills,
     mcpServers,
     artifactPaneOpen,
-    terminalOpen,
+    artifactPaneTab,
     toggleArtifactPane,
     setActiveArtifact,
-    toggleTerminal,
     setSettingsOpen,
     composerDraft: input,
     setComposerDraft: setInput,
@@ -1255,11 +1255,20 @@ export function MainContent() {
                     ? ''
                     : activeWorkspace
               }
+              readOnly={!!activeConversation}
               placeholder="Standalone (brain)"
-              onChange={(e) => setActiveWorkspace(e.target.value)}
+              onChange={(e) => {
+                if (!activeConversation) {
+                  setActiveWorkspace(e.target.value);
+                }
+              }}
               aria-label="Active Workspace Path"
               className="bg-transparent text-xs text-gray-200 focus:outline-none w-20 sm:w-32 truncate font-mono placeholder-gray-500"
-              title="Active Workspace Path"
+              title={
+                activeConversation
+                  ? 'Conversation workspace (use Browse to move)'
+                  : 'Active Workspace Path'
+              }
             />
             <button
               type="button"
@@ -1290,15 +1299,15 @@ export function MainContent() {
           </button>
           <button
             type="button"
-            onClick={toggleTerminal}
+            onClick={toggleAuxTerminal}
             className={cn(
               'p-2 rounded-lg transition-colors',
-              terminalOpen
+              artifactPaneOpen && artifactPaneTab === 'terminal'
                 ? 'bg-blue-600/20 text-blue-400'
                 : 'text-gray-400 hover:text-white hover:bg-gray-800'
             )}
-            aria-label="Toggle Terminal Drawer"
-            title="Toggle Terminal Drawer (Ctrl+`)"
+            aria-label="Toggle Terminal"
+            title="Toggle Terminal (Ctrl+`)"
           >
             <Terminal className="w-4 h-4" />
           </button>
@@ -1527,7 +1536,7 @@ export function MainContent() {
                         activeConversationId || undefined,
                         activeProviderId || undefined,
                         selectedModel || undefined,
-                        activeWorkspace
+                        activeConversation?.workspace_path || activeWorkspace
                       )
                     }
                     className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-white/5 hover:text-gray-200 transition-colors"

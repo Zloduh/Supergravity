@@ -122,6 +122,7 @@ pub struct MCPClientManager {
     log_path: PathBuf,
     log_lock: Mutex<()>,
     user_config_lock: Mutex<()>,
+    connect_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl MCPClientManager {
@@ -156,6 +157,7 @@ impl MCPClientManager {
             log_path: log_dir.join("mcp.log"),
             log_lock: Mutex::new(()),
             user_config_lock: Mutex::new(()),
+            connect_locks: Mutex::new(HashMap::new()),
         });
 
         let mcp_config = config.get_mcp_config().await;
@@ -782,6 +784,15 @@ impl MCPClientManager {
     }
 
     pub async fn connect_server(self: &Arc<Self>, id: &str) -> Result<MCPServer> {
+        let connect_lock = {
+            let mut locks = self.connect_locks.lock().await;
+            locks
+                .entry(id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _connect_guard = connect_lock.lock().await;
+
         let mut server = {
             let servers = self.servers.read().await;
             servers
@@ -1159,16 +1170,32 @@ impl MCPClientManager {
         line.push('\n');
         {
             let mut stdin = conn.stdin.lock().await;
-            stdin.write_all(line.as_bytes()).await?;
-            stdin.flush().await?;
+            if let Err(err) = stdin.write_all(line.as_bytes()).await {
+                conn.pending.lock().await.remove(&id);
+                return Err(err.into());
+            }
+            if let Err(err) = stdin.flush().await {
+                conn.pending.lock().await.remove(&id);
+                return Err(err.into());
+            }
         }
 
-        let resp = tokio::time::timeout(
+        let resp = match tokio::time::timeout(
             std::time::Duration::from_secs(request_timeout_secs(method)),
             rx,
         )
         .await
-        .map_err(|_| anyhow::anyhow!("MCP stdio request timed out: {}", method))??;
+        {
+            Ok(Ok(val)) => val,
+            Ok(Err(err)) => {
+                conn.pending.lock().await.remove(&id);
+                return Err(err.into());
+            }
+            Err(_) => {
+                conn.pending.lock().await.remove(&id);
+                return Err(anyhow::anyhow!("MCP stdio request timed out: {}", method));
+            }
+        };
         Ok(resp)
     }
 
@@ -1180,7 +1207,7 @@ impl MCPClientManager {
     ) -> Result<(ActiveTransport, Vec<MCPTool>)> {
         let client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(MCP_TOOL_CALL_TIMEOUT_SECS))
             .build()?;
         // Dedicated client for the long-lived SSE stream: no total request
         // timeout, otherwise reqwest terminates the stream after 15 seconds.
@@ -1285,8 +1312,21 @@ impl MCPClientManager {
             "capabilities": {},
             "clientInfo": { "name": "Supergravity", "version": env!("CARGO_PKG_VERSION") }
         });
-        Self::sse_request(&conn, "initialize", init_params).await?;
-        let tools_resp = Self::sse_request(&conn, "tools/list", serde_json::json!({})).await?;
+        if let Err(err) = Self::sse_request(&conn, "initialize", init_params).await {
+            if let Some(handle) = conn.reader.lock().await.take() {
+                handle.abort();
+            }
+            return Err(err);
+        }
+        let tools_resp = match Self::sse_request(&conn, "tools/list", serde_json::json!({})).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if let Some(handle) = conn.reader.lock().await.take() {
+                    handle.abort();
+                }
+                return Err(err);
+            }
+        };
         let tools = Self::parse_tools(server_id, &tools_resp);
 
         Ok((ActiveTransport::Sse(conn), tools))

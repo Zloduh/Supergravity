@@ -8,7 +8,6 @@ import type {
   ArtifactInfo,
   Conversation,
   PendingPlanReview,
-  SendMessageRequest,
   StartAgentTaskRequest,
   WorktreeMode,
 } from '../types';
@@ -31,6 +30,10 @@ export function steerAgentTask(
 
 export function cancelAgentTask(taskId: string): Promise<AgentTask> {
   return safeInvoke<AgentTask>('cancel_agent_task', { task_id: taskId });
+}
+
+export function runScheduledTask(taskId: string): Promise<string> {
+  return safeInvoke<string>('run_scheduled_task', { task_id: taskId });
 }
 
 export function cancelConversationTasks(conversationId: string): Promise<AgentTask[]> {
@@ -106,10 +109,6 @@ export function getConversation(conversationId: string): Promise<Conversation | 
   return safeInvoke<Conversation | null>('get_conversation', {
     conversation_id: conversationId,
   });
-}
-
-export function sendAgentMessage(request: SendMessageRequest): Promise<Conversation> {
-  return safeInvoke<Conversation>('send_message', { request });
 }
 
 export function answerQuestion(

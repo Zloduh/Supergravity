@@ -262,8 +262,8 @@ fn parse_wrapped_eval_result(raw: &str) -> Result<serde_json::Value> {
 
 #[cfg(target_os = "macos")]
 async fn eval_js_native(webview: &tauri::Webview, script: &str) -> Result<serde_json::Value> {
-    use std::cell::Cell;
     use objc2::runtime::AnyObject;
+    use objc2::{msg_send, ClassType};
     use objc2_foundation::{NSError, NSString};
     use objc2_web_kit::WKWebView;
 
@@ -285,8 +285,15 @@ async fn eval_js_native(webview: &tauri::Webview, script: &str) -> Result<serde_
                 } else if val.is_null() {
                     Ok(r#"{"ok":true,"value":null}"#.to_string())
                 } else {
-                    let ns_str: &NSString = &*(val as *const NSString);
-                    Ok(ns_str.to_string())
+                    let is_ns_string: bool = msg_send![&*val, isKindOfClass: NSString::class()];
+                    if is_ns_string {
+                        let ns_str: &NSString = &*(val as *const NSString);
+                        Ok(ns_str.to_string())
+                    } else {
+                        Err(anyhow!(
+                            "WKWebView evaluateJavaScript returned a non-string object"
+                        ))
+                    }
                 };
                 if let Ok(mut guard) = tx_cell.lock() {
                     if let Some(sender) = guard.take() {
@@ -294,7 +301,6 @@ async fn eval_js_native(webview: &tauri::Webview, script: &str) -> Result<serde_
                     }
                 }
             });
-            let _ = Cell::new(0);
             wk_webview.evaluateJavaScript_completionHandler(&ns_script, Some(&block));
         })
         .map_err(|e| anyhow!("Failed to access WKWebView: {}", e))?;

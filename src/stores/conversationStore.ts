@@ -785,13 +785,27 @@ export const useConversationStore = create<ConversationState>((set, get) => {
               ? remaining[0] || null
               : state.activeConversation;
           const resetStream = state.activeConversationId === conversationId;
+          const nextPendingReferences = { ...state.pendingReferencesByConversation };
+          delete nextPendingReferences[conversationId];
           return {
             conversations: remaining,
             tokenSpeedHistoryByConversation,
+            pendingQuestions: state.pendingQuestions.filter(
+              (q) => q.conversation_id !== conversationId
+            ),
+            pendingApprovals: state.pendingApprovals.filter(
+              (a) => a.conversation_id !== conversationId
+            ),
+            pendingPlanReviews: state.pendingPlanReviews.filter(
+              (r) => r.conversation_id !== conversationId
+            ),
+            pendingReferencesByConversation: nextPendingReferences,
             activeConversationId: nextActive?.id || null,
             activeConversation: nextActive,
             ...(resetStream
               ? {
+                  activeTaskId: null,
+                  isStopping: false,
                   isStreaming: false,
                   streamingContent: '',
                   streamingReasoning: '',
@@ -808,6 +822,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
               : {}),
           };
         });
+        useAppStore.getState().clearConversationContext(conversationId);
       } catch (error) {
         set({ error: formatTauriError(error) });
       }
@@ -824,6 +839,8 @@ export const useConversationStore = create<ConversationState>((set, get) => {
           contextTokens: 0,
           contextLimit: DEFAULT_CONTEXT_LIMIT,
         },
+        activeTaskId: conversationId === state.activeConversationId ? state.activeTaskId : null,
+        isStopping: conversationId === state.activeConversationId ? state.isStopping : false,
         streamingContent: '',
         streamingReasoning: '',
         streamingMessageId: null,
@@ -1193,4 +1210,11 @@ export const useConversationStore = create<ConversationState>((set, get) => {
       })),
     clearThinkingBubbles: () => set({ thinkingBubbles: [] }),
   };
+});
+
+useAppStore.getState().syncConversationContext(useConversationStore.getState().activeConversationId);
+useConversationStore.subscribe((state, prev) => {
+  if (state.activeConversationId !== prev.activeConversationId) {
+    useAppStore.getState().syncConversationContext(state.activeConversationId);
+  }
 });

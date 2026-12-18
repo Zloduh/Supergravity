@@ -31,7 +31,21 @@ impl AgentEngineInner {
         Self::home_dir().join(".supergravity").join("brain")
     }
 
+    pub(super) fn is_valid_conversation_id(conversation_id: &str) -> bool {
+        if conversation_id.is_empty() {
+            return false;
+        }
+        let mut components = std::path::Path::new(conversation_id).components();
+        matches!(
+            (components.next(), components.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        )
+    }
+
     pub(super) fn brain_dir(conversation_id: &str) -> PathBuf {
+        if !Self::is_valid_conversation_id(conversation_id) {
+            return Self::brain_root().join("__invalid__");
+        }
         Self::brain_root().join(conversation_id)
     }
 

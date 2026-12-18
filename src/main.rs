@@ -329,6 +329,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::agent::start_agent_task,
             commands::agent::steer_agent_task,
             commands::agent::cancel_agent_task,
+            commands::agent::run_scheduled_task,
             commands::agent::cancel_conversation_tasks,
             commands::agent::get_agent_status,
             commands::agent::list_conversations,

@@ -21,9 +21,11 @@ import {
   Globe,
 } from 'lucide-react';
 import { useAppStore } from '../stores/appStore';
+import { toggleAuxTerminal } from '../stores/terminalActions';
 import { useConversationStore } from '../stores/conversationStore';
 import {
   useTerminalStore,
+  terminalOwnerKey,
   formatTerminalStatus,
   isTerminalAlive,
   filterTerminalsForConversation,
@@ -138,8 +140,6 @@ export function ArtifactPane() {
     workspaceFiles,
     workspaceFilesLoading,
     fetchWorkspaceFiles,
-    terminalOpen,
-    setTerminalOpen,
   } = useAppStore();
   const { activeConversationId, activeConversation, setActiveConversation } =
     useConversationStore();
@@ -147,20 +147,22 @@ export function ArtifactPane() {
   const terminals = useTerminalStore((s) => s.terminals);
   const terminalOwners = useTerminalStore((s) => s.terminalOwners);
   const activeTerminalId = useTerminalStore((s) => s.activeTerminalId);
+  const activeTerminalByConversation = useTerminalStore((s) => s.activeTerminalByConversation);
   const writeToTerminal = useTerminalStore((s) => s.writeToTerminal);
   const killTerminal = useTerminalStore((s) => s.killTerminal);
   const selectTerminal = useTerminalStore((s) => s.selectTerminal);
   const setActiveSurface = useTerminalStore((s) => s.setActiveSurface);
   const spawnTerminal = useTerminalStore((s) => s.spawnTerminal);
+  const savedTerminalId = activeTerminalByConversation[terminalOwnerKey(activeConversationId)];
   const visibleTerminals = useMemo(
     () =>
       filterTerminalsForConversation(
         terminals,
         terminalOwners,
         activeConversationId,
-        activeTerminalId
+        savedTerminalId
       ),
-    [terminals, terminalOwners, activeConversationId, activeTerminalId]
+    [terminals, terminalOwners, activeConversationId, savedTerminalId]
   );
 
   const projects = config.workspace?.projects || [];
@@ -222,7 +224,9 @@ export function ArtifactPane() {
     window.addEventListener('mouseup', onUp);
   };
 
+  const openFileGenRef = useRef(0);
   useEffect(() => {
+    openFileGenRef.current += 1;
     setBrowsingDir(null);
     setActiveArtifact(null);
   }, [effectiveWorkspace, activeConversationId, setActiveArtifact]);
@@ -243,15 +247,17 @@ export function ArtifactPane() {
     if (artifactPaneOpen && tab === 'terminal') {
       setActiveSurface('artifact');
     } else if (useTerminalStore.getState().activeSurface === 'artifact') {
-      setActiveSurface(terminalOpen ? 'drawer' : null);
+      setActiveSurface(null);
     }
-  }, [artifactPaneOpen, tab, terminalOpen, setActiveSurface]);
+  }, [artifactPaneOpen, tab, setActiveSurface]);
 
-  const fallbackTerminalId = visibleTerminals.some(
-    (terminal) => terminal.id === activeTerminalId
-  )
-    ? activeTerminalId
-    : visibleTerminals[0]?.id ?? null;
+  const fallbackTerminalId =
+    (savedTerminalId && visibleTerminals.some((t) => t.id === savedTerminalId)
+      ? savedTerminalId
+      : null) ??
+    (visibleTerminals.some((terminal) => terminal.id === activeTerminalId)
+      ? activeTerminalId
+      : visibleTerminals[0]?.id ?? null);
 
   useEffect(() => {
     if (
@@ -261,8 +267,8 @@ export function ArtifactPane() {
     ) {
       return;
     }
-    selectTerminal(fallbackTerminalId);
-  }, [artifactPaneOpen, tab, activeTerminalId, fallbackTerminalId, selectTerminal]);
+    selectTerminal(fallbackTerminalId, activeConversationId);
+  }, [artifactPaneOpen, tab, activeTerminalId, fallbackTerminalId, activeConversationId, selectTerminal]);
 
   useEffect(() => {
     if (!artifactPaneOpen) return;
@@ -317,6 +323,7 @@ export function ArtifactPane() {
   const activeTerminal = visibleTerminals.find((t) => t.id === activeTerminalId) || null;
 
   const openFile = async (path: string, name: string) => {
+    const gen = ++openFileGenRef.current;
     setPaneError(null);
     if (!isTauri()) {
       setActiveArtifact({
@@ -329,6 +336,7 @@ export function ArtifactPane() {
     }
     try {
       const res = await fsIpc.readFile({ path });
+      if (gen !== openFileGenRef.current) return;
       setActiveArtifact({
         title: name,
         path,
@@ -336,6 +344,7 @@ export function ArtifactPane() {
         language: name.endsWith('.md') ? 'markdown' : 'text',
       });
     } catch (e) {
+      if (gen !== openFileGenRef.current) return;
       setPaneError(formatTauriError(e));
     }
   };
@@ -674,7 +683,14 @@ export function ArtifactPane() {
         )}
 
       {/* Main Content Area by Tab */}
-      <div className="flex-1 min-w-0 overflow-y-auto p-3.5 min-h-0 select-text space-y-3">
+      <div
+        className={cn(
+          'flex-1 min-w-0 min-h-0 select-text',
+          tab === 'browser' || tab === 'terminal'
+            ? 'overflow-hidden p-2 flex flex-col'
+            : 'overflow-y-auto p-3.5 space-y-3'
+        )}
+      >
         {tab === 'changes' &&
           (filesChanged.length === 0 ? (
             <div className="flex flex-col items-center justify-center h-full text-center text-gray-500 px-4 animate-fade-in">
@@ -750,10 +766,10 @@ export function ArtifactPane() {
               </p>
               <button
                 type="button"
-                onClick={() => setTerminalOpen(true)}
+                onClick={toggleAuxTerminal}
                 className="mt-3 px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-xs text-gray-200"
               >
-                Open Interactive Terminal Drawer
+                Open Terminal
               </button>
             </div>
           ) : (
@@ -825,7 +841,7 @@ export function ArtifactPane() {
                         key={terminal.id}
                         onClick={() => {
                           setActiveSurface('artifact');
-                          selectTerminal(terminal.id);
+                          selectTerminal(terminal.id, activeConversationId);
                         }}
                         className={cn(
                           'flex items-center gap-2 px-2.5 py-1 rounded-md text-xs transition-colors cursor-pointer flex-shrink-0',

@@ -5,6 +5,86 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.30] - 2026-12-19
+
+### Summary
+
+This release consolidates all interactive terminals into the Auxiliary Pane with
+per-conversation pane state and composer drafts, fixes the embedded browser
+toolbar overflow, wires scheduled tasks to chat and the sidebar, and hardens
+security, error recovery, and cross-conversation isolation across the backend
+and UI.
+
+### Added
+
+- **Full scheduled task management in chat and sidebar:** The `schedule` tool
+  now supports `create`, `list`, `update`, `delete`, and `run_now` actions with
+  optional `Skill` and `Model` bindings and broader natural-language triggers.
+  The Sidebar **Schedules** section adds **Run now**, **Enable/Disable**, and
+  **Last run** navigation buttons, and the built-in `automation` skill now
+  documents the native scheduler.
+- **Per-conversation Auxiliary Pane state and composer drafts:** Each
+  conversation now remembers whether its Auxiliary Pane is open, which tab is
+  active, which terminal tab is selected, and its unsent composer draft without
+  leaking across chats.
+
+### Changed
+
+- **Unified Auxiliary Pane Terminal:** Removed the redundant bottom terminal
+  drawer. Clicking any terminal button (header, sidebar, Command Palette) or
+  pressing ``Ctrl+` `` now opens or toggles the Auxiliary Pane **Terminal** tab
+  directly and spawns a shell automatically if the conversation has none.
+- **Active-turn image scoping:** Vision attachments are now scoped to the
+  current user turn so historical images are not re-sent on every follow-up
+  turn.
+
+### Fixed
+
+- **Embedded browser toolbar overflow:** The native child webview no longer
+  covers or bleeds over the Browser tab's address bar and navigation controls;
+  bounds now wait for post-layout sizing and stay clipped on layout or scroll
+  changes.
+- **Security and sandbox hardening:**
+  - `check_file_boundary` now fails closed when `non_workspace_file_access` is
+    set to `"ask"` and resolves symlinks before checking `.ssh` access.
+  - `brain_dir` and `delete_conversation` reject empty or path-traversal
+    conversation IDs.
+  - `open_browser` and browser navigation now enforce `internet_access_policy`
+    and block cloud metadata endpoints (including DNS-resolved and IPv4-mapped
+    IPv6 addresses in `fetch_url`).
+  - Sandbox scope checks now allow commands running inside a conversation's
+    isolated git worktree even when linked to a project.
+  - macOS `WKWebView` JavaScript evaluation now verifies the returned object is
+    an `NSString` before reading it, preventing crashes on pages that override
+    `JSON.stringify`.
+- **Image error recovery:** When a provider rejects an attached image, the
+  failing attachment is cleared from the active message with a clear notice so
+  the conversation can continue instead of failing on every future turn.
+- **Cross-conversation state & UI fixes:** Switching or deleting chats now
+  clears `activeTaskId`, stale artifacts, pending approvals/questions/plan
+  reviews, and quoted references; `DiffViewer` surfaces revert errors instead
+  of reporting false success; `BrowserViewport` restricts external opens to
+  `http://` and `https://`; and project/schedule saves no longer overwrite
+  unrelated workspace config fields.
+- **Stream, MCP, and filesystem stability:** Bounded LLM SSE line buffers and
+  surfaced inline stream error payloads; cleaned up timed-out MCP `stdio`
+  requests, aligned SSE HTTP timeouts, and serialized concurrent `connect_server`
+  calls; capped `read_file` size, enabled `?` ignore globs, and skipped
+  symlinks in `copy_dir_recursive`; and reaped exited background commands and
+  terminal buffers.
+
+### Upgrade and compatibility notes
+
+- Existing `ScheduledTaskConfig` entries and saved conversations load without
+  migration; new metadata fields (`skill`, `model`, `last_run_at`,
+  `last_run_conversation_id`) default to empty when absent.
+
+### Known issues
+
+- Windows `pwsh` banner-readiness, Windows ConPTY pseudo-terminals, and
+  Windows/Linux embedded browser backends remain pending host verification on
+  those platforms.
+
 ## [0.1.29] - 2026-12-18
 
 ### Summary

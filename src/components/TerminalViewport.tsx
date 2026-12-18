@@ -560,7 +560,6 @@ export function TerminalViewportManager() {
   const activeConversationId = useConversationStore(
     (state) => state.activeConversationId
   );
-  const terminalOpen = useAppStore((state) => state.terminalOpen);
   const artifactPaneOpen = useAppStore((state) => state.artifactPaneOpen);
   const artifactPaneTab = useAppStore((state) => state.artifactPaneTab);
 
@@ -576,10 +575,9 @@ export function TerminalViewportManager() {
   }, [activeSurface, activeTerminalId]);
 
   const terminalSurfaceVisible =
-    (activeSurface === 'drawer' && terminalOpen) ||
-    (activeSurface === 'artifact' &&
-      artifactPaneOpen &&
-      artifactPaneTab === 'terminal');
+    activeSurface === 'artifact' &&
+    artifactPaneOpen &&
+    artifactPaneTab === 'terminal';
   const focusedTerminalId = terminalSurfaceVisible ? activeTerminalId : null;
   const focusedOwnerId =
     (focusedTerminalId && terminalOwners.get(focusedTerminalId)) ||
@@ -873,7 +871,7 @@ export function TerminalViewport({
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-center text-xs text-gray-400">
           <span>
             {activeSurface
-              ? `This terminal is displayed in the ${activeSurface === 'drawer' ? 'drawer' : 'Artifact Pane'}.`
+              ? 'This terminal is displayed in the Artifact Pane.'
               : 'No terminal renderer surface is active.'}
           </span>
           <button

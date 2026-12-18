@@ -996,6 +996,7 @@ impl LLMProviderManager {
             return Err(anyhow::anyhow!("LLM request failed: {}", error_text));
         }
 
+        const MAX_SSE_LINE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
         let mut stream = resp.bytes_stream();
         use futures_util::StreamExt;
         let mut byte_buf: Vec<u8> = Vec::new();
@@ -1014,6 +1015,15 @@ impl LLMProviderManager {
                 break;
             };
             let chunk_bytes = chunk_result?;
+
+            if byte_buf.len().saturating_add(utf8_remainder.len()).saturating_add(chunk_bytes.len())
+                > MAX_SSE_LINE_BUFFER_BYTES
+            {
+                return Err(anyhow::anyhow!(
+                    "LLM SSE line buffer exceeded {} bytes without a newline delimiter",
+                    MAX_SSE_LINE_BUFFER_BYTES
+                ));
+            }
 
             // Prepend any incomplete UTF-8 bytes from previous chunk
             if !utf8_remainder.is_empty() {
@@ -1038,6 +1048,10 @@ impl LLMProviderManager {
                     }
                     if let Ok(chunk) = serde_json::from_str::<ChatCompletionChunk>(data) {
                         on_chunk(chunk);
+                    } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                        if let Some(err_val) = val.get("error") {
+                            return Err(anyhow::anyhow!("LLM stream error: {}", err_val));
+                        }
                     }
                 }
             }

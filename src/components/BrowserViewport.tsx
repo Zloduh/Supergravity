@@ -23,7 +23,7 @@ import {
   useBrowserStore,
 } from '../stores/browserStore';
 import * as browserIpc from '../ipc/browser';
-import { isTauri } from '../utils/tauri';
+import { formatTauriError, isTauri } from '../utils/tauri';
 import { cn } from '../utils/cn';
 import type { BrowserSession, LogicalBounds } from '../types/browser';
 
@@ -107,9 +107,13 @@ export function BrowserViewport() {
 
   const [inputUrl, setInputUrl] = useState(activeSession?.url || '');
   const [consoleOpen, setConsoleOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
   const lastVisibleIdRef = useRef<string | null>(null);
+  const lastBoundsRef = useRef<LogicalBounds | null>(null);
+
+  const activeHud = activeSession ? agentActivityHud.get(activeSession.id) : undefined;
 
   useEffect(() => {
     let cleanup: (() => void) | undefined;
@@ -149,17 +153,32 @@ export function BrowserViewport() {
   // Sync native child webview visibility & active session switching
   useEffect(() => {
     if (!isTauri()) return;
+    let cancelled = false;
     const targetId = shouldShowNativeView && activeSession ? activeSession.id : null;
     const prevId = lastVisibleIdRef.current;
     if (prevId && prevId !== targetId) {
+      lastBoundsRef.current = null;
       void setVisible(prevId, false);
     }
     if (targetId) {
-      const b = measureBounds();
-      if (b) void setBounds(targetId, b);
-      void setVisible(targetId, true);
+      const syncAndShow = async () => {
+        const b = measureBounds();
+        if (b) {
+          lastBoundsRef.current = b;
+          await setBounds(targetId, b);
+        }
+        if (!cancelled) {
+          await setVisible(targetId, true);
+        }
+      };
+      void syncAndShow();
+    } else {
+      lastBoundsRef.current = null;
     }
     lastVisibleIdRef.current = targetId;
+    return () => {
+      cancelled = true;
+    };
   }, [shouldShowNativeView, activeSession?.id, measureBounds, setBounds, setVisible]);
 
   // Hide native child webview on unmount
@@ -168,11 +187,12 @@ export function BrowserViewport() {
       if (lastVisibleIdRef.current && isTauri()) {
         void setVisible(lastVisibleIdRef.current, false);
         lastVisibleIdRef.current = null;
+        lastBoundsRef.current = null;
       }
     };
   }, [setVisible]);
 
-  // ResizeObserver for smooth bounds synchronization
+  // ResizeObserver + layout/scroll sync for bounds synchronization
   useEffect(() => {
     if (!shouldShowNativeView || !activeSession) return;
     const el = viewportRef.current;
@@ -183,24 +203,48 @@ export function BrowserViewport() {
       rafRef.current = requestAnimationFrame(() => {
         rafRef.current = null;
         const b = measureBounds();
-        if (b) void setBounds(activeSession.id, b);
+        if (!b) return;
+        const prev = lastBoundsRef.current;
+        if (
+          prev &&
+          prev.x === b.x &&
+          prev.y === b.y &&
+          prev.width === b.width &&
+          prev.height === b.height
+        ) {
+          return;
+        }
+        lastBoundsRef.current = b;
+        void setBounds(activeSession.id, b);
       });
     };
 
     const observer = new ResizeObserver(syncBounds);
     observer.observe(el);
+    if (rootRef.current) observer.observe(rootRef.current);
     window.addEventListener('resize', syncBounds);
+    window.addEventListener('scroll', syncBounds, true);
     syncBounds();
 
     return () => {
       observer.disconnect();
       window.removeEventListener('resize', syncBounds);
+      window.removeEventListener('scroll', syncBounds, true);
       if (rafRef.current !== null) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
     };
-  }, [shouldShowNativeView, activeSession?.id, consoleOpen, measureBounds, setBounds]);
+  }, [
+    shouldShowNativeView,
+    activeSession?.id,
+    visibleSessions.length,
+    Boolean(browserError),
+    Boolean(activeHud),
+    consoleOpen,
+    measureBounds,
+    setBounds,
+  ]);
 
   // Refresh console logs periodically while Console drawer is open
   useEffect(() => {
@@ -224,7 +268,8 @@ export function BrowserViewport() {
         url: target,
         conversationId: activeConversationId,
         bounds,
-        visible: shouldShowNativeView,
+        // Keep hidden until the tab strip mounts and useEffect syncs post-layout bounds.
+        visible: isTauri() ? false : shouldShowNativeView,
       });
     }
   };
@@ -236,31 +281,54 @@ export function BrowserViewport() {
       url: 'about:blank',
       conversationId: activeConversationId,
       bounds,
-      visible: shouldShowNativeView,
+      visible: isTauri() && visibleSessions.length === 0 ? false : shouldShowNativeView,
     });
   };
 
   const handleOpenExternal = async () => {
-    if (!activeSession?.url) return;
-    if (isTauri()) {
-      await shellOpen(activeSession.url).catch(() => {});
-    } else {
-      window.open(activeSession.url, '_blank', 'noopener,noreferrer');
+    const url = activeSession?.url;
+    if (!url || !/^https?:\/\//i.test(url)) {
+      if (url) {
+        useBrowserStore.setState({
+          error: `Only http:// and https:// URLs can be opened externally (got "${url}").`,
+        });
+      }
+      return;
+    }
+    try {
+      if (isTauri()) {
+        await shellOpen(url);
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    } catch (err) {
+      useBrowserStore.setState({ error: formatTauriError(err) });
     }
   };
 
   const handlePopOut = async () => {
-    if (!activeSession?.url) return;
-    if (isTauri()) {
-      await browserIpc.browserPopOut(activeSession.url).catch(() => {});
-    } else {
-      window.open(activeSession.url, '_blank', 'noopener,noreferrer');
+    const url = activeSession?.url;
+    if (!url || !/^https?:\/\//i.test(url)) {
+      if (url) {
+        useBrowserStore.setState({
+          error: `Only http:// and https:// URLs can be popped out (got "${url}").`,
+        });
+      }
+      return;
+    }
+    try {
+      if (isTauri()) {
+        await browserIpc.browserPopOut(url);
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    } catch (err) {
+      useBrowserStore.setState({ error: formatTauriError(err) });
     }
   };
 
   const activeLogs = activeSession ? consoleLogs.get(activeSession.id) || [] : [];
   const errorCount = activeLogs.filter((l) => l.level === 'error').length;
-  const activeHud = activeSession ? agentActivityHud.get(activeSession.id) : undefined;
 
   const handleInsertLogsToChat = () => {
     if (activeLogs.length === 0) return;
@@ -273,10 +341,10 @@ export function BrowserViewport() {
   };
 
   return (
-    <div className="flex flex-col h-full animate-fade-in">
+    <div ref={rootRef} className="flex flex-col h-full min-h-0 overflow-hidden">
       {/* Multi-tab strip */}
       {visibleSessions.length > 0 && (
-        <div className="flex items-center gap-1 px-2 py-1.5 border-b border-gray-800/80 bg-gray-950/60 overflow-x-auto">
+        <div className="flex-shrink-0 flex items-center gap-1 px-2 py-1.5 border-b border-gray-800/80 bg-gray-950/60 overflow-x-auto">
           {visibleSessions.map((session) => {
             const isSelected = activeSession?.id === session.id;
             return (
@@ -325,7 +393,7 @@ export function BrowserViewport() {
 
       {/* Navigation toolbar */}
       <form
-        className="flex items-center gap-1.5 px-2.5 py-2 border-b border-gray-800/80 bg-gray-950/40"
+        className="flex-shrink-0 flex items-center gap-1.5 px-2.5 py-2 border-b border-gray-800/80 bg-gray-950/40"
         onSubmit={(e) => {
           e.preventDefault();
           void handleNavigateSubmit(inputUrl);
@@ -423,7 +491,7 @@ export function BrowserViewport() {
       </form>
 
       {browserError && (
-        <div className="flex items-center justify-between px-3 py-1.5 bg-red-950/50 border-b border-red-800/60 text-xs text-red-300">
+        <div className="flex-shrink-0 flex items-center justify-between px-3 py-1.5 bg-red-950/50 border-b border-red-800/60 text-xs text-red-300">
           <span className="truncate">{browserError}</span>
           <button
             type="button"
@@ -436,7 +504,7 @@ export function BrowserViewport() {
       )}
 
       {activeHud && (
-        <div className="flex items-center gap-2 px-3 py-1 bg-blue-950/60 border-b border-blue-800/50 text-[11px] text-blue-300">
+        <div className="flex-shrink-0 flex items-center gap-2 px-3 py-1 bg-blue-950/60 border-b border-blue-800/50 text-[11px] text-blue-300">
           <span className="w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse" />
           <span className="font-medium">Agent {activeHud.action}:</span>
           <span className="truncate text-blue-200/80">{activeHud.detail}</span>
@@ -478,7 +546,7 @@ export function BrowserViewport() {
 
       {/* Collapsible Console Drawer */}
       {consoleOpen && activeSession && (
-        <div className="h-44 border-t border-gray-800 bg-gray-950 flex flex-col">
+        <div className="flex-shrink-0 h-44 border-t border-gray-800 bg-gray-950 flex flex-col">
           <div className="flex items-center justify-between px-3 py-1 border-b border-gray-800/80 text-[11px] text-gray-400">
             <span>Console ({activeLogs.length})</span>
             <div className="flex items-center gap-2">

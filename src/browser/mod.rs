@@ -142,7 +142,48 @@ pub fn normalize_and_validate_url(raw: &str) -> Result<String> {
         .parse()
         .map_err(|e| anyhow!("Invalid URL '{}': {}", raw, e))?;
     match parsed.scheme() {
-        "http" | "https" | "about" => Ok(parsed.to_string()),
+        "http" | "https" | "about" => {
+            if let Some(host_str) = parsed.host_str() {
+                let lower_host = host_str.trim_end_matches('.').to_lowercase();
+                if lower_host == "metadata.google.internal"
+                    || lower_host == "metadata.goog"
+                    || lower_host.ends_with(".metadata.google.internal")
+                {
+                    return Err(anyhow!(
+                        "Blocked navigation to cloud metadata endpoint '{}'",
+                        host_str
+                    ));
+                }
+                let ip_candidate = host_str.trim_start_matches('[').trim_end_matches(']');
+                if let Ok(ip) = ip_candidate.parse::<std::net::IpAddr>() {
+                    let is_metadata = match ip {
+                        std::net::IpAddr::V4(v4) => {
+                            let o = v4.octets();
+                            (o[0] == 169 && o[1] == 254 && o[2] == 169 && o[3] == 254)
+                                || (o[0] == 169 && o[1] == 254 && o[2] == 170 && o[3] == 2)
+                                || (o[0] == 100 && o[1] == 100 && o[2] == 100 && o[3] == 200)
+                        }
+                        std::net::IpAddr::V6(v6) => {
+                            if let Some(mapped) = v6.to_ipv4_mapped() {
+                                let o = mapped.octets();
+                                (o[0] == 169 && o[1] == 254 && o[2] == 169 && o[3] == 254)
+                                    || (o[0] == 169 && o[1] == 254 && o[2] == 170 && o[3] == 2)
+                                    || (o[0] == 100 && o[1] == 100 && o[2] == 100 && o[3] == 200)
+                            } else {
+                                v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+                            }
+                        }
+                    };
+                    if is_metadata {
+                        return Err(anyhow!(
+                            "Blocked navigation to cloud metadata IP '{}'",
+                            ip
+                        ));
+                    }
+                }
+            }
+            Ok(parsed.to_string())
+        }
         other => Err(anyhow!(
             "Unsupported URL scheme '{}': only http://, https://, and about:blank are allowed",
             other
@@ -928,5 +969,13 @@ mod tests {
         mgr.close_sessions_for_conversation("conv-1").await.unwrap();
         assert!(mgr.list_sessions(Some("conv-1")).await.is_empty());
         assert_eq!(mgr.list_sessions(Some("conv-2")).await.len(), 1);
+    }
+
+    #[test]
+    fn normalize_and_validate_url_blocks_cloud_metadata_endpoints() {
+        assert!(normalize_and_validate_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(normalize_and_validate_url("http://[::ffff:169.254.169.254]/").is_err());
+        assert!(normalize_and_validate_url("http://metadata.google.internal/").is_err());
+        assert!(normalize_and_validate_url("https://example.com").is_ok());
     }
 }

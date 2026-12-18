@@ -47,10 +47,19 @@ async fn reload_servers_applies_config_edits_to_existing_server() {
         .unwrap();
 
     let mcp = MCPClientManager::new(config.clone()).await.unwrap();
-    config
-        .update(|c| {
-            c.mcp.servers = vec![stdio_server("srv1", "new-cmd")];
-        })
+    let mcp_json_path = home_dir.join(".supergravity").join("mcp_config.json");
+    let updated_json = serde_json::json!({
+        "mcpServers": {
+            "server-srv1": {
+                "id": "srv1",
+                "command": "new-cmd",
+                "args": [],
+                "enabled": true,
+                "auto_start": false
+            }
+        }
+    });
+    tokio::fs::write(&mcp_json_path, serde_json::to_vec_pretty(&updated_json).unwrap())
         .await
         .unwrap();
 

@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { RotateCcw, Columns, AlignJustify, FileCode, Check } from 'lucide-react';
 import type { FileChangeEntry } from '../types/agent';
 import * as fsIpc from '../ipc/fs';
-import { isTauri } from '../utils/tauri';
+import { isTauri, formatTauriError } from '../utils/tauri';
 import { cn } from '../utils/cn';
 
 interface DiffLine {
@@ -97,6 +97,7 @@ interface DiffViewerProps {
 export function DiffViewer({ change, onReverted, style }: DiffViewerProps) {
   const [mode, setMode] = useState<'unified' | 'split'>('unified');
   const [reverted, setReverted] = useState(false);
+  const [revertError, setRevertError] = useState<string | null>(null);
 
   const lines = useMemo(
     () => computeLineDiff(change.original_content || '', change.new_content || ''),
@@ -114,6 +115,7 @@ export function DiffViewer({ change, onReverted, style }: DiffViewerProps) {
   }, [lines]);
 
   const handleRevert = async () => {
+    setRevertError(null);
     if (isTauri()) {
       try {
         if (change.original_content !== undefined && change.original_content !== null) {
@@ -125,8 +127,9 @@ export function DiffViewer({ change, onReverted, style }: DiffViewerProps) {
         } else {
           await fsIpc.deletePath({ path: change.path, recursive: false });
         }
-      } catch {
-        // ignore revert error in mock environments
+      } catch (err) {
+        setRevertError(formatTauriError(err));
+        return;
       }
     }
     setReverted(true);
@@ -185,6 +188,12 @@ export function DiffViewer({ change, onReverted, style }: DiffViewerProps) {
           </button>
         </div>
       </div>
+
+      {revertError && (
+        <div className="px-3 py-1.5 bg-red-950/50 border-b border-red-800/60 text-[11px] text-red-300">
+          Revert failed: {revertError}
+        </div>
+      )}
 
       {mode === 'unified' ? (
         <div className="max-h-80 overflow-auto font-mono text-[11px] leading-5 select-text animate-fade-in">
