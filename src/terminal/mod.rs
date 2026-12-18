@@ -931,6 +931,57 @@ async fn terminate_terminal_process_session(pid: u32) -> Result<()> {
     Ok(())
 }
 
+fn find_executable_in_path(exe_name: &str, path_var: Option<&std::ffi::OsStr>) -> bool {
+    let Some(path_var) = path_var else {
+        return false;
+    };
+    std::env::split_paths(path_var)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .any(|dir| dir.join(exe_name).is_file())
+}
+
+fn resolve_windows_default_shell(
+    terminal_config: &crate::config::TerminalConfig,
+    path_var: Option<&std::ffi::OsStr>,
+) -> String {
+    // Only auto-prefer pwsh when no custom args are configured, since
+    // terminal_config.args may contain Windows PowerShell 5.1-only flags.
+    if terminal_config.args.is_empty() && find_executable_in_path("pwsh.exe", path_var) {
+        "pwsh.exe".to_string()
+    } else {
+        "powershell.exe".to_string()
+    }
+}
+
+pub(crate) fn resolve_terminal_shell_with_env(
+    request_shell: Option<&str>,
+    terminal_config: &crate::config::TerminalConfig,
+    is_windows: bool,
+    path_var: Option<&std::ffi::OsStr>,
+    unix_shell_var: Option<&str>,
+) -> String {
+    request_shell
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            terminal_config
+                .shell
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| {
+            if is_windows {
+                resolve_windows_default_shell(terminal_config, path_var)
+            } else {
+                unix_shell_var
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "/bin/sh".to_string())
+            }
+        })
+}
+
 pub struct TerminalManager {
     terminals: Arc<RwLock<HashMap<String, Terminal>>>,
     config: Arc<ConfigManager>,
@@ -984,23 +1035,30 @@ impl TerminalManager {
         }
     }
 
+    pub async fn resolve_default_shell(&self) -> String {
+        let terminal_config = self.config.get_terminal_config().await;
+        Self::resolve_shell_from_config(None, &terminal_config)
+    }
+
+    fn resolve_shell_from_config(
+        request_shell: Option<&str>,
+        terminal_config: &crate::config::TerminalConfig,
+    ) -> String {
+        let path_var = std::env::var_os("PATH");
+        let unix_shell = std::env::var("SHELL").ok();
+        resolve_terminal_shell_with_env(
+            request_shell,
+            terminal_config,
+            cfg!(windows),
+            path_var.as_deref(),
+            unix_shell.as_deref(),
+        )
+    }
+
     pub async fn spawn_terminal(&self, request: SpawnTerminalRequest) -> Result<Terminal> {
         let terminal_config = self.config.get_terminal_config().await;
 
-        let shell = request
-            .shell
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| terminal_config.shell.clone().filter(|s| !s.trim().is_empty()))
-            .unwrap_or_else(|| {
-                if cfg!(windows) {
-                    "powershell.exe".to_string()
-                } else {
-                    std::env::var("SHELL")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "/bin/sh".to_string())
-                }
-            });
+        let shell = Self::resolve_shell_from_config(request.shell.as_deref(), &terminal_config);
 
         let args = request.args.unwrap_or_else(|| terminal_config.args.clone());
         let cwd = request
@@ -4568,5 +4626,83 @@ print(f"RESULT:{k1 == curses.KEY_UP}:{k2 == curses.KEY_DOWN}", flush=True)
         assert!(!json.contains("viewport_text"));
         assert!(json.contains("changed_rows"));
         assert!(json.contains("highlighted_rows"));
+    }
+
+    #[test]
+    fn windows_default_shell_prefers_pwsh_when_on_path_and_falls_back_otherwise() {
+        let temp = TempDir::new().unwrap();
+        let pwsh_dir = temp.path().join("pwsh_bin");
+        let empty_dir = temp.path().join("empty_bin");
+        std::fs::create_dir_all(&pwsh_dir).unwrap();
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::write(pwsh_dir.join("pwsh.exe"), b"").unwrap();
+
+        let path_with_pwsh = std::env::join_paths([&pwsh_dir]).unwrap();
+        let path_without_pwsh = std::env::join_paths([&empty_dir]).unwrap();
+
+        let default_cfg = crate::config::TerminalConfig {
+            shell: None,
+            args: Vec::new(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            resolve_terminal_shell_with_env(None, &default_cfg, true, Some(&path_with_pwsh), None),
+            "pwsh.exe"
+        );
+        assert_eq!(
+            resolve_terminal_shell_with_env(
+                None,
+                &default_cfg,
+                true,
+                Some(&path_without_pwsh),
+                None
+            ),
+            "powershell.exe"
+        );
+        assert_eq!(
+            resolve_terminal_shell_with_env(None, &default_cfg, true, None, None),
+            "powershell.exe"
+        );
+
+        let args_cfg = crate::config::TerminalConfig {
+            shell: None,
+            args: vec!["-NoLogo".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_terminal_shell_with_env(None, &args_cfg, true, Some(&path_with_pwsh), None),
+            "powershell.exe"
+        );
+
+        let explicit_cfg = crate::config::TerminalConfig {
+            shell: Some(r"C:\Program Files\Git\bin\bash.exe".to_string()),
+            args: Vec::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_terminal_shell_with_env(None, &explicit_cfg, true, Some(&path_with_pwsh), None),
+            r"C:\Program Files\Git\bin\bash.exe"
+        );
+        assert_eq!(
+            resolve_terminal_shell_with_env(
+                Some("cmd.exe"),
+                &explicit_cfg,
+                true,
+                Some(&path_with_pwsh),
+                None
+            ),
+            "cmd.exe"
+        );
+
+        // Unix behavior remains unchanged ($SHELL or /bin/sh).
+        assert_eq!(
+            resolve_terminal_shell_with_env(None, &default_cfg, false, None, Some("/bin/zsh")),
+            "/bin/zsh"
+        );
+        assert_eq!(
+            resolve_terminal_shell_with_env(None, &default_cfg, false, None, None),
+            "/bin/sh"
+        );
     }
 }

@@ -2084,9 +2084,72 @@ impl AgentEngineInner {
             })
     }
 
+    fn current_os_label() -> &'static str {
+        if cfg!(target_os = "windows") {
+            "Windows"
+        } else if cfg!(target_os = "macos") {
+            "macOS"
+        } else {
+            "Linux"
+        }
+    }
+
+    fn shell_basename(shell: &str) -> &str {
+        shell
+            .trim()
+            .rsplit(['/', '\\'])
+            .find(|segment| !segment.is_empty())
+            .unwrap_or(shell.trim())
+    }
+
+    fn build_shell_context_prompt(os_label: &str, is_windows: bool, interactive_shell: &str) -> String {
+        let run_shell = if is_windows { "cmd /C" } else { "bash -c" };
+        let basename = Self::shell_basename(interactive_shell);
+        let basename_lower = basename.to_ascii_lowercase();
+
+        let terminal_guidance = match basename_lower.as_str() {
+            "powershell.exe" | "powershell" => format!(
+                "Windows PowerShell 5.1 ({basename}). && and || are NOT valid statement separators; chain commands with ; or if ($?) {{ ... }}, and avoid GNU-only flags."
+            ),
+            "pwsh.exe" | "pwsh" => format!(
+                "PowerShell 7+ ({basename}). Supports && and ||; use PowerShell syntax rather than bash-only builtins."
+            ),
+            "cmd.exe" | "cmd" => format!(
+                "Windows Command Prompt ({basename}). Supports && and ||; use cmd syntax rather than POSIX or PowerShell syntax."
+            ),
+            "bash.exe" | "bash" => format!(
+                "Bash ({basename}). Supports POSIX/Bash syntax (&&, ||, etc.)."
+            ),
+            "zsh" | "zsh.exe" => format!(
+                "Zsh ({basename}). Supports POSIX/Zsh syntax (&&, ||, etc.)."
+            ),
+            _ => format!("{basename}. Use command syntax compatible with {basename}."),
+        };
+
+        format!(
+            "\nShell & Environment:\n\
+            - OS: {os_label}\n\
+            - run_shell_command executes via {run_shell}.\n\
+            - Interactive terminals (open_terminal / write_terminal): {terminal_guidance} (resolved: {interactive_shell})\n"
+        )
+    }
+
     async fn build_system_prompt(&self, conv: &Conversation, extra: Option<&str>) -> String {
         let query = latest_user_query(conv);
-        let has_terminal = self.conversation_has_terminal(&conv.id).await;
+        let terminals = self.terminal_manager.list_terminals().await;
+        let has_terminal = terminals.iter().any(|t| {
+            t.conversation_id.as_deref() == Some(conv.id.as_str())
+                || t.conversation_id.is_none()
+        });
+        let interactive_shell = terminals
+            .iter()
+            .find(|t| t.conversation_id.as_deref() == Some(conv.id.as_str()))
+            .or_else(|| terminals.iter().find(|t| t.conversation_id.is_none()))
+            .map(|t| t.shell.clone());
+        let interactive_shell = match interactive_shell {
+            Some(shell) => shell,
+            None => self.terminal_manager.resolve_default_shell().await,
+        };
         let packs = resolve_builtin_packs(conv, has_terminal);
         let extra_hints: Vec<&str> = if packs.terminal {
             vec!["terminal tui"]
@@ -2135,6 +2198,11 @@ impl AgentEngineInner {
                 "\nInteractive terminals: Call open_terminal to launch an interactive PTY/TUI session; full terminal inspection, screen-diff, watch, and TUI co-op tools activate automatically once a terminal is open or requested.\n",
             );
         }
+        prompt.push_str(&Self::build_shell_context_prompt(
+            Self::current_os_label(),
+            cfg!(windows),
+            &interactive_shell,
+        ));
         prompt.push_str(&format!("\nActive Workspace: {}\n", ws));
         prompt.push_str(&format!("Artifact & Brain Directory: {}\n", brain.to_string_lossy()));
 
@@ -5124,12 +5192,12 @@ impl AgentEngineInner {
 
                 match cmd {
                     Some(c) if !c.trim().is_empty() => format!(
-                        "Opened interactive terminal {} in Aux Pane Terminal tab and started: {}",
-                        terminal.id, c
+                        "Opened interactive terminal {} (shell: {}) in Aux Pane Terminal tab and started: {}",
+                        terminal.id, terminal.shell, c
                     ),
                     _ => format!(
-                        "Opened interactive terminal {} in Aux Pane Terminal tab.",
-                        terminal.id
+                        "Opened interactive terminal {} (shell: {}) in Aux Pane Terminal tab.",
+                        terminal.id, terminal.shell
                     ),
                 }
             }
@@ -9981,6 +10049,92 @@ mod tests {
         let orch_intent = resolve_builtin_packs(&make_conv("spawn a subagent and schedule a cron check"), false);
         assert!(!orch_intent.terminal);
         assert!(orch_intent.orchestration);
+    }
+
+    #[test]
+    fn shell_context_prompt_warns_only_for_powershell_51_basename() {
+        let ps51 = AgentEngineInner::build_shell_context_prompt(
+            "Windows",
+            true,
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        );
+        assert!(ps51.contains("Shell & Environment:"));
+        assert!(ps51.contains("OS: Windows"));
+        assert!(ps51.contains("run_shell_command executes via cmd /C."));
+        assert!(ps51.contains("Windows PowerShell 5.1 (powershell.exe)"));
+        assert!(ps51.contains("&& and || are NOT valid statement separators"));
+        assert!(ps51.contains("if ($?)"));
+
+        let pwsh = AgentEngineInner::build_shell_context_prompt("Windows", true, "pwsh.exe");
+        assert!(pwsh.contains("PowerShell 7+ (pwsh.exe)"));
+        assert!(!pwsh.contains("NOT valid statement separators"));
+
+        let git_bash = AgentEngineInner::build_shell_context_prompt(
+            "Windows",
+            true,
+            r"C:\Program Files\Git\bin\bash.exe",
+        );
+        assert!(git_bash.contains("Bash (bash.exe)"));
+        assert!(!git_bash.contains("NOT valid statement separators"));
+
+        let mac_zsh = AgentEngineInner::build_shell_context_prompt("macOS", false, "/bin/zsh");
+        assert!(mac_zsh.contains("OS: macOS"));
+        assert!(mac_zsh.contains("run_shell_command executes via bash -c."));
+        assert!(mac_zsh.contains("Zsh (zsh)"));
+        assert!(!mac_zsh.contains("NOT valid statement separators"));
+    }
+
+    #[tokio::test]
+    async fn build_system_prompt_always_includes_shell_context_without_attached_terminal() {
+        let _lock = TEST_ENV_LOCK.lock().await;
+        let temp = tempfile::TempDir::new().unwrap();
+        let (_restore, _home) = isolate_home(&temp).await;
+        let config_path = temp.path().join("config.toml");
+        let config = crate::config::ConfigManager::new_with_path(&config_path)
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone())
+            .await
+            .unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone())
+            .await
+            .unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone())
+            .await
+            .unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals)
+            .await
+            .unwrap();
+
+        let now = chrono::Utc::now();
+        let conv = Conversation {
+            id: "conv-shell-ctx".to_string(),
+            title: "Shell context test".to_string(),
+            messages: vec![],
+            archived_messages: vec![],
+            created_at: now,
+            updated_at: now,
+            system_prompt: None,
+            provider_id: None,
+            model: None,
+            workspace_path: Some(temp.path().to_string_lossy().to_string()),
+            project_id: None,
+            worktree_mode: None,
+            worktree_paths: vec![],
+            files_changed: vec![],
+            subagents: vec![],
+            background_tasks: vec![],
+            acceptance_criteria: vec![],
+            compacted_summary: None,
+        };
+
+        let prompt = engine.inner.build_system_prompt(&conv, None).await;
+        assert!(prompt.contains("Shell & Environment:"));
+        assert!(prompt.contains("run_shell_command executes via"));
+        assert!(prompt.contains("Interactive terminals (open_terminal / write_terminal):"));
     }
 }
 

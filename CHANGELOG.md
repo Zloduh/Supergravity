@@ -5,6 +5,43 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.28] - 2026-12-18
+
+### Summary
+
+Fixes broken shell commands on Windows terminals by preferring PowerShell 7
+when installed and making the agent aware of which shell and OS it is driving,
+so commands like `cd X && Y` no longer fail with parse errors on Windows
+PowerShell 5.1.
+
+### Fixed
+
+- **Windows interactive terminals prefer PowerShell 7 (`pwsh`):** On Windows,
+  interactive terminals now launch `pwsh.exe` when installed on `PATH` (unless
+  custom terminal arguments or an explicit shell are configured), falling back
+  to Windows PowerShell 5.1 (`powershell.exe`).
+- **Agent shell and OS awareness:** The agent is now informed of the host OS
+  and which shell it is driving—including that `run_shell_command` uses
+  `cmd /C` on Windows (`bash -c` elsewhere)—and receives an explicit warning
+  that `&&` and `||` are invalid in Windows PowerShell 5.1, preventing commands
+  like `cd X && Y` from failing with `"The token '&&' is not a valid statement
+  separator"`.
+- **Shell reported on terminal open:** `open_terminal` results now report which
+  shell was opened.
+
+### Upgrade and compatibility notes
+
+- Users with Windows PowerShell 7 installed will get `pwsh` as the default
+  interactive terminal shell; pin a shell explicitly in terminal settings to
+  keep a different default. Users with custom terminal arguments configured
+  keep `powershell.exe` as before.
+
+### Known issues
+
+- The `pwsh` preference and PowerShell banner readiness handling are verified
+  by unit tests on macOS only; verification on real Windows 10/11 hosts is
+  tracked in the backlog before broader rollout claims.
+
 ## [0.1.27] - 2026-12-17
 
 ### Summary
