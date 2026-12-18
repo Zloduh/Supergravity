@@ -386,7 +386,7 @@ async fn eval_js_native(webview: &tauri::Webview, script: &str) -> Result<serde_
                 None::<&webkit2gtk::gio::Cancellable>,
                 move |res| {
                     let mapped = match res {
-                        Ok(val) => Ok(val.to_str().to_string()),
+                        Ok(val) => Ok(val.to_string()),
                         Err(e) => Err(anyhow!("WebKitGTK evaluate_javascript failed: {}", e)),
                     };
                     if let Ok(mut guard) = tx_cell.lock() {
