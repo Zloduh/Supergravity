@@ -5,6 +5,59 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.31] - 2026-12-19
+
+### Summary
+
+Security hardening and reliability improvements: an SSRF vector in `fetch_url`
+redirects is closed, unbounded output buffering is eliminated, browser script
+evaluation now supports `await`, and no-project chats get a proper scratch
+workspace instead of defaulting to `System32`.
+
+### Fixed
+
+- **SSRF redirect DNS bypass in `fetch_url`:** Redirects are now validated with
+  full DNS resolution on every hop, blocking 302 redirects to cloud metadata
+  endpoints (`169.254.169.254`). Previously the redirect handler checked only
+  the URL literal, allowing a public hostname that resolved to a metadata IP to
+  bypass the block.
+- **`evaluate_script` fails silently on top-level `await`:** Scripts containing
+  `await` now use an async Promise + polling path instead of a synchronous IIFE
+  that produced an opaque "Unknown JavaScript error." `wait_for` timeouts now
+  include the waited condition, current URL, loading state, and a page-text
+  snippet for faster diagnosis.
+- **No-project chats default workspace is `C:\WINDOWS\system32`:** Commands in
+  conversations without an active project now run in a per-conversation scratch
+  directory (`<brain>/<conv_id>/scratch`) instead of being blocked or landing
+  in System32.
+- **Unbounded memory growth from single-line output:** Background command output
+  is now read in 4096-byte chunks with an immediate cap check, replacing the
+  previous `BufReader::lines()` that buffered an entire line in RAM before any
+  limit was applied. Duplicate stdout/stderr reader loops are consolidated into
+  a single shared helper.
+
+### Changed
+
+- **Shared HTTP client for web searches:** `search_web` reuses a persistent
+  `reqwest::Client` instead of constructing a new TLS-enabled client per call,
+  reducing latency on repeated searches.
+- **Cloud metadata IP check deduplicated:** The IP-range validation previously
+  duplicated between the agent web module and the browser module now lives in
+  one place, preventing future drift.
+
+### Upgrade and compatibility notes
+
+None. No configuration migration or API changes.
+
+### Known issues
+
+- Windows `write_terminal` key delivery does not reach foreground child
+  processes (keys go to PowerShell's PSReadLine rather than the child's stdin).
+  Tracked for ConPTY implementation; requires a Windows host to fix and verify.
+- Windows `cmd /C` quoting mangles nested quotes in `run_command`. Tracked for
+  Windows-host testing.
+- Linux and Windows native bundle verification pending on respective hosts.
+
 ## [0.1.30] - 2026-12-19
 
 ### Summary

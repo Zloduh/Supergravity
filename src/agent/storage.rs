@@ -49,6 +49,10 @@ impl AgentEngineInner {
         Self::brain_root().join(conversation_id)
     }
 
+    pub(super) fn no_project_scratch_dir(conversation_id: &str) -> PathBuf {
+        Self::brain_dir(conversation_id).join("scratch")
+    }
+
     pub(super) fn brain_key_path() -> PathBuf {
         Self::brain_root().join("key")
     }

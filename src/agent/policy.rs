@@ -370,6 +370,13 @@ impl AgentEngineInner {
 
         // Sandbox scope check — runs even for user-approved commands.
         if agent_cfg.sandbox_enabled {
+            let is_no_project_chat = project.is_none()
+                && conversation.as_ref().is_none_or(|c| {
+                    c.workspace_path.as_deref().is_none_or(str::is_empty)
+                        && c.worktree_paths.is_empty()
+                });
+            let scratch_dir = Self::no_project_scratch_dir(conversation_id);
+            let scratch_str = scratch_dir.to_string_lossy();
             let in_scope = match effective_cwd {
                 Some(w) => {
                     let conv_in_scope = conversation.as_ref().is_some_and(|c| {
@@ -392,9 +399,11 @@ impl AgentEngineInner {
                                 .iter()
                                 .any(|allowed_path| path_is_within_scope(w, allowed_path))
                     });
-                    conv_in_scope || project_in_scope
+                    let scratch_in_scope =
+                        is_no_project_chat && path_is_within_scope(w, &scratch_str);
+                    conv_in_scope || project_in_scope || scratch_in_scope
                 }
-                None => false,
+                None => is_no_project_chat,
             };
             if !in_scope && !is_allowlisted {
                 return Err(format!(

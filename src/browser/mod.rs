@@ -156,25 +156,7 @@ pub fn normalize_and_validate_url(raw: &str) -> Result<String> {
                 }
                 let ip_candidate = host_str.trim_start_matches('[').trim_end_matches(']');
                 if let Ok(ip) = ip_candidate.parse::<std::net::IpAddr>() {
-                    let is_metadata = match ip {
-                        std::net::IpAddr::V4(v4) => {
-                            let o = v4.octets();
-                            (o[0] == 169 && o[1] == 254 && o[2] == 169 && o[3] == 254)
-                                || (o[0] == 169 && o[1] == 254 && o[2] == 170 && o[3] == 2)
-                                || (o[0] == 100 && o[1] == 100 && o[2] == 100 && o[3] == 200)
-                        }
-                        std::net::IpAddr::V6(v6) => {
-                            if let Some(mapped) = v6.to_ipv4_mapped() {
-                                let o = mapped.octets();
-                                (o[0] == 169 && o[1] == 254 && o[2] == 169 && o[3] == 254)
-                                    || (o[0] == 169 && o[1] == 254 && o[2] == 170 && o[3] == 2)
-                                    || (o[0] == 100 && o[1] == 100 && o[2] == 100 && o[3] == 200)
-                            } else {
-                                v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
-                            }
-                        }
-                    };
-                    if is_metadata {
+                    if crate::agent::web::is_cloud_metadata_ip(ip) {
                         return Err(anyhow!(
                             "Blocked navigation to cloud metadata IP '{}'",
                             ip

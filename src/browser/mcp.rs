@@ -404,8 +404,33 @@ impl InProcessMcpServer for BrowserMcpServer {
                             })));
                         }
                         if tokio::time::Instant::now() >= deadline {
+                            let condition = if let Some(sel) = selector {
+                                format!("selector {sel:?}")
+                            } else if let Some(txt) = text {
+                                format!("text {txt:?}")
+                            } else {
+                                "page load".to_string()
+                            };
+                            let current = self.browser_manager.get_session(&session.id).await;
+                            let snippet = self
+                                .browser_manager
+                                .eval_js(
+                                    &session.id,
+                                    "return (document.body && document.body.innerText ? document.body.innerText.replace(/\\s+/g, ' ').trim().slice(0, 200) : '');",
+                                )
+                                .await
+                                .ok()
+                                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                                .unwrap_or_default();
+                            let detail = match current {
+                                Some(s) => format!(
+                                    "url={}, loading={}, text={:?}",
+                                    s.url, s.is_loading, snippet
+                                ),
+                                None => format!("text={:?}", snippet),
+                            };
                             return Ok(Self::err_msg(format!(
-                                "Timed out after {timeout_ms}ms waiting for condition"
+                                "Timed out after {timeout_ms}ms waiting for {condition} ({detail})"
                             )));
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(150)).await;

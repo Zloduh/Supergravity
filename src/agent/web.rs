@@ -15,7 +15,7 @@ pub(super) enum FetchUrlPolicy {
     Blocked(String),
 }
 
-fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let octets = v4.octets();
@@ -114,6 +114,19 @@ pub(super) fn validate_fetch_url(raw_url: &str) -> FetchUrlPolicy {
 }
 
 pub(super) async fn validate_fetch_url_with_dns(raw_url: &str) -> FetchUrlPolicy {
+    validate_fetch_url_with_resolver(raw_url, |host, port| async move {
+        tokio::net::lookup_host((host, port))
+            .await
+            .map(|addrs| addrs.collect::<Vec<_>>())
+    })
+    .await
+}
+
+async fn validate_fetch_url_with_resolver<F, Fut>(raw_url: &str, resolver: F) -> FetchUrlPolicy
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>>,
+{
     let base = validate_fetch_url(raw_url);
     if !matches!(base, FetchUrlPolicy::Allowed) {
         return base;
@@ -125,10 +138,9 @@ pub(super) async fn validate_fetch_url_with_dns(raw_url: &str) -> FetchUrlPolicy
         return base;
     };
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let lookup_target = (host, port);
     if let Ok(Ok(addrs)) = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        tokio::net::lookup_host(lookup_target),
+        resolver(host.to_string(), port),
     )
     .await
     {
@@ -184,11 +196,7 @@ impl AgentEngineInner {
             query.to_string()
         };
         let llm_cfg = self.config.get_llm_config().await;
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .user_agent("Supergravity/0.1")
-            .build()
-            .unwrap_or_default();
+        let client = &self.http_client;
 
         if let Some(searxng) = llm_cfg.searxng_url {
             if !searxng.trim().is_empty() {
@@ -248,101 +256,129 @@ impl AgentEngineInner {
     }
 
     pub(super) async fn execute_fetch_url(&self, url: &str, max_chars: usize) -> String {
-        const MAX_FETCH_BODY_BYTES: usize = 2 * 1024 * 1024;
-        let initial_policy = validate_fetch_url_with_dns(url).await;
-        if let FetchUrlPolicy::Blocked(reason) = &initial_policy {
-            return format!("Fetch blocked: {}", reason);
-        }
-        let allow_private_redirects = matches!(initial_policy, FetchUrlPolicy::RequiresApproval);
+        fetch_url_with_resolver(&self.fetch_client, url, max_chars, |host, port| async move {
+            tokio::net::lookup_host((host, port))
+                .await
+                .map(|addrs| addrs.collect::<Vec<_>>())
+        })
+        .await
+    }
+}
 
-        let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 10 {
-                return attempt.error("too many redirects");
-            }
-            match validate_fetch_url(attempt.url().as_str()) {
-                FetchUrlPolicy::Allowed => attempt.follow(),
-                FetchUrlPolicy::RequiresApproval if allow_private_redirects => attempt.follow(),
-                FetchUrlPolicy::RequiresApproval => {
-                    attempt.error("redirect to local/private network address blocked")
-                }
-                FetchUrlPolicy::Blocked(reason) => attempt.error(reason),
-            }
-        });
+async fn fetch_url_with_resolver<F, Fut>(
+    client: &reqwest::Client,
+    url: &str,
+    max_chars: usize,
+    resolver: F,
+) -> String
+where
+    F: Fn(String, u16) -> Fut + Clone,
+    Fut: std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>>,
+{
+    const MAX_FETCH_BODY_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_REDIRECTS: usize = 10;
 
-        let client = match reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .redirect(redirect_policy)
-            .user_agent("Supergravity/0.1")
-            .build()
-        {
-            Ok(c) => c,
-            Err(e) => return format!("Fetch failed: could not build HTTP client: {}", e),
+    let initial_policy = validate_fetch_url_with_resolver(url, resolver.clone()).await;
+    if let FetchUrlPolicy::Blocked(reason) = &initial_policy {
+        return format!("Fetch blocked: {}", reason);
+    }
+    let allow_private_redirects = matches!(initial_policy, FetchUrlPolicy::RequiresApproval);
+
+    let mut current_url = url.to_string();
+    let mut redirects = 0usize;
+
+    let mut resp = loop {
+        let r = match client.get(&current_url).send().await {
+            Ok(r) => r,
+            Err(e) => return format!("Fetch error: {}", e),
         };
-
-        match client.get(url).send().await {
-            Ok(mut resp) => {
-                if !resp.status().is_success() {
-                    return format!("Fetch failed: HTTP {}", resp.status());
-                }
-                let content_type = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_lowercase();
-                let mut raw_bytes: Vec<u8> = Vec::new();
-                let mut body_byte_truncated = false;
-                loop {
-                    match resp.chunk().await {
-                        Ok(Some(chunk)) => {
-                            let remaining = MAX_FETCH_BODY_BYTES.saturating_sub(raw_bytes.len());
-                            if remaining == 0 {
-                                body_byte_truncated = true;
-                                break;
-                            }
-                            if chunk.len() > remaining {
-                                raw_bytes.extend_from_slice(&chunk[..remaining]);
-                                body_byte_truncated = true;
-                                break;
-                            }
-                            raw_bytes.extend_from_slice(&chunk);
-                        }
-                        Ok(None) => break,
-                        Err(e) => return format!("Fetch error reading body: {}", e),
-                    }
-                }
-                let text = String::from_utf8_lossy(&raw_bytes).into_owned();
-                let body = if content_type.contains("text/html")
-                    || content_type.contains("application/xhtml")
-                {
-                    let mut md = String::new();
-                    if let Some(title) = html_convert::extract_title(&text) {
-                        md.push_str(&format!("# {}\n\n", title));
-                    }
-                    md.push_str(&format!("Source: {}\n\n", url));
-                    md.push_str(&html_convert::html_to_markdown(&text));
-                    md
-                } else {
-                    // JSON, XML, plain text and anything else: raw body.
-                    text
-                };
-                if body.len() > max_chars {
-                    format!(
-                        "{}... [truncated to {} chars]",
-                        truncate_at_char_boundary(&body, max_chars),
-                        max_chars
-                    )
-                } else if body_byte_truncated {
-                    format!(
-                        "{}... [response body capped at {} bytes]",
-                        body, MAX_FETCH_BODY_BYTES
-                    )
-                } else {
-                    body
-                }
-            }
-            Err(e) => format!("Fetch error: {}", e),
+        if !r.status().is_redirection() {
+            break r;
         }
+        if redirects >= MAX_REDIRECTS {
+            return "Fetch error: too many redirects".to_string();
+        }
+        let Some(loc) = r
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+        else {
+            break r;
+        };
+        let next_url = match url::Url::parse(&current_url).and_then(|base| base.join(loc)) {
+            Ok(u) => u.to_string(),
+            Err(e) => return format!("Fetch error: invalid redirect URL '{}': {}", loc, e),
+        };
+        match validate_fetch_url_with_resolver(&next_url, resolver.clone()).await {
+            FetchUrlPolicy::Allowed => {}
+            FetchUrlPolicy::RequiresApproval if allow_private_redirects => {}
+            FetchUrlPolicy::RequiresApproval => {
+                return "Fetch blocked: redirect to local/private network address blocked".to_string();
+            }
+            FetchUrlPolicy::Blocked(reason) => {
+                return format!("Fetch blocked: {}", reason);
+            }
+        }
+        redirects += 1;
+        current_url = next_url;
+    };
+
+    if !resp.status().is_success() {
+        return format!("Fetch failed: HTTP {}", resp.status());
+    }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    let mut raw_bytes: Vec<u8> = Vec::new();
+    let mut body_byte_truncated = false;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = MAX_FETCH_BODY_BYTES.saturating_sub(raw_bytes.len());
+                if remaining == 0 {
+                    body_byte_truncated = true;
+                    break;
+                }
+                if chunk.len() > remaining {
+                    raw_bytes.extend_from_slice(&chunk[..remaining]);
+                    body_byte_truncated = true;
+                    break;
+                }
+                raw_bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => return format!("Fetch error reading body: {}", e),
+        }
+    }
+    let text = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let body = if content_type.contains("text/html") || content_type.contains("application/xhtml") {
+        let mut md = String::new();
+        if let Some(title) = html_convert::extract_title(&text) {
+            md.push_str(&format!("# {}\n\n", title));
+        }
+        md.push_str(&format!("Source: {}\n\n", current_url));
+        md.push_str(&html_convert::html_to_markdown(&text));
+        md
+    } else {
+        // JSON, XML, plain text and anything else: raw body.
+        text
+    };
+    if body.len() > max_chars {
+        format!(
+            "{}... [truncated to {} chars]",
+            truncate_at_char_boundary(&body, max_chars),
+            max_chars
+        )
+    } else if body_byte_truncated {
+        format!(
+            "{}... [response body capped at {} bytes]",
+            body, MAX_FETCH_BODY_BYTES
+        )
+    } else {
+        body
     }
 }
 
@@ -364,5 +400,41 @@ mod tests {
             validate_fetch_url("http://[::ffff:127.0.0.1]:8080/"),
             FetchUrlPolicy::RequiresApproval
         ));
+    }
+
+    #[tokio::test]
+    async fn fetch_url_blocks_redirect_to_hostname_resolving_to_metadata_ip() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://evil-redirect.example/latest/meta-data/\r\nContent-Length: 0\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let url = format!("http://127.0.0.1:{}/start", addr.port());
+        let result = fetch_url_with_resolver(&client, &url, 10_000, |host, port| async move {
+            if host == "evil-redirect.example" {
+                let ip: IpAddr = "169.254.169.254".parse().unwrap();
+                Ok(vec![std::net::SocketAddr::new(ip, port)])
+            } else {
+                Ok(vec![])
+            }
+        })
+        .await;
+
+        assert!(
+            result.contains("Fetch blocked: cloud metadata IP '169.254.169.254'"),
+            "expected metadata redirect block, got: {result}"
+        );
     }
 }

@@ -217,7 +217,26 @@ impl BrowserBackend for WryBrowserBackend {
     ) -> BoxFuture<'a, Result<serde_json::Value>> {
         Box::pin(async move {
             let webview = Self::get_webview(app, session_id)?;
-            eval_js_native(&webview, script).await
+            match eval_js_native(&webview, &wrap_eval_script(script)).await? {
+                EvalOutcome::Done(val) => Ok(val),
+                EvalOutcome::Pending(id) => {
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+                    let poll_script = wrap_poll_script(&id);
+                    loop {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(anyhow!(
+                                "Timed out after 15s waiting for async JavaScript Promise to settle"
+                            ));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        match eval_js_native(&webview, &poll_script).await? {
+                            EvalOutcome::Done(val) => return Ok(val),
+                            EvalOutcome::Pending(_) => continue,
+                        }
+                    }
+                }
+            }
         })
     }
 
@@ -233,11 +252,63 @@ impl BrowserBackend for WryBrowserBackend {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum EvalOutcome {
+    Done(serde_json::Value),
+    Pending(String),
+}
+
+fn contains_await_token(script: &str) -> bool {
+    let bytes = script.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut i = 0;
+    while let Some(pos) = script[i..].find("await") {
+        let start = i + pos;
+        let end = start + 5;
+        let left_ok = start == 0 || !is_ident(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_ident(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        i = end;
+    }
+    false
+}
+
 fn wrap_eval_script(script: &str) -> String {
+    if contains_await_token(script) {
+        let id = uuid::Uuid::new_v4().to_string();
+        return format!(
+            r#"(function() {{
+  try {{
+    const __id = {id:?};
+    window.__sg_eval = window.__sg_eval || {{}};
+    window.__sg_eval[__id] = {{ done: false }};
+    Promise.resolve().then(async function() {{ {script} }}).then(
+      function(v) {{ window.__sg_eval[__id] = {{ done: true, ok: true, value: v === undefined ? null : v }}; }},
+      function(err) {{ window.__sg_eval[__id] = {{ done: true, ok: false, error: String(err && err.stack ? err.stack : err) }}; }}
+    );
+    return JSON.stringify({{ pending: __id }});
+  }} catch (err) {{
+    return JSON.stringify({{ ok: false, error: String(err && err.stack ? err.stack : err) }});
+  }}
+}})()"#
+        );
+    }
     format!(
         r#"(function() {{
   try {{
     const __res = (function() {{ {script} }})();
+    if (__res && typeof __res.then === 'function') {{
+      const __id = 'p_' + Math.random().toString(36).slice(2) + Date.now();
+      window.__sg_eval = window.__sg_eval || {{}};
+      window.__sg_eval[__id] = {{ done: false }};
+      __res.then(
+        function(v) {{ window.__sg_eval[__id] = {{ done: true, ok: true, value: v === undefined ? null : v }}; }},
+        function(err) {{ window.__sg_eval[__id] = {{ done: true, ok: false, error: String(err && err.stack ? err.stack : err) }}; }}
+      );
+      return JSON.stringify({{ pending: __id }});
+    }}
     return JSON.stringify({{ ok: true, value: __res === undefined ? null : __res }});
   }} catch (err) {{
     return JSON.stringify({{ ok: false, error: String(err && err.stack ? err.stack : err) }});
@@ -246,11 +317,40 @@ fn wrap_eval_script(script: &str) -> String {
     )
 }
 
-fn parse_wrapped_eval_result(raw: &str) -> Result<serde_json::Value> {
-    let parsed: serde_json::Value = serde_json::from_str(raw)
+fn wrap_poll_script(id: &str) -> String {
+    format!(
+        r#"(function() {{
+  const __id = {id:?};
+  const __map = window.__sg_eval;
+  const __entry = __map && __map[__id];
+  if (!__entry) {{
+    return JSON.stringify({{ ok: false, error: 'Async evaluation state lost (page may have navigated)' }});
+  }}
+  if (!__entry.done) {{
+    return JSON.stringify({{ pending: __id }});
+  }}
+  delete __map[__id];
+  return JSON.stringify(__entry);
+}})()"#
+    )
+}
+
+fn parse_eval_outcome(raw: &str) -> Result<EvalOutcome> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Err(anyhow!(
+            "JavaScript evaluation returned null (possible syntax error or page CSP restriction)"
+        ));
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed)
         .map_err(|e| anyhow!("Failed to parse JS evaluation result '{}': {}", raw, e))?;
+    if let Some(pending_id) = parsed.get("pending").and_then(|v| v.as_str()) {
+        return Ok(EvalOutcome::Pending(pending_id.to_string()));
+    }
     if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-        Ok(parsed.get("value").cloned().unwrap_or(serde_json::Value::Null))
+        Ok(EvalOutcome::Done(
+            parsed.get("value").cloned().unwrap_or(serde_json::Value::Null),
+        ))
     } else {
         let err_msg = parsed
             .get("error")
@@ -261,13 +361,13 @@ fn parse_wrapped_eval_result(raw: &str) -> Result<serde_json::Value> {
 }
 
 #[cfg(target_os = "macos")]
-async fn eval_js_native(webview: &tauri::Webview, script: &str) -> Result<serde_json::Value> {
+async fn eval_js_native(webview: &tauri::Webview, wrapped: &str) -> Result<EvalOutcome> {
     use objc2::runtime::AnyObject;
     use objc2::{msg_send, ClassType};
     use objc2_foundation::{NSError, NSString};
     use objc2_web_kit::WKWebView;
 
-    let wrapped = wrap_eval_script(script);
+    let wrapped = wrapped.to_string();
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<String>>();
     let tx_cell = std::sync::Mutex::new(Some(tx));
 
@@ -309,7 +409,7 @@ async fn eval_js_native(webview: &tauri::Webview, script: &str) -> Result<serde_
         .await
         .map_err(|_| anyhow!("Timed out waiting for WKWebView JS evaluation"))?
         .map_err(|_| anyhow!("WKWebView JS evaluation channel closed"))??;
-    parse_wrapped_eval_result(&raw)
+    parse_eval_outcome(&raw)
 }
 
 #[cfg(target_os = "macos")]
@@ -369,10 +469,10 @@ async fn take_screenshot_native(webview: &tauri::Webview) -> Result<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
-async fn eval_js_native(webview: &tauri::Webview, script: &str) -> Result<serde_json::Value> {
+async fn eval_js_native(webview: &tauri::Webview, wrapped: &str) -> Result<EvalOutcome> {
     use webkit2gtk::WebViewExt;
 
-    let wrapped = wrap_eval_script(script);
+    let wrapped = wrapped.to_string();
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<String>>();
     let tx_cell = std::sync::Mutex::new(Some(tx));
 
@@ -403,7 +503,7 @@ async fn eval_js_native(webview: &tauri::Webview, script: &str) -> Result<serde_
         .await
         .map_err(|_| anyhow!("Timed out waiting for WebKitGTK JS evaluation"))?
         .map_err(|_| anyhow!("WebKitGTK JS evaluation channel closed"))??;
-    parse_wrapped_eval_result(&raw)
+    parse_eval_outcome(&raw)
 }
 
 #[cfg(target_os = "linux")]
@@ -448,11 +548,11 @@ async fn take_screenshot_native(webview: &tauri::Webview) -> Result<Vec<u8>> {
 }
 
 #[cfg(target_os = "windows")]
-async fn eval_js_native(webview: &tauri::Webview, script: &str) -> Result<serde_json::Value> {
+async fn eval_js_native(webview: &tauri::Webview, wrapped: &str) -> Result<EvalOutcome> {
     use webview2_com::ExecuteScriptCompletedHandler;
     use windows_core::HSTRING;
 
-    let wrapped = wrap_eval_script(script);
+    let wrapped = wrapped.to_string();
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<String>>();
     let tx_cell = std::sync::Mutex::new(Some(tx));
 
@@ -491,7 +591,7 @@ async fn eval_js_native(webview: &tauri::Webview, script: &str) -> Result<serde_
         .await
         .map_err(|_| anyhow!("Timed out waiting for WebView2 JS evaluation"))?
         .map_err(|_| anyhow!("WebView2 JS evaluation channel closed"))??;
-    parse_wrapped_eval_result(&raw)
+    parse_eval_outcome(&raw)
 }
 
 #[cfg(target_os = "windows")]
@@ -568,4 +668,47 @@ async fn take_screenshot_native(webview: &tauri::Webview) -> Result<Vec<u8>> {
         .await
         .map_err(|_| anyhow!("Timed out waiting for WebView2 snapshot"))?
         .map_err(|_| anyhow!("WebView2 snapshot channel closed"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contains_await_token_respects_word_boundaries() {
+        assert!(contains_await_token("await fetch('/')"));
+        assert!(contains_await_token("return (await x);"));
+        assert!(contains_await_token("const x = await\nfoo();"));
+        assert!(!contains_await_token("const awaiting = 1;"));
+        assert!(!contains_await_token("wait_for_load()"));
+        assert!(!contains_await_token("document.title"));
+    }
+
+    #[test]
+    fn wrap_eval_script_uses_async_path_when_await_present() {
+        let async_wrapped = wrap_eval_script("await new Promise(r => setTimeout(r, 10)); return 42;");
+        assert!(async_wrapped.contains("async function()"));
+        assert!(async_wrapped.contains("window.__sg_eval"));
+
+        let sync_wrapped = wrap_eval_script("return 1 + 2;");
+        assert!(!sync_wrapped.contains("async function()"));
+        assert!(sync_wrapped.contains("typeof __res.then === 'function'"));
+    }
+
+    #[test]
+    fn parse_eval_outcome_handles_done_pending_and_null_error() {
+        assert_eq!(
+            parse_eval_outcome(r#"{"ok":true,"value":42}"#).unwrap(),
+            EvalOutcome::Done(serde_json::json!(42))
+        );
+        assert_eq!(
+            parse_eval_outcome(r#"{"pending":"abc-123"}"#).unwrap(),
+            EvalOutcome::Pending("abc-123".to_string())
+        );
+        let null_err = parse_eval_outcome("null").unwrap_err().to_string();
+        assert!(
+            null_err.contains("syntax error") || null_err.contains("CSP"),
+            "unexpected null error message: {null_err}"
+        );
+    }
 }

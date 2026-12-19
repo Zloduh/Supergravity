@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, Mutex, oneshot};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio_util::sync::CancellationToken;
 use anyhow::Result;
@@ -30,7 +30,7 @@ use crate::fs as fs_mod;
 pub mod html_convert;
 mod policy;
 mod storage;
-mod web;
+pub(crate) mod web;
 
 use policy::*;
 use web::*;
@@ -782,6 +782,8 @@ struct AgentEngineInner {
     skill_manager: Arc<SkillManager>,
     terminal_manager: Arc<TerminalManager>,
     browser_manager: Arc<crate::browser::BrowserManager>,
+    http_client: reqwest::Client,
+    fetch_client: reqwest::Client,
     app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
 }
 
@@ -844,6 +846,18 @@ impl AgentEngine {
             },
         );
 
+        let http_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .user_agent("Supergravity/0.1")
+            .build()
+            .unwrap_or_default();
+        let fetch_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("Supergravity/0.1")
+            .build()
+            .unwrap_or_default();
+
         let inner = AgentEngineInner {
             tasks: Arc::new(RwLock::new(HashMap::new())),
             task_handles: Arc::new(RwLock::new(HashMap::new())),
@@ -866,6 +880,8 @@ impl AgentEngine {
             skill_manager,
             terminal_manager,
             browser_manager,
+            http_client,
+            fetch_client,
             app_handle: Arc::new(RwLock::new(None)),
         };
 
@@ -1952,11 +1968,7 @@ async fn restore_scheduled_one_shots(engine: &AgentEngine) {
 /// Maximum bytes kept in a single background command's in-memory output buffer.
 const BG_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
 
-/// Append `line` + `'\n'` to `buf`, draining oldest bytes from the front on a
-/// UTF-8 character boundary if `buf` exceeds `max_bytes`.
-fn append_capped_output(buf: &mut String, line: &str, max_bytes: usize) {
-    buf.push_str(line);
-    buf.push('\n');
+fn drain_front_to_cap(buf: &mut String, max_bytes: usize) {
     if buf.len() > max_bytes {
         let mut drain_to = buf.len() - max_bytes;
         while drain_to < buf.len() && !buf.is_char_boundary(drain_to) {
@@ -1964,6 +1976,48 @@ fn append_capped_output(buf: &mut String, line: &str, max_bytes: usize) {
         }
         buf.drain(..drain_to);
     }
+}
+
+/// Append `line` + `'\n'` to `buf`, draining oldest bytes from the front on a
+/// UTF-8 character boundary if `buf` exceeds `max_bytes`.
+fn append_capped_output(buf: &mut String, line: &str, max_bytes: usize) {
+    buf.push_str(line);
+    buf.push('\n');
+    drain_front_to_cap(buf, max_bytes);
+}
+
+/// Spawn a task that reads `pipe` in 4096-byte chunks without splitting UTF-8
+/// code points or injecting newlines, stopping once `BG_OUTPUT_MAX_BYTES` is read.
+fn spawn_capped_pipe_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+    mut pipe: R,
+    buf: Arc<Mutex<String>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut chunk = [0u8; 4096];
+        let mut pending = Vec::new();
+        let mut total_read = 0usize;
+        while total_read < BG_OUTPUT_MAX_BYTES {
+            match pipe.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    total_read = total_read.saturating_add(n);
+                    pending.extend_from_slice(&chunk[..n]);
+                    if let Some(text) = crate::terminal::decode_utf8_boundary(&mut pending) {
+                        let mut g = buf.lock().await;
+                        g.push_str(&text);
+                        drain_front_to_cap(&mut g, BG_OUTPUT_MAX_BYTES);
+                    }
+                }
+            }
+        }
+        if !pending.is_empty() {
+            let tail = String::from_utf8_lossy(&pending);
+            let mut g = buf.lock().await;
+            g.push_str(&tail);
+            drain_front_to_cap(&mut g, BG_OUTPUT_MAX_BYTES);
+        }
+    })
 }
 
 /// Removes a pending approval/question entry if the waiting future is dropped
@@ -2381,7 +2435,7 @@ impl AgentEngineInner {
         let ws = conv
             .workspace_path
             .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().to_string_lossy().to_string());
+            .unwrap_or_else(|| Self::no_project_scratch_dir(&conv.id).to_string_lossy().to_string());
 
         let mut prompt = String::from(
             "You are Supergravity, an expert local-first agentic AI IDE and coding assistant.\n\
@@ -6890,9 +6944,14 @@ impl AgentEngineInner {
         is_daemon: bool,
         task_id: &str,
     ) -> String {
-        let cwd = workspace_path
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().to_string_lossy().to_string());
+        let cwd = match workspace_path.filter(|s| !s.trim().is_empty()) {
+            Some(s) => s.to_string(),
+            None => {
+                let scratch = Self::no_project_scratch_dir(conversation_id);
+                let _ = std::fs::create_dir_all(&scratch);
+                scratch.to_string_lossy().to_string()
+            }
+        };
 
         let mut cmd = if cfg!(windows) {
             let mut c = Command::new("cmd");
@@ -6928,30 +6987,11 @@ impl AgentEngineInner {
         let output = Arc::new(Mutex::new(String::new()));
 
         let mut handles = Vec::new();
-        for pipe_reader in [
-            stdout.map(|s| tokio::io::BufReader::new(s).lines()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let buf = output.clone();
-            handles.push(tokio::spawn(async move {
-                let mut lines = pipe_reader;
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let mut g = buf.lock().await;
-                    append_capped_output(&mut g, &line, BG_OUTPUT_MAX_BYTES);
-                }
-            }));
+        if let Some(out) = stdout {
+            handles.push(spawn_capped_pipe_reader(out, output.clone()));
         }
         if let Some(err) = stderr {
-            let buf_err = output.clone();
-            handles.push(tokio::spawn(async move {
-                let mut lines = BufReader::new(err).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let mut g = buf_err.lock().await;
-                    append_capped_output(&mut g, &line, BG_OUTPUT_MAX_BYTES);
-                }
-            }));
+            handles.push(spawn_capped_pipe_reader(err, output.clone()));
         }
 
         // Unique per command: the agent task id is shared by every command in
@@ -9749,6 +9789,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_project_chat_uses_scratch_workspace_and_allows_sandboxed_run_command() {
+        let _lock = TEST_ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&temp).await;
+        let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
+            .await
+            .unwrap();
+        let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+            .await
+            .unwrap();
+        let mcp = crate::mcp::MCPClientManager::new(config.clone()).await.unwrap();
+        let skills = crate::skills::SkillManager::new(config.clone()).await.unwrap();
+        let terminals = crate::terminal::TerminalManager::new(config.clone()).await.unwrap();
+        let engine = AgentEngine::new(config, llm, mcp, skills, terminals)
+            .await
+            .unwrap();
+
+        let now = chrono::Utc::now();
+        let conv = Conversation {
+            id: "conv-no-proj".to_string(),
+            title: "t".to_string(),
+            messages: vec![],
+            archived_messages: vec![],
+            created_at: now,
+            updated_at: now,
+            system_prompt: None,
+            provider_id: None,
+            model: None,
+            workspace_path: None,
+            project_id: None,
+            worktree_mode: None,
+            worktree_paths: vec![],
+            files_changed: vec![],
+            subagents: vec![],
+            background_tasks: vec![],
+            acceptance_criteria: vec![],
+            compacted_summary: None,
+            referenced_conversation_ids: Vec::new(),
+        };
+        let expected_scratch = AgentEngineInner::no_project_scratch_dir(&conv.id);
+        let prompt = engine.inner.build_system_prompt(&conv, None).await;
+        assert!(
+            prompt.contains(&format!("Active Workspace: {}", expected_scratch.to_string_lossy())),
+            "expected scratch workspace in prompt, got: {prompt}"
+        );
+
+        engine
+            .inner
+            .conversations
+            .write()
+            .await
+            .insert(conv.id.clone(), conv);
+
+        // No-project chat with workspace_path=None runs inside its scratch dir.
+        let ok = engine
+            .inner
+            .execute_tool(
+                "conv-no-proj",
+                "task-1",
+                None,
+                "run_command",
+                serde_json::json!({ "CommandLine": "pwd" }),
+            )
+            .await;
+        assert!(
+            ok.contains(&expected_scratch.to_string_lossy().to_string())
+                || ok.contains("scratch"),
+            "expected command to run in scratch dir, got: {ok}"
+        );
+        assert!(expected_scratch.is_dir(), "expected scratch dir to be created");
+
+        // Explicit out-of-scope cwd is still blocked by the sandbox.
+        let blocked = engine
+            .inner
+            .execute_tool(
+                "conv-no-proj",
+                "task-1",
+                Some("/etc"),
+                "run_command",
+                serde_json::json!({ "CommandLine": "echo hi" }),
+            )
+            .await;
+        assert!(
+            blocked.contains("Command blocked by sandbox"),
+            "expected sandbox block for /etc, got: {blocked}"
+        );
+    }
+
+    #[tokio::test]
     async fn run_command_denylist_matches_full_command_line() {
         let _lock = TEST_ENV_LOCK.lock().await;
         let temp = tempfile::tempdir().unwrap();
@@ -9912,6 +10041,26 @@ mod tests {
         append_capped_output(&mut buf, "abc", 16);
         assert!(buf.len() <= 16);
         assert!(buf.ends_with("abc\n"));
+    }
+
+    #[tokio::test]
+    async fn spawn_capped_pipe_reader_preserves_split_utf8_and_long_lines_without_newlines() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let buf = Arc::new(Mutex::new(String::new()));
+        let handle = spawn_capped_pipe_reader(reader, buf.clone());
+
+        let mut payload = "a".repeat(4095);
+        payload.push('€'); // 3-byte UTF-8 spanning byte 4096
+        payload.push_str(&"b".repeat(100));
+        writer.write_all(payload.as_bytes()).await.unwrap();
+        drop(writer);
+
+        handle.await.unwrap();
+        let collected = buf.lock().await.clone();
+        assert_eq!(collected, payload);
+        assert!(!collected.contains('\n'));
     }
 
     #[tokio::test]
