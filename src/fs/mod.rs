@@ -245,31 +245,56 @@ pub async fn write_file(request: WriteFileRequest) -> Result<()> {
     Ok(())
 }
 
-pub async fn edit_file(request: EditFileRequest) -> Result<()> {
-    if request.old_text.is_empty() {
+/// Apply one exact-text replacement to in-memory `content`.
+fn apply_text_edit(content: &str, old_text: &str, new_text: &str, replace_all: bool) -> Result<String> {
+    if old_text.is_empty() {
         // find("") matches at position 0 and replace("", ..) interleaves
         // between every character; an empty old_text would silently corrupt.
         anyhow::bail!("edit_file requires a non-empty old_text");
     }
+    if replace_all {
+        return Ok(content.replace(old_text, new_text));
+    }
+    match content.find(old_text) {
+        Some(pos) => {
+            let mut result = String::with_capacity(content.len() + new_text.len());
+            result.push_str(&content[..pos]);
+            result.push_str(new_text);
+            result.push_str(&content[pos + old_text.len()..]);
+            Ok(result)
+        }
+        None => Err(anyhow::anyhow!("Text not found in file")),
+    }
+}
+
+pub async fn edit_file(request: EditFileRequest) -> Result<()> {
     let path = Path::new(&request.path);
     let content = tokio::fs::read_to_string(path).await?;
-
-    let new_content = if request.replace_all.unwrap_or(false) {
-        content.replace(&request.old_text, &request.new_text)
-    } else {
-        match content.find(&request.old_text) {
-            Some(pos) => {
-                let mut result = String::new();
-                result.push_str(&content[..pos]);
-                result.push_str(&request.new_text);
-                result.push_str(&content[pos + request.old_text.len()..]);
-                result
-            }
-            None => return Err(anyhow::anyhow!("Text not found in file")),
-        }
-    };
-
+    let new_content = apply_text_edit(
+        &content,
+        &request.old_text,
+        &request.new_text,
+        request.replace_all.unwrap_or(false),
+    )?;
     tokio::fs::write(path, new_content).await?;
+    Ok(())
+}
+
+/// Apply several `(old_text, new_text)` replacements to one file atomically:
+/// edits run in order, each against the result of the previous one, and the
+/// file is written once only if every edit succeeds. A failure names the
+/// 1-based edit index and leaves the file untouched.
+pub async fn multi_edit_file(path: &str, edits: &[(String, String)]) -> Result<()> {
+    if edits.is_empty() {
+        anyhow::bail!("Edits must contain at least one edit");
+    }
+    let path = Path::new(path);
+    let mut content = tokio::fs::read_to_string(path).await?;
+    for (i, (old_text, new_text)) in edits.iter().enumerate() {
+        content = apply_text_edit(&content, old_text, new_text, false)
+            .map_err(|e| anyhow::anyhow!("edit {} of {} failed: {} (no changes written)", i + 1, edits.len(), e))?;
+    }
+    tokio::fs::write(path, content).await?;
     Ok(())
 }
 
@@ -916,6 +941,35 @@ mod tests {
         assert!(results[0].path.ends_with("lib.rs"));
         assert_eq!(results[0].matches[0].line_number, 1);
         assert_eq!(results[0].matches[0].column, 3);
+    }
+
+    #[tokio::test]
+    async fn multi_edit_file_applies_in_order_and_is_atomic() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("m.txt");
+        let p = path.to_string_lossy().to_string();
+        tokio::fs::write(&path, "alpha beta gamma").await.unwrap();
+
+        // Later edits see earlier results.
+        multi_edit_file(
+            &p,
+            &[("alpha".into(), "one".into()), ("one beta".into(), "two".into())],
+        )
+        .await
+        .unwrap();
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "two gamma");
+
+        // A failing edit leaves the file untouched and names the edit.
+        let err = multi_edit_file(
+            &p,
+            &[("two".into(), "x".into()), ("missing".into(), "y".into())],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("edit 2 of 2"), "{err}");
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "two gamma");
+
+        assert!(multi_edit_file(&p, &[]).await.is_err());
     }
 
     #[tokio::test]

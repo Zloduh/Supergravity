@@ -131,7 +131,17 @@ impl AgentEngineInner {
         let dir = Self::brain_dir(&conv.id);
         tokio::fs::create_dir_all(&dir).await?;
 
-        let meta_json = serde_json::to_string_pretty(conv)?;
+        // new_content is not saved: the file on disk is the source of truth, and
+        // the Diffs pane reloads it. original_content stays for Revert.
+        let mut meta = serde_json::to_value(conv)?;
+        if let Some(files) = meta.get_mut("files_changed").and_then(|f| f.as_array_mut()) {
+            for f in files {
+                if let Some(o) = f.as_object_mut() {
+                    o.remove("new_content");
+                }
+            }
+        }
+        let meta_json = serde_json::to_string(&meta)?;
         let meta_path = dir.join("metadata.json");
         let meta_bytes = Self::ensure_brain_key()
             .and_then(|key| Self::encrypt_aead(&Self::aes_key(&key), meta_json.as_bytes()))

@@ -5,6 +5,55 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.32] - 2026-12-19
+
+### Summary
+
+The agent finishes multi-file exploration faster, notices when it is going in
+circles, can edit several places in a file in one call, and long conversations
+save with less disk work.
+
+### Added
+
+- **Parallel reads:** When the model asks for several `read_file`,
+  `search_files`, `git_status` or `git_diff` calls at the start of a turn, they
+  now run at the same time. Calls after the first write or command still run in
+  order, so a read after an edit sees the edit.
+- **`git_status` and `git_diff` tools:** Read-only, no approval prompt, limited
+  to the workspace file boundary. `git_diff` supports `Staged` and `Paths`.
+- **Multi-edit in `edit_file`:** Pass `Edits` (a list of `Target` and
+  `Replacement`) to change several places in one file in one call. Edits apply
+  in order and are all-or-nothing: if one fails, nothing is written and the
+  error names the failing edit. The single `Target`/`Replacement` form still
+  works.
+- **Loop guard:** If the same call returns the same result 3 times, two calls
+  alternate with unchanged results, or 5 calls in a row fail, the agent gets a
+  `[Loop Guard]` note telling it to change approach. It never blocks a call.
+
+### Changed
+
+- **Smaller, less frequent conversation saves:** The conversation is written to
+  disk once per batch of tool calls instead of after every call, as compact
+  JSON, and no longer stores the new contents of edited files.
+- **Diffs pane after a reload:** The pane now reads the file's current contents
+  from disk when the saved conversation has none. After a reload, the diff
+  compares the original with the file as it is now, so later manual edits show
+  up in it. Revert is unchanged.
+
+### Compatibility
+
+- Conversations saved by earlier versions still load. Newly saved ones omit the
+  new contents of edited files, so older versions that read them will show an
+  empty "Modified" side in the Diffs pane.
+
+### Known issues
+
+- `git_status`, `git_diff` and parallel reads have unit-level tests only; they
+  were not exercised end to end in the running app.
+- Each save still rewrites the whole conversation, so saves get slower as a
+  session grows.
+
+
 ## [0.1.31] - 2026-12-19
 
 ### Summary
@@ -747,6 +796,7 @@ terminals.
 Security hardening for the agent's file and command sandbox, plus the
 previously non-functional compact mode setting now works, and the end-to-end
 test suite is repaired and enforced in CI before any release can be published.
+
 
 ### Fixed
 

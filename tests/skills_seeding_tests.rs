@@ -125,7 +125,7 @@ fn parse_tool_definitions(source: &str) -> std::collections::HashMap<String, Too
         .find("async fn build_tool_definitions(")
         .expect("build_tool_definitions not found");
     let function_end = source[function_start..]
-        .find("\n    fn tool_def(")
+        .find("\n    pub(super) fn tool_def(")
         .map(|offset| function_start + offset)
         .expect("build_tool_definitions end not found");
     let function = &source[function_start..function_end];
@@ -459,12 +459,12 @@ fn internal_tools_manifest_matches_agent_tool_definitions() {
         "internal-tools skill description must be non-empty"
     );
 
-    let source_path = root.join("src/agent/mod.rs");
+    let source_path = root.join("src/agent/tool_defs.rs");
     let source = std::fs::read_to_string(&source_path)
         .unwrap_or_else(|error| panic!("could not read {}: {error}", source_path.display()));
     let source_definitions = parse_tool_definitions(&source);
     let manifest_definitions = parse_skill_tool_table(&skill);
-    assert_eq!(source_definitions.len(), 36, "unexpected static tool count");
+    assert_eq!(source_definitions.len(), 38, "unexpected static tool count");
     assert_eq!(
         source_definitions, manifest_definitions,
         "internal-tools table must match every tool, parameter, required flag, and gate in build_tool_definitions"
@@ -474,7 +474,7 @@ fn internal_tools_manifest_matches_agent_tool_definitions() {
             .values()
             .filter(|definition| definition.gate == "always")
             .count(),
-        21,
+        23,
         "the always-present tool group changed"
     );
     assert_eq!(

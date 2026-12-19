@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { RotateCcw, Columns, AlignJustify, FileCode, Check } from 'lucide-react';
 import type { FileChangeEntry } from '../types/agent';
 import * as fsIpc from '../ipc/fs';
@@ -98,10 +98,24 @@ export function DiffViewer({ change, onReverted, style }: DiffViewerProps) {
   const [mode, setMode] = useState<'unified' | 'split'>('unified');
   const [reverted, setReverted] = useState(false);
   const [revertError, setRevertError] = useState<string | null>(null);
+  // Saved conversations omit new_content; fall back to the file on disk.
+  const [diskContent, setDiskContent] = useState<string | null>(null);
+  useEffect(() => {
+    if (change.new_content || !isTauri()) return;
+    let live = true;
+    fsIpc
+      .readFile({ path: change.path })
+      .then((r) => live && setDiskContent(r.content))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [change.path, change.new_content, change.updated_at]);
+  const newContent = change.new_content || diskContent || '';
 
   const lines = useMemo(
-    () => computeLineDiff(change.original_content || '', change.new_content || ''),
-    [change.original_content, change.new_content]
+    () => computeLineDiff(change.original_content || '', newContent),
+    [change.original_content, newContent]
   );
 
   const stats = useMemo(() => {
@@ -239,7 +253,7 @@ export function DiffViewer({ change, onReverted, style }: DiffViewerProps) {
             <div className="text-[10px] uppercase text-emerald-400 pb-1 border-b border-gray-800 animate-fade-in">
               Modified
             </div>
-            {(change.new_content || '').split('\n').map((l, i) => (
+            {newContent.split('\n').map((l, i) => (
               <div key={i} className="flex text-emerald-100 animate-fade-in">
                 <span className="w-7 text-right pr-2 text-gray-600 select-none">{i + 1}</span>
                 <span className="whitespace-pre-wrap break-all flex-1">{l}</span>

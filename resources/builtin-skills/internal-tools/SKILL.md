@@ -7,18 +7,20 @@ description: >-
 
 # Internal agent tools
 
-This manifest covers the 36 static tools defined by
+This manifest covers the 38 static tools defined by
 `build_tool_definitions` in `src/agent/mod.rs`. Parameters preserve the exact
 schema casing. `[]` marks fields on each array item; a dot marks fields of a
 nested object. Required status applies to the object containing that field.
 
-## Always available (21)
+## Always available (23)
 
 | Tool | Required parameters | Optional parameters | Available when |
 | --- | --- | --- | --- |
 | `read_conversation_history` | `conversation_id` | `offset`, `limit` | `always` |
 | `read_file` | `Path` | `MaxChars`, `StartLine`, `EndLine`, `ByteOffset` | `always` |
 | `search_files` | `directory`, `pattern` | `MaxResults`, `file_pattern` | `always` |
+| `git_status` | — | `Directory` | `always` |
+| `git_diff` | — | `Directory`, `Staged`, `Paths` | `always` |
 | `search_web` | `query` | `domain` | `always` |
 | `fetch_url` | `url` | `max_chars` | `always` |
 | `read_terminal` | — | `TerminalId`, `Since`, `WaitMs`, `Match`, `MaxChars` | `always` |
@@ -43,7 +45,7 @@ nested object. Required status applies to the object containing that field.
 | Tool | Required parameters | Optional parameters | Available when |
 | --- | --- | --- | --- |
 | `write_file` | `Path`, `Content` | `Overwrite`, `Append`, `ArtifactMetadata`, `ArtifactMetadata.Summary`, `ArtifactMetadata.UserFacing`, `ArtifactMetadata.RequestFeedback` | `enable_write` |
-| `edit_file` | `Path`, `Target`, `Replacement` | — | `enable_write` |
+| `edit_file` | `Path`, `Edits[].Target`, `Edits[].Replacement` | `Target`, `Replacement`, `Edits` | `enable_write` |
 | `run_command` | `CommandLine`, `WaitMsBeforeAsync`, `toolSummary` | `IsDaemon` | `enable_write` |
 | `manage_task` | `Action` | `TaskId`, `Input` | `enable_write` |
 | `write_terminal` | — | `TerminalId`, `Data`, `Keys`, `ExpectBuffer`, `WaitForChangeMs`, `IncludeScreen`, `MaxChars`, `SinceFingerprint`, `IncludeRowNumbers` | `enable_write` |
@@ -62,6 +64,19 @@ nested object. Required status applies to the object containing that field.
 `toolSummary`; the final parameter is camelCase while the first two are
 PascalCase.
 
+`edit_file` takes either `Target` + `Replacement` (one edit) or `Edits` (several
+edits to one file, applied in order against the running result; if any edit
+fails nothing is written). `Edits[].Target` and `Edits[].Replacement` are
+required on each item. `git_status` and `git_diff` are read-only and need no
+approval.
+
+Read-only calls (`read_file`, `search_files`, `git_status`, `git_diff`) that
+start a turn's tool batch run in parallel; the batch stops being parallel at the
+first other call, so reads that follow a write still see the write. A loop
+guard appends a `[Loop Guard: ...]` note to a result when the same call returns
+the same output 3 times, two calls alternate unchanged, or 5 calls in a row
+fail — change approach when you see it.
+
 Output caps: `read_file` without a line range returns at most `MaxChars`
 (default 16000, hard cap 50000) characters; `search_files` returns at most
 `MaxResults` (default 100) matches; `run_command` returns at most ~30000
@@ -74,7 +89,7 @@ result was complete.
 
 `mcp__<server>__<tool>` entries are added dynamically only when `enable_mcp` is
 true. Their names and parameter schemas come from the configured MCP servers,
-so they are not part of the 36 static tools above. When more than 12 MCP tools
+so they are not part of the 38 static tools above. When more than 12 MCP tools
 are connected, only the top request-matched and recently activated MCP tools
 (capped at 15 active schemas in LRU order) are attached per turn; call
 `search_mcp_tools` to discover and activate additional tools on demand.
