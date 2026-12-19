@@ -113,7 +113,15 @@ interface AppState {
   artifactPaneOpen: boolean;
   artifactPaneTab: AuxTab;
   auxPaneByConversation: Record<string, AuxPaneState>;
-  activeArtifact: { title: string; content: string; path?: string; language?: string } | null;
+  activeArtifact: {
+    title: string;
+    content: string;
+    path?: string;
+    language?: string;
+    content_base64?: string;
+    is_binary?: boolean;
+    mime?: string;
+  } | null;
   artifacts: ArtifactItem[];
   theme: ThemeMode;
   activeWorkspace: string;
@@ -145,7 +153,15 @@ interface AppState {
   syncConversationContext: (conversationId?: string | null) => void;
   clearConversationContext: (conversationId?: string | null) => void;
   setActiveArtifact: (
-    artifact: { title: string; content: string; path?: string; language?: string } | null
+    artifact: {
+      title: string;
+      content: string;
+      path?: string;
+      language?: string;
+      content_base64?: string;
+      is_binary?: boolean;
+      mime?: string;
+    } | null
   ) => void;
   setTheme: (theme: ThemeMode) => void;
   setActiveWorkspace: (path: string) => void;

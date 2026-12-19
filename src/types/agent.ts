@@ -121,6 +121,11 @@ export interface ArtifactInfo {
   path: string;
   size: number;
   updated_at: string;
+  summary?: string;
+  kind?: string;
+  language?: string | null;
+  is_upload?: boolean;
+  is_trashed?: boolean;
 }
 
 export type ArtifactItem = ArtifactInfo;

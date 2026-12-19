@@ -401,6 +401,12 @@ pub struct WorkspaceConfig {
     pub active_project_id: Option<String>,
     pub interface_layout: String,
     pub scheduled_tasks: Vec<ScheduledTaskConfig>,
+    #[serde(default = "default_max_brain_dir_mb")]
+    pub max_brain_dir_mb: u64,
+}
+
+fn default_max_brain_dir_mb() -> u64 {
+    500
 }
 
 impl Default for AppConfig {
@@ -536,6 +542,7 @@ impl Default for WorkspaceConfig {
             active_project_id: None,
             interface_layout: "standard".to_string(),
             scheduled_tasks: vec![],
+            max_brain_dir_mb: default_max_brain_dir_mb(),
         }
     }
 }

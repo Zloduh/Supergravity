@@ -341,6 +341,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::agent::answer_question,
             commands::agent::approve_command,
             commands::agent::list_artifacts,
+            commands::agent::move_artifact_to_trash,
+            commands::agent::restore_artifact,
+            commands::agent::empty_trash,
+            commands::agent::save_upload,
             // Skills operations
             commands::skills::list_skills,
             commands::skills::load_skill,

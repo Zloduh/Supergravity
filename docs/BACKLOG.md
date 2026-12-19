@@ -37,3 +37,19 @@ observation is not a universal claim.
 ## Prioritized feature requests
 
 (Entry 12 and Co-op Terminal Phases 1–4 shipped in `v0.1.25`; live `btop` binary capture remains to be verified on a host with `btop` installed. Embedded native browser shipped in `v0.1.29`; Windows/Linux backend verification remains pending on those hosts.)
+
+### Artifact viewer: brain dir as canonical artifact store (Stage 0–6)
+- **What:** Make the Artifacts tab a real artifact viewer backed by `~/.supergravity/brain/<conv>/`. Stages: (0) PDF embed spike — prove `<embed src="data:application/pdf;base64,...">` renders in Tauri webview on macOS WKWebView and Windows WebView2; (1) backend — enrich `list_artifacts` with summary/kind/language/is_upload/is_trashed, add trash IPC (move/restore/empty), upload capture IPC, brain dir quota janitor (`max_brain_dir_mb`); (2) frontend — ArtifactList panel decoupled from workspace navigator; (3) preview pipeline — images via base64 ``, PDF via native embed (or PDF.js fallback if spike fails), code with highlight.js + line numbers, binary placeholder; (4) HTML widgets full-height + maximize-to-modal (sandbox `allow-scripts` only); (5) trash view UI with restore/empty; (6) upload capture — persist chat attachments to `brain/<conv>/uploads/` on send.
+- **Why:** The Artifacts tab currently shows a flat workspace navigator instead of the backend artifact list. Non-code artifacts (plans, reports, widgets, images, PDFs, uploads) have no dedicated discovery or preview surface. Chat uploads never persist to disk.
+- **Decision:** Adopt the staged plan at `.supergravity/brain/8e27c42e-fee3-4566-934c-d6384dd237ba/artifact-viewer-plan.md`. Each stage independently shippable. Stage 0 go/no-go gates PDF path. Sandbox stays `allow-scripts` only (no `allow-same-origin` — srcDoc inherits app origin).
+- **Environment:** macOS WKWebView (primary dev host); Windows WebView2 unverified for PDF embed — Stage 0 spike must confirm.
+- **Done when:** All stages complete, tests pass (`cargo test --test artifact_tests`, frontend tests), manual smoke: artifacts tab lists brain dir items, click previews, trash/restore/empty works, uploads appear in list, widgets full-height + maximize.
+- **Target:** Next release cycle.
+- **Status:** Stages 0–4 and 6 implemented (Stages 0, 1 backend; Stage 2 ArtifactList panel; Stage 3 preview pipeline for images/PDF/code/binary; Stage 4 HTML widget maximize modal; Stage 6 upload capture). Stage 5 trash UI covered by ArtifactList trash/restore/empty rows. `cargo test --test artifact_tests` 8/8 pass; `tsc --noEmit` clean. PDF embed spike (tests/spike/pdf_embed_test.html) created but not yet verified in a real Tauri webview.
+
+### Artifact viewer: soft delete to `_trash/` bin (part of Stage 1/5)
+- **What:** Delete moves artifacts to `brain/<conv>/_trash/` with a `.trashinfo` sidecar tracking original path; list hides trashed by default; trash view offers restore + empty-trash. Needs 3 Rust IPC handlers (`move_artifact_to_trash`, `restore_artifact`, `empty_trash`) + `list_artifacts` trash filter.
+- **Why:** Never straight-delete user artifacts; soft delete prevents accidental data loss.
+- **Decision:** Included in artifact viewer plan Stage 1 (IPC) + Stage 5 (UI).
+- **Done when:** Trash/restore/empty cycle verified end-to-end; trashed items hidden by default in list.
+- **Target:** Same release as artifact viewer plan.

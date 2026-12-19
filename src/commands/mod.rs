@@ -575,8 +575,65 @@ pub mod agent {
     pub async fn list_artifacts(
         state: State<'_, AppState>,
         conversation_id: String,
+        include_trash: Option<bool>,
     ) -> Result<Vec<crate::agent::ArtifactInfo>, String> {
-        state.agent_engine.list_artifacts(&conversation_id).await.map_err(|e| e.to_string())
+        state
+            .agent_engine
+            .list_artifacts(&conversation_id, include_trash)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn move_artifact_to_trash(
+        state: State<'_, AppState>,
+        conversation_id: String,
+        artifact_path: String,
+    ) -> Result<String, String> {
+        state
+            .agent_engine
+            .move_artifact_to_trash(&conversation_id, &artifact_path)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn restore_artifact(
+        state: State<'_, AppState>,
+        conversation_id: String,
+        trash_path: String,
+    ) -> Result<String, String> {
+        state
+            .agent_engine
+            .restore_artifact(&conversation_id, &trash_path)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn empty_trash(
+        state: State<'_, AppState>,
+        conversation_id: String,
+    ) -> Result<usize, String> {
+        state
+            .agent_engine
+            .empty_trash(&conversation_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn save_upload(
+        state: State<'_, AppState>,
+        conversation_id: String,
+        filename: String,
+        base64_data: String,
+    ) -> Result<crate::agent::ArtifactInfo, String> {
+        state
+            .agent_engine
+            .save_upload_to_brain(&conversation_id, &filename, &base64_data)
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 

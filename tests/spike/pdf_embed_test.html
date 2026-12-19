@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PDF Embed Spike — Supergravity Artifact Viewer</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; background: #0b0c10; color: #c5c6c7; }
+    h1 { font-size: 16px; margin-bottom: 8px; }
+    .note { font-size: 13px; color: #8b8c8f; margin-bottom: 16px; }
+    #status { font-size: 13px; margin-bottom: 12px; min-height: 20px; }
+    .ok { color: #4ade80; } .bad { color: #f87171; }
+    .wrap { border: 1px solid #374151; border-radius: 8px; overflow: hidden; width: 100%; max-width: 900px; height: 600px; background: #111827; }
+    embed { width: 100%; height: 100%; display: block; }
+    .hint { margin-top: 12px; font-size: 12px; color: #8b8c8f; }
+  </style>
+</head>
+<body>
+  <h1>PDF Embed Spike</h1>
+  <p class="note">Tests whether <code>&lt;embed src="data:application/pdf;base64,...">&lt;/embed&gt;</code> renders a PDF in this webview.</p>
+  <div id="status">Loading…</div>
+  <div class="wrap">
+    <embed id="pdf" type="application/pdf" />
+  </div>
+  <p class="hint" id="hint">Open browser devtools and check the console for render errors.</p>
+
+  <script>
+    // Minimal valid PDF (one blank page) as base64.
+    const pdfBase64 = "JVBERi0xLjQKJaqrrK0KNCAwIG9iaiA8PAovVHlwZSAvQ2F0YWxvZgowPj4KZW5kb2JqCgoxIDAgb2JqIDw8Ci9UeXBlIC9QYWdlCi9QYXJlbnQgNCAwIFIKCi9NZWRpYUJveCBbMCAwIDYxMiA3OTJdCi9Db250ZW50cyAyIDAgUgo+PgplbmRvYmoKCjIgMCBvYmoKPDwKL0ZpbHRlciAvRmxhdGVEZWNvZGUKCi9MZW5ndGggNTMKPj4Kc3RyZWFtCnN0cmlwIGRlZmF1bHQKZW5kc3RyZWFtCmVuZG9iagoKMyAwIG9iaiA8PAovVHlwZSAvT2JqZWN0Ci9OIDEgMAovL0kgMSAwIDAKPj4KZW5kb2JqCgo0IDAgb2JqIDw8Ci9UeXBlIC9QYWdlcwovS2lkcyBbMSAwIFJdCi9Db3VudCAxCj4+CmVuZG9iagoKeHJlZgowIDUKMDAwMDAwMDAwMCA2NTUzNSBmCjAwMDAwMDAwMTUgMDAwMDAgbgowMDAwMDAwMDY0IDAwMDAwIG4KMDAwMDAwMDEyMyAwMDAwMCBuCjAwMDAwMDAxODAgMDAwMDAgbgp0cmFpbGVyCjw8Ci9TaXplIDUKL1Jvb3QgNCAwIFIKL0luZm8gMyAwIFIKPj4Kc3RhcnR4cmVmCjIyNAolJUVPRgo=";
+
+    const status = document.getElementById('status');
+    const embed = document.getElementById('pdf');
+
+    try {
+      embed.src = `data:application/pdf;base64,${pdfBase64}`;
+      embed.onload = () => {
+        status.textContent = 'PASS: PDF embed loaded without error';
+        status.className = 'ok';
+      };
+      embed.onerror = (e) => {
+        status.textContent = 'FAIL: PDF embed errored';
+        status.className = 'bad';
+        console.error('PDF embed error', e);
+      };
+      // Timeout fallback: if no load/error fires within 5s, check if a plugin rendered.
+      setTimeout(() => {
+        if (!status.textContent.startsWith('PASS') && !status.textContent.startsWith('FAIL')) {
+          status.textContent = 'UNKNOWN: no load/error event within 5s — inspect manually';
+          status.className = 'bad';
+        }
+      }, 5000);
+    } catch (err) {
+      status.textContent = 'FAIL: exception setting embed src';
+      status.className = 'bad';
+      console.error(err);
+    }
+  </script>
+</body>
+</html>

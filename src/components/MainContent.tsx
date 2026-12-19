@@ -44,6 +44,7 @@ import {
 } from 'lucide-react';
 import { cn } from '../utils/cn';
 import { isLinux, isTauri } from '../utils/tauri';
+import * as agentIpc from '../ipc/agent';
 import {
   formatMessageDayLabel,
   formatMessageTimestamp,
@@ -1054,6 +1055,23 @@ export function MainContent() {
       );
       if (!created) return;
       convId = created.id;
+    }
+
+    // Persist chat attachments to brain/<conv>/uploads/ so they survive as artifacts.
+    if (isTauri() && attachments.length > 0) {
+      await Promise.all(
+        attachments.map(async (att) => {
+          let base64 = att.content;
+          if (att.isImage && base64.startsWith('data:')) {
+            base64 = base64.split(',').pop() ?? base64;
+          } else if (!att.isImage) {
+            base64 = btoa(unescape(encodeURIComponent(att.content)));
+          }
+          await agentIpc.saveUpload(convId, att.name, base64).catch((err) =>
+            console.error(`Failed to persist upload ${att.name}`, err)
+          );
+        })
+      );
     }
 
     let prompt = rawPrompt;

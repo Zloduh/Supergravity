@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, Mutex, oneshot};
 use tokio::io::AsyncWriteExt;
@@ -743,6 +743,16 @@ pub struct ArtifactInfo {
     pub path: String,
     pub size: u64,
     pub updated_at: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub is_upload: bool,
+    #[serde(default)]
+    pub is_trashed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -951,6 +961,10 @@ impl AgentEngine {
         if let Ok(mut guard) = self.inner.app_handle.try_write() {
             *guard = Some(handle);
         }
+    }
+
+    pub fn config(&self) -> Arc<ConfigManager> {
+        self.inner.config.clone()
     }
 
     pub async fn start_agent_task(&self, request: StartAgentTaskRequest) -> Result<AgentTask> {
@@ -1570,10 +1584,15 @@ impl AgentEngine {
         Ok(())
     }
 
-    pub async fn list_artifacts(&self, conversation_id: &str) -> Result<Vec<ArtifactInfo>> {
+    pub async fn list_artifacts(
+        &self,
+        conversation_id: &str,
+        include_trash: Option<bool>,
+    ) -> Result<Vec<ArtifactInfo>> {
         if !AgentEngineInner::is_valid_conversation_id(conversation_id) {
             return Err(anyhow::anyhow!("Invalid conversation_id '{}'", conversation_id));
         }
+        let include_trash = include_trash.unwrap_or(false);
         let dir = AgentEngineInner::brain_dir(conversation_id);
         let mut out = Vec::new();
         let mut seen_names = std::collections::HashSet::new();
@@ -1587,18 +1606,72 @@ impl AgentEngine {
                     if name == "metadata.json" || name == "transcript.jsonl" {
                         continue;
                     }
+                    if path.parent().and_then(|p| p.file_name()).map_or(false, |f| f == "uploads") {
+                        continue;
+                    }
                     if let Ok(meta) = entry.metadata().await {
                         let modified: DateTime<Utc> = meta
                             .modified()
                             .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
                             .into();
                         seen_names.insert(name.clone());
+                        let summary = Self::artifact_summary(&path).await.unwrap_or_default();
+                        let kind = Self::artifact_kind(&path, &name);
+                        let language = Self::artifact_language(&path);
                         out.push(ArtifactInfo {
                             name,
                             path: path.to_string_lossy().to_string(),
                             size: meta.len(),
                             updated_at: modified.to_rfc3339(),
+                            summary,
+                            kind,
+                            language,
+                            is_upload: false,
+                            is_trashed: path
+                                .parent()
+                                .and_then(|p| p.file_name())
+                                .map_or(false, |f| f == "_trash"),
                         });
+                    }
+                } else if path.is_dir() && include_trash {
+                    // Recurse into _trash/ when trash view is requested.
+                    if path.file_name().map_or(false, |f| f == "_trash") {
+                        let mut trash_entries = tokio::fs::read_dir(&path).await?;
+                        while let Ok(Some(tentry)) = trash_entries.next_entry().await {
+                            let tpath = tentry.path();
+                            if tpath.is_file() {
+                                let name = tpath
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .to_string();
+                                if name == "metadata.json" || name == "transcript.jsonl" {
+                                    continue;
+                                }
+                                if let Ok(meta) = tentry.metadata().await {
+                                    let modified: DateTime<Utc> = meta
+                                        .modified()
+                                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+                                        .into();
+                                    seen_names.insert(name.clone());
+                                    let summary =
+                                        Self::artifact_summary(&tpath).await.unwrap_or_default();
+                                    let kind = Self::artifact_kind(&tpath, &name);
+                                    let language = Self::artifact_language(&tpath);
+                                    out.push(ArtifactInfo {
+                                        name,
+                                        path: tpath.to_string_lossy().to_string(),
+                                        size: meta.len(),
+                                        updated_at: modified.to_rfc3339(),
+                                        summary,
+                                        kind,
+                                        language,
+                                        is_upload: false,
+                                        is_trashed: true,
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1632,11 +1705,19 @@ impl AgentEngine {
                             }
                         } else {
                             seen_names.insert(fname.to_string());
+                            let summary = Self::artifact_summary(&candidate).await.unwrap_or_default();
+                            let kind = Self::artifact_kind(&candidate, fname);
+                            let language = Self::artifact_language(&candidate);
                             out.push(ArtifactInfo {
                                 name: fname.to_string(),
                                 path: candidate.to_string_lossy().to_string(),
                                 size: meta.len(),
                                 updated_at,
+                                summary,
+                                kind,
+                                language,
+                                is_upload: false,
+                                is_trashed: false,
                             });
                         }
                     }
@@ -1648,6 +1729,228 @@ impl AgentEngine {
         Ok(out)
     }
 
+    /// Read the first 200 chars of a text file and strip leading markdown
+    /// heading/list markers for a short summary.
+    async fn artifact_summary(path: &Path) -> Result<String> {
+        let bytes = match tokio::fs::read(path).await {
+            Ok(b) => b,
+            Err(_) => return Ok(String::new()),
+        };
+        let limit = bytes.len().min(400);
+        let text = String::from_utf8_lossy(&bytes[..limit]);
+        let first_line = text.lines().next().unwrap_or("");
+        let stripped = first_line
+            .trim_start_matches(|c: char| c == '#' || c == ' ' || c == '-' || c == '*')
+            .trim()
+            .to_string();
+        Ok(stripped.chars().take(200).collect())
+    }
+
+    /// Classify an artifact by extension and name.
+    fn artifact_kind(path: &Path, name: &str) -> String {
+        let lower = name.to_lowercase();
+        if lower.ends_with(".md") {
+            return "markdown".to_string();
+        }
+        if lower.ends_with(".html") || lower.ends_with(".htm") {
+            return "html-widget".to_string();
+        }
+        if lower.ends_with(".png")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".gif")
+            || lower.ends_with(".webp")
+            || lower.ends_with(".svg")
+        {
+            return "image".to_string();
+        }
+        if lower.ends_with(".pdf") {
+            return "pdf".to_string();
+        }
+        if Self::artifact_language(path).is_some() {
+            return "code".to_string();
+        }
+        if lower.ends_with(".json")
+            || lower.ends_with(".toml")
+            || lower.ends_with(".yaml")
+            || lower.ends_with(".yml")
+            || lower.ends_with(".txt")
+            || lower.ends_with(".log")
+        {
+            return "code".to_string();
+        }
+        "other".to_string()
+    }
+
+    /// Detect a programming language from file extension for syntax highlighting.
+    fn artifact_language(path: &Path) -> Option<String> {
+        let ext = path.extension()?.to_string_lossy().to_lowercase();
+        match ext.as_str() {
+            "rs" => Some("rust".to_string()),
+            "ts" => Some("ts".to_string()),
+            "tsx" => Some("tsx".to_string()),
+            "js" => Some("js".to_string()),
+            "jsx" => Some("jsx".to_string()),
+            "py" => Some("python".to_string()),
+            "go" => Some("go".to_string()),
+            "java" => Some("java".to_string()),
+            "c" => Some("c".to_string()),
+            "cpp" => Some("cpp".to_string()),
+            "h" => Some("c".to_string()),
+            "cs" => Some("csharp".to_string()),
+            "rb" => Some("ruby".to_string()),
+            "php" => Some("php".to_string()),
+            "swift" => Some("swift".to_string()),
+            "kt" => Some("kotlin".to_string()),
+            "scala" => Some("scala".to_string()),
+            "sh" => Some("bash".to_string()),
+            "sql" => Some("sql".to_string()),
+            "html" => Some("html".to_string()),
+            "css" => Some("css".to_string()),
+            "json" => Some("json".to_string()),
+            "toml" => Some("toml".to_string()),
+            "yaml" => Some("yaml".to_string()),
+            "yml" => Some("yaml".to_string()),
+            "md" => Some("markdown".to_string()),
+            "txt" => Some("plaintext".to_string()),
+            _ => None,
+        }
+    }
+
+    /// Move an artifact into `brain/<conv>/_trash/<timestamp>_<name>` with a
+    /// `.trashinfo` JSON sidecar recording the original path for restore.
+    pub async fn move_artifact_to_trash(
+        &self,
+        conversation_id: &str,
+        artifact_path: &str,
+    ) -> Result<String> {
+        let src = PathBuf::from(artifact_path);
+        let brain_dir = AgentEngineInner::brain_dir(conversation_id);
+        if !src.exists() {
+            return Err(anyhow::anyhow!("Artifact not found: {}", artifact_path));
+        }
+        let name = src
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let trash_dir = brain_dir.join("_trash");
+        tokio::fs::create_dir_all(&trash_dir).await?;
+        let ts = Utc::now().format("%Y%m%d%H%M%S").to_string();
+        let dest = trash_dir.join(format!("{ts}_{name}"));
+        tokio::fs::rename(&src, &dest).await?;
+        let trashinfo = serde_json::json!({
+            "original_path": artifact_path,
+            "trashed_at": Utc::now().to_rfc3339(),
+        });
+        let trashinfo_path = dest.with_extension("trashinfo");
+        let _ = tokio::fs::write(&trashinfo_path, serde_json::to_string(&trashinfo)?).await;
+        Ok(dest.to_string_lossy().to_string())
+    }
+
+    /// Restore a trashed artifact to its original path recorded in the
+    /// `.trashinfo` sidecar.
+    pub async fn restore_artifact(&self, conversation_id: &str, trash_path: &str) -> Result<String> {
+        let src = PathBuf::from(trash_path);
+        if !src.exists() {
+            return Err(anyhow::anyhow!("Trashed artifact not found: {}", trash_path));
+        }
+        let trashinfo_path = src.with_extension("trashinfo");
+        let original_path = if let Ok(content) = tokio::fs::read_to_string(&trashinfo_path).await {
+            if let Ok(info) = serde_json::from_str::<serde_json::Value>(&content) {
+                info.get("original_path")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        src.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .trim_start_matches(|c: char| c.is_ascii_digit() || c == '_')
+                            .to_string()
+                    })
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        let dest = if !original_path.is_empty() {
+            PathBuf::from(original_path)
+        } else {
+            AgentEngineInner::brain_dir(conversation_id).join(
+                src.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .trim_start_matches(|c: char| c.is_ascii_digit() || c == '_'),
+            )
+        };
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::rename(&src, &dest).await?;
+        let _ = tokio::fs::remove_file(&trashinfo_path).await;
+        Ok(dest.to_string_lossy().to_string())
+    }
+
+    /// Delete every file in `brain/<conv>/_trash/`. Returns the count removed.
+    pub async fn empty_trash(&self, conversation_id: &str) -> Result<usize> {
+        let trash_dir = AgentEngineInner::brain_dir(conversation_id).join("_trash");
+        let mut removed = 0usize;
+        if trash_dir.is_dir() {
+            let mut entries = tokio::fs::read_dir(&trash_dir).await?;
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let path = entry.path();
+                if path.is_file() {
+                    let _ = tokio::fs::remove_file(&path).await;
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Save a base64-encoded upload to `brain/<conv>/uploads/<sanitized_filename>`.
+    pub async fn save_upload_to_brain(
+        &self,
+        conversation_id: &str,
+        filename: &str,
+        base64_data: &str,
+    ) -> Result<ArtifactInfo> {
+        let brain_dir = AgentEngineInner::brain_dir(conversation_id);
+        let uploads_dir = brain_dir.join("uploads");
+        tokio::fs::create_dir_all(&uploads_dir).await?;
+        let safe = filename
+            .split('/')
+            .last()
+            .unwrap_or(filename)
+            .split('\\')
+            .last()
+            .unwrap_or(filename)
+            .to_string();
+        let dest = uploads_dir.join(&safe);
+        let bytes = base64::decode(base64_data).map_err(|e| anyhow::anyhow!("bad base64: {}", e))?;
+        tokio::fs::write(&dest, &bytes).await?;
+        let meta = tokio::fs::metadata(&dest).await?;
+        let modified: DateTime<Utc> = meta
+            .modified()
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+            .into();
+        let summary = Self::artifact_summary(&dest).await.unwrap_or_default();
+        let kind = Self::artifact_kind(&dest, &safe);
+        let language = Self::artifact_language(&dest);
+        Ok(ArtifactInfo {
+            name: safe,
+            path: dest.to_string_lossy().to_string(),
+            size: meta.len(),
+            updated_at: modified.to_rfc3339(),
+            summary,
+            kind,
+            language,
+            is_upload: true,
+            is_trashed: false,
+        })
+    }
+
     pub fn start_scheduler(&self) {
         let engine = AgentEngine {
             inner: self.inner.clone(),
@@ -1656,44 +1959,150 @@ impl AgentEngine {
             restore_scheduled_one_shots(&engine).await;
             let mut last_fired: HashMap<String, String> = HashMap::new();
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            let mut janitor_ticker = tokio::time::interval(std::time::Duration::from_secs(3600));
             loop {
-                ticker.tick().await;
-                let cfg = engine.inner.config.get().await;
-                if cfg.workspace.scheduled_tasks.is_empty() {
-                    continue;
-                }
-                let now = chrono::Local::now();
-                let minute_key = now.format("%Y-%m-%dT%H:%M").to_string();
-                for task in cfg.workspace.scheduled_tasks {
-                    if !task.enabled {
-                        continue;
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let cfg = engine.inner.config.get().await;
+                        if cfg.workspace.scheduled_tasks.is_empty() {
+                            continue;
+                        }
+                        let now = chrono::Local::now();
+                        let minute_key = now.format("%Y-%m-%dT%H:%M").to_string();
+                        for task in cfg.workspace.scheduled_tasks {
+                            if !task.enabled {
+                                continue;
+                            }
+                            let Some(expr) = task.cron_expression.as_deref() else {
+                                continue;
+                            };
+                            if last_fired.get(&task.id).map(|k| k.as_str()) == Some(minute_key.as_str()) {
+                                continue;
+                            }
+                            if cron_matches(expr, &now) {
+                                last_fired.insert(task.id.clone(), minute_key.clone());
+                                let eng = engine.clone();
+                                let task_clone = task.clone();
+                                tokio::spawn(async move {
+                                    if let Err(error) = eng
+                                        .execute_scheduled_task(&task_clone, "[Scheduled Cron Task]")
+                                        .await
+                                    {
+                                        tracing::error!(
+                                            task_id = %task_clone.id,
+                                            error = %error,
+                                            "Scheduled cron task failed to start"
+                                        );
+                                    }
+                                });
+                            }
+                        }
                     }
-                    let Some(expr) = task.cron_expression.as_deref() else {
-                        continue;
-                    };
-                    if last_fired.get(&task.id).map(|k| k.as_str()) == Some(minute_key.as_str()) {
-                        continue;
-                    }
-                    if cron_matches(expr, &now) {
-                        last_fired.insert(task.id.clone(), minute_key.clone());
+                    _ = janitor_ticker.tick() => {
                         let eng = engine.clone();
-                        let task_clone = task.clone();
                         tokio::spawn(async move {
-                            if let Err(error) = eng
-                                .execute_scheduled_task(&task_clone, "[Scheduled Cron Task]")
-                                .await
-                            {
-                                tracing::error!(
-                                    task_id = %task_clone.id,
-                                    error = %error,
-                                    "Scheduled cron task failed to start"
-                                );
+                            if let Err(error) = eng.run_janitor().await {
+                                tracing::error!(error = %error, "brain dir janitor failed");
                             }
                         });
                     }
                 }
             }
         });
+    }
+
+    /// Janitor: if `brain/<conv>/` exceeds `max_brain_dir_mb`, delete oldest
+    /// files in `_trash/` first, then oldest uploads, until under quota.
+    pub async fn run_janitor(&self) -> Result<()> {
+        let cfg = self.inner.config.get().await;
+        let max_bytes = (cfg.workspace.max_brain_dir_mb as u128) * 1024 * 1024;
+        let root = AgentEngineInner::brain_root();
+        if !root.is_dir() {
+            return Ok(());
+        }
+        let mut conv_dirs = Vec::new();
+        let mut entries = tokio::fs::read_dir(&root).await?;
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry.path().is_dir() {
+                conv_dirs.push(entry.path());
+            }
+        }
+        for conv_dir in conv_dirs {
+            let size = Self::dir_size(&conv_dir).await?;
+            if size as u128 <= max_bytes {
+                continue;
+            }
+            let mut over = (size as u128) - max_bytes;
+            // Delete oldest trashed files first.
+            let trash_dir = conv_dir.join("_trash");
+            let mut trashed: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+            if trash_dir.is_dir() {
+                let mut tentries = tokio::fs::read_dir(&trash_dir).await?;
+                while let Ok(Some(tentry)) = tentries.next_entry().await {
+                    let path = tentry.path();
+                    if path.is_file() {
+                        if let Ok(meta) = tentry.metadata().await {
+                            if let Ok(mtime) = meta.modified() {
+                                trashed.push((mtime, path));
+                            }
+                        }
+                    }
+                }
+            }
+            trashed.sort_by_key(|(t, _)| *t);
+            for (_, path) in trashed {
+                if over == 0 {
+                    break;
+                }
+                let sz = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0) as u128;
+                let _ = tokio::fs::remove_file(&path).await;
+                over = over.saturating_sub(sz);
+            }
+            // Then oldest uploads.
+            let uploads_dir = conv_dir.join("uploads");
+            let mut uploads: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+            if uploads_dir.is_dir() {
+                let mut uentries = tokio::fs::read_dir(&uploads_dir).await?;
+                while let Ok(Some(uentry)) = uentries.next_entry().await {
+                    let path = uentry.path();
+                    if path.is_file() {
+                        if let Ok(meta) = uentry.metadata().await {
+                            if let Ok(mtime) = meta.modified() {
+                                uploads.push((mtime, path));
+                            }
+                        }
+                    }
+                }
+            }
+            uploads.sort_by_key(|(t, _)| *t);
+            for (_, path) in uploads {
+                if over == 0 {
+                    break;
+                }
+                let sz = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0) as u128;
+                let _ = tokio::fs::remove_file(&path).await;
+                over = over.saturating_sub(sz);
+            }
+        }
+        Ok(())
+    }
+
+    async fn dir_size(dir: &std::path::Path) -> Result<u128> {
+        let mut total = 0u128;
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            if let Ok(mut entries) = tokio::fs::read_dir(&current).await {
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if let Ok(meta) = tokio::fs::metadata(&path).await {
+                        total += meta.len() as u128;
+                    }
+                }
+            }
+        }
+        Ok(total)
     }
 
     pub fn execute_scheduled_task<'a>(

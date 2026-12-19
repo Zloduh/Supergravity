@@ -5,6 +5,15 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [Unreleased] - Artifact viewer
+
+### Added
+
+- **Artifacts tab:** The Artifacts pane now shows a dedicated artifact list backed by `brain/<conversation>/` instead of the workspace navigator, with trash/restore/empty actions for soft-deleted items.
+- **Preview pipeline:** Clicking an artifact previews images (base64), PDFs (native embed), code and markdown (rendered), and binary files (placeholder).
+- **HTML widget maximize:** HTML artifacts open full-height in the pane and can be maximized into a modal (sandbox `allow-scripts` only).
+- **Upload capture:** Chat attachments are persisted to `brain/<conversation>/uploads/` on send and appear in the artifact list.
+
 ## [0.1.32] - 2026-12-19
 
 ### Summary

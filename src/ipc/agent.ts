@@ -136,9 +136,51 @@ export function approveCommand(
   return safeInvoke<void>('approve_command', payload);
 }
 
-export function listArtifacts(conversationId: string): Promise<ArtifactInfo[]> {
+export function listArtifacts(
+  conversationId: string,
+  includeTrash = false
+): Promise<ArtifactInfo[]> {
   return safeInvoke<ArtifactInfo[]>('list_artifacts', {
     conversation_id: conversationId,
+    include_trash: includeTrash,
+  });
+}
+
+export function moveArtifactToTrash(
+  conversationId: string,
+  artifactPath: string
+): Promise<string> {
+  return safeInvoke<string>('move_artifact_to_trash', {
+    conversation_id: conversationId,
+    artifact_path: artifactPath,
+  });
+}
+
+export function restoreArtifact(
+  conversationId: string,
+  trashPath: string
+): Promise<string> {
+  return safeInvoke<string>('restore_artifact', {
+    conversation_id: conversationId,
+    trash_path: trashPath,
+  });
+}
+
+export function emptyTrash(conversationId: string): Promise<number> {
+  return safeInvoke<number>('empty_trash', {
+    conversation_id: conversationId,
+  });
+}
+
+export function saveUpload(
+  conversationId: string,
+  filename: string,
+  base64Data: string
+): Promise<ArtifactInfo> {
+  return safeInvoke<ArtifactInfo>('save_upload', {
+    conversation_id: conversationId,
+    filename,
+    base64_data: base64Data,
   });
 }
 

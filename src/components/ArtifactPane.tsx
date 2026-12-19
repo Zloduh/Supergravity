@@ -10,7 +10,9 @@ import {
   Folder,
   Eye,
   FileCode,
+  Image,
   AlertCircle,
+  AlertTriangle,
   GitCompare,
   Bot,
   Terminal,
@@ -32,13 +34,16 @@ import {
 } from '../stores/terminalStore';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { DiffViewer } from './DiffViewer';
+import { ArtifactList } from './ArtifactList';
 import { TerminalViewport } from './TerminalViewport';
 import { BrowserViewport } from './BrowserViewport';
 import { InsertTerminalSelectionButton } from './InsertTerminalSelectionButton';
 import { TerminalCoopControls } from './TerminalCoopControls';
 import * as fsIpc from '../ipc/fs';
+import * as agentIpc from '../ipc/agent';
 import { formatTauriError, isTauri } from '../utils/tauri';
 import { cn } from '../utils/cn';
+import type { ArtifactInfo } from '../types/agent';
 
 /** Narrowest the auxiliary pane may be dragged to. */
 const MIN_PANE_WIDTH = 280;
@@ -50,6 +55,15 @@ const DEFAULT_PANE_WIDTH = 420;
 const MAX_PANE_WIDTH_FALLBACK = 980;
 const FILE_NAVIGATOR_WIDTH = 160;
 const MIN_FILE_NAVIGATOR_WIDTH = 120;
+
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg']);
+
+function mimeFor(name: string): string {
+  const ext = name.split('.').pop()?.toLowerCase() ?? '';
+  if (IMAGE_EXTS.has(ext)) return `image/${ext === 'svg' ? 'svg+xml' : ext}`;
+  if (ext === 'pdf') return 'application/pdf';
+  return 'application/octet-stream';
+}
 
 function TerminalTabDot({
   status,
@@ -178,7 +192,9 @@ export function ArtifactPane() {
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
   const [paneError, setPaneError] = useState<string | null>(null);
+  const [listError, setListError] = useState<string | null>(null);
   const [headlessFallback, setHeadlessFallback] = useState<boolean>(false);
+  const [widgetModalOpen, setWidgetModalOpen] = useState<boolean>(false);
   const handleTerminalFallback = useCallback(() => setHeadlessFallback(true), []);
   const [paneWidth, setPaneWidth] = useState<number>(() => {
     if (typeof window === 'undefined') return DEFAULT_PANE_WIDTH;
@@ -337,11 +353,15 @@ export function ArtifactPane() {
     try {
       const res = await fsIpc.readFile({ path });
       if (gen !== openFileGenRef.current) return;
+      const mime = mimeFor(name);
       setActiveArtifact({
         title: name,
         path,
         content: res.is_binary ? `[Binary file (${res.size} bytes)]` : res.content,
         language: name.endsWith('.md') ? 'markdown' : 'text',
+        content_base64: res.content_base64,
+        is_binary: res.is_binary,
+        mime,
       });
     } catch (e) {
       if (gen !== openFileGenRef.current) return;
@@ -385,12 +405,52 @@ export function ArtifactPane() {
 
   const handleRefresh = () => {
     setPaneError(null);
+    setListError(null);
     if (activeConversationId) {
       fetchArtifacts(activeConversationId);
     }
     const targetDir = browsingDir || effectiveWorkspace;
     if (targetDir) {
       fetchWorkspaceFiles(targetDir, false);
+    }
+  };
+
+  const handleTrashArtifact = async (artifact: ArtifactInfo) => {
+    if (!activeConversationId) return;
+    setListError(null);
+    try {
+      await agentIpc.moveArtifactToTrash(activeConversationId, artifact.path);
+      if (activeConversationId) {
+        await fetchArtifacts(activeConversationId);
+      }
+    } catch (err) {
+      setListError(formatTauriError(err));
+    }
+  };
+
+  const handleRestoreArtifact = async (artifact: ArtifactInfo) => {
+    if (!activeConversationId) return;
+    setListError(null);
+    try {
+      await agentIpc.restoreArtifact(activeConversationId, artifact.path);
+      if (activeConversationId) {
+        await fetchArtifacts(activeConversationId);
+      }
+    } catch (err) {
+      setListError(formatTauriError(err));
+    }
+  };
+
+  const handleEmptyTrash = async () => {
+    if (!activeConversationId) return;
+    setListError(null);
+    try {
+      await agentIpc.emptyTrash(activeConversationId);
+      if (activeConversationId) {
+        await fetchArtifacts(activeConversationId);
+      }
+    } catch (err) {
+      setListError(formatTauriError(err));
     }
   };
 
@@ -401,7 +461,7 @@ export function ArtifactPane() {
     activeArtifact?.title.toLowerCase().endsWith('.html') ||
     activeArtifact?.language === 'html-widget';
 
-  const showWorkspaceNavigator = tab === 'files' || tab === 'artifacts';
+  const showWorkspaceNavigator = tab === 'files';
   const effectiveWidth = clampPaneWidth(paneWidth);
 
   return (
@@ -487,6 +547,17 @@ export function ArtifactPane() {
               <Maximize2 className="w-3.5 h-3.5" />
             )}
           </button>
+          {isHtmlWidget && (
+            <button
+              type="button"
+              onClick={() => setWidgetModalOpen(true)}
+              className="p-1.5 text-gray-400 hover:text-white hover:bg-gray-800 rounded transition-colors"
+              aria-label="Open widget in full-height modal"
+              title="Maximize widget"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={handleRefresh}
@@ -618,79 +689,111 @@ export function ArtifactPane() {
         </div>
       )}
 
-      <div className="flex flex-1 min-h-0 min-w-0">
-        {showWorkspaceNavigator && (
-          <nav
-            aria-label="Workspace file navigator"
-            style={{ width: FILE_NAVIGATOR_WIDTH, minWidth: MIN_FILE_NAVIGATOR_WIDTH }}
-            className="min-h-0 overflow-y-auto border-r border-gray-800/80 bg-gray-950/30 p-2 space-y-0.5 animate-fade-in"
+      {listError && (
+        <div className="px-3 py-2 bg-red-950/50 border-b border-red-500/30 flex items-center justify-between gap-2 text-xs text-red-300">
+          <span className="flex items-center gap-1.5 truncate">
+            <AlertTriangle className="w-3 h-3 text-red-400 flex-shrink-0" />
+            <span className="truncate">{listError}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setListError(null)}
+            className="text-red-300 hover:text-white"
+            aria-label="Dismiss artifact list error"
           >
-            <div className="flex items-center justify-between px-2 py-0.5 text-[10px] text-gray-500">
-              <span
-                className="truncate font-mono"
-                title={browsingDir || effectiveWorkspace || 'Standalone brain'}
-              >
-                {browsingDir || effectiveWorkspace || 'Standalone conversation (no project folder)'}
-              </span>
-              {browsingDir && (
-                <button
-                  type="button"
-                  onClick={() => setBrowsingDir(null)}
-                  className="text-blue-400 hover:text-blue-300 ml-2 flex-shrink-0"
-                >
-                  Root
-                </button>
-              )}
-            </div>
-            {workspaceFilesLoading ? (
-              <p className="text-xs text-gray-500 px-2 py-1 animate-fade-in">Loading workspace files…</p>
-            ) : workspaceFiles.length === 0 ? (
-              <p className="text-xs text-gray-500 px-2 py-1 animate-fade-in">
-                {browsingDir || effectiveWorkspace
-                  ? `No files listed in ${browsingDir || effectiveWorkspace}`
-                  : 'No workspace folder attached. Move this conversation into a project to browse project files.'}
-              </p>
-            ) : (
-              workspaceFiles.map((entry, idx) => (
-                <button
-                  key={entry.path}
-                  type="button"
-                  onClick={() => {
-                    if (entry.is_dir) {
-                      setBrowsingDir(entry.path);
-                    } else {
-                      openFile(entry.path, entry.name);
-                    }
-                  }}
-                  className={cn(
-                    'w-full flex items-center gap-2 px-2 py-1 rounded text-xs text-left transition-colors animate-fade-in',
-                    activeArtifact?.path === entry.path
-                      ? 'bg-blue-600/20 text-blue-300'
-                      : 'text-gray-300 hover:bg-gray-800/70'
-                  )}
-                  style={{ animationDelay: `${idx * 20}ms` }}
-                >
-                  {entry.is_dir ? (
-                    <Folder className="w-3.5 h-3.5 text-amber-400 flex-shrink-0 animate-pulse-subtle" />
-                  ) : (
-                    <FileText className="w-3.5 h-3.5 text-gray-400 flex-shrink-0" />
-                  )}
-                  <span className="truncate flex-1">{entry.name}</span>
-                </button>
-              ))
-            )}
-          </nav>
-        )}
+            <X className="w-3 h-3" />
+          </button>
+        </div>
+      )}
 
-      {/* Main Content Area by Tab */}
-      <div
-        className={cn(
-          'flex-1 min-w-0 min-h-0 select-text',
-          tab === 'browser' || tab === 'terminal'
-            ? 'overflow-hidden p-2 flex flex-col'
-            : 'overflow-y-auto p-3.5 space-y-3'
-        )}
-      >
+      <div className="flex flex-1 min-h-0 min-w-0">
+        {/* Left column: artifact list (artifacts tab) or workspace navigator (files tab) */}
+        <div
+          className={cn(
+            'min-h-0 overflow-y-auto border-r border-gray-800/80 bg-gray-950/30 p-2 space-y-0.5 animate-fade-in',
+            tab === 'artifacts' ? 'w-80 shrink-0' : `w-[${FILE_NAVIGATOR_WIDTH}px] min-w-[${MIN_FILE_NAVIGATOR_WIDTH}px]`
+          )}
+        >
+          {tab === 'artifacts' ? (
+            <ArtifactList
+              artifacts={artifacts}
+              conversationId={activeConversationId || ''}
+              onOpen={(artifact) => {
+                void openFile(artifact.path, artifact.name);
+              }}
+              onTrash={handleTrashArtifact}
+              onRestore={handleRestoreArtifact}
+              onEmptyTrash={handleEmptyTrash}
+            />
+          ) : showWorkspaceNavigator ? (
+            <nav aria-label="Workspace file navigator">
+              <div className="flex items-center justify-between px-2 py-0.5 text-[10px] text-gray-500">
+                <span
+                  className="truncate font-mono"
+                  title={browsingDir || effectiveWorkspace || 'Standalone brain'}
+                >
+                  {browsingDir || effectiveWorkspace || 'Standalone conversation (no project folder)'}
+                </span>
+                {browsingDir && (
+                  <button
+                    type="button"
+                    onClick={() => setBrowsingDir(null)}
+                    className="text-blue-400 hover:text-blue-300 ml-2 flex-shrink-0"
+                  >
+                    Root
+                  </button>
+                )}
+              </div>
+              {workspaceFilesLoading ? (
+                <p className="text-xs text-gray-500 px-2 py-1 animate-fade-in">Loading workspace files…</p>
+              ) : workspaceFiles.length === 0 ? (
+                <p className="text-xs text-gray-500 px-2 py-1 animate-fade-in">
+                  {browsingDir || effectiveWorkspace
+                    ? `No files listed in ${browsingDir || effectiveWorkspace}`
+                    : 'No workspace folder attached. Move this conversation into a project to browse project files.'}
+                </p>
+              ) : (
+                workspaceFiles.map((entry, idx) => (
+                  <button
+                    key={entry.path}
+                    type="button"
+                    onClick={() => {
+                      if (entry.is_dir) {
+                        setBrowsingDir(entry.path);
+                      } else {
+                        openFile(entry.path, entry.name);
+                      }
+                    }}
+                    className={cn(
+                      'w-full flex items-center gap-2 px-2 py-1 rounded text-xs text-left transition-colors animate-fade-in',
+                      activeArtifact?.path === entry.path
+                        ? 'bg-blue-600/20 text-blue-300'
+                        : 'text-gray-300 hover:bg-gray-800/70'
+                    )}
+                    style={{ animationDelay: `${idx * 20}ms` }}
+                  >
+                    {entry.is_dir ? (
+                      <Folder className="w-3.5 h-3.5 text-amber-400 flex-shrink-0 animate-pulse-subtle" />
+                    ) : (
+                      <FileText className="w-3.5 h-3.5 text-gray-400 flex-shrink-0" />
+                    )}
+                    <span className="truncate flex-1">{entry.name}</span>
+                  </button>
+                ))
+              )}
+            </nav>
+          ) : null}
+        </div>
+
+        {/* Right column: preview pane */}
+        <div
+          className={cn(
+            'flex-1 min-w-0 min-h-0 select-text',
+            tab === 'browser' || tab === 'terminal'
+              ? 'overflow-hidden p-2 flex flex-col'
+              : 'overflow-y-auto p-3.5 space-y-3'
+          )}
+        >
         {tab === 'changes' &&
           (filesChanged.length === 0 ? (
             <div className="flex flex-col items-center justify-center h-full text-center text-gray-500 px-4 animate-fade-in">
@@ -923,8 +1026,8 @@ export function ArtifactPane() {
 
         {tab === 'browser' && <BrowserViewport />}
 
-        {(tab === 'artifacts' || tab === 'files') &&
-          (activeArtifact ? (
+        {tab === 'files' ? (
+          activeArtifact ? (
             viewMode === 'rendered' && isHtmlWidget ? (
               <iframe
                 title={activeArtifact.title}
@@ -948,9 +1051,93 @@ export function ArtifactPane() {
                 here.
               </p>
             </div>
-          ))}
+          ))
+        : tab === 'artifacts' ? (
+          activeArtifact ? (
+            activeArtifact.is_binary && activeArtifact.content_base64 ? (
+              <div className="flex flex-col items-center justify-center h-full text-center text-gray-500 px-4 animate-fade-in">
+                <Image className="w-12 h-12 mb-3 opacity-40 animate-pulse-subtle" />
+                <p className="text-sm font-medium text-gray-400">{activeArtifact.title}</p>
+                <p className="text-xs mt-1 text-gray-500">
+                  {activeArtifact.mime ?? 'application/octet-stream'} ·{' '}
+                  {activeArtifact.content_base64.length} bytes
+                </p>
+                {activeArtifact.mime?.startsWith('image/') ? (
+                  <img
+                    src={`data:${activeArtifact.mime};base64,${activeArtifact.content_base64}`}
+                    alt={activeArtifact.title}
+                    className="max-w-full max-h-[60vh] rounded-xl border border-gray-800 bg-gray-950 animate-fade-in"
+                  />
+                ) : activeArtifact.mime === 'application/pdf' ? (
+                  <embed
+                    src={`data:${activeArtifact.mime};base64,${activeArtifact.content_base64}`}
+                    type="application/pdf"
+                    className="w-full h-[60vh] rounded-xl border border-gray-800 bg-white animate-fade-in"
+                  />
+                ) : (
+                  <pre className="text-xs font-mono text-gray-200 whitespace-pre-wrap bg-gray-950 p-3 rounded-lg border border-gray-800 overflow-x-auto animate-fade-in">
+                    {activeArtifact.content}
+                  </pre>
+                )}
+              </div>
+            ) : viewMode === 'rendered' && isHtmlWidget ? (
+              <iframe
+                title={activeArtifact.title}
+                sandbox="allow-scripts"
+                srcDoc={activeArtifact.content}
+                className="w-full h-[60vh] rounded-xl border border-gray-800 bg-white animate-fade-in"
+              />
+            ) : viewMode === 'rendered' && isMarkdown ? (
+              <MarkdownRenderer content={activeArtifact.content} className="animate-fade-in" />
+            ) : (
+              <pre className="text-xs font-mono text-gray-200 whitespace-pre-wrap bg-gray-950 p-3 rounded-lg border border-gray-800 overflow-x-auto animate-fade-in">
+                {activeArtifact.content}
+              </pre>
+            )
+          ) : (
+            <div className="flex flex-col items-center justify-center h-full text-center text-gray-500 px-4 animate-fade-in">
+              <Code className="w-10 h-10 mb-3 opacity-40 animate-pulse-subtle" />
+              <p className="text-sm font-medium text-gray-400">No artifact selected</p>
+              <p className="text-xs mt-1">
+                Select an artifact from the list to preview it here.
+              </p>
+            </div>
+          )
+        ) : null}
       </div>
       </div>
+
+      {/* Full-height HTML widget modal */}
+      {widgetModalOpen && activeArtifact && isHtmlWidget && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col bg-gray-950/95 backdrop-blur-sm animate-fade-in"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Widget preview"
+        >
+          <div className="flex items-center justify-between px-4 py-2 border-b border-gray-800 bg-gray-900/80 shrink-0">
+            <span className="text-sm font-medium text-white truncate flex-1">
+              {activeArtifact.title}
+            </span>
+            <button
+              type="button"
+              onClick={() => setWidgetModalOpen(false)}
+              className="p-1.5 text-gray-400 hover:text-white hover:bg-gray-800 rounded"
+              aria-label="Close widget modal"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="flex-1 min-h-0 overflow-hidden">
+            <iframe
+              title={activeArtifact.title}
+              sandbox="allow-scripts"
+              srcDoc={activeArtifact.content}
+              className="w-full h-full"
+            />
+          </div>
+        </div>
+      )}
     </aside>
   );
 }
