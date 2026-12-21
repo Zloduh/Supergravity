@@ -36,7 +36,36 @@ observation is not a universal claim.
 
 ## Prioritized feature requests
 
+### Hooks: PreInvocation / PostInvocation / session lifecycle events
+- **What:** Add `PreInvocation` (before the model is called), `PostInvocation` (after tool calls finish), `SessionStart`, and other session lifecycle hook events to `hooks.json`.
+- **Why:** The current hook runtime only ships `PreToolUse`, `PostToolUse`, and `Stop`. These additional events let hooks gate prompts, inject context, and react to session boundaries.
+- **Decision:** Deferred to keep the Stop hook change focused; tracked here so the event set is not lost.
+- **Done when:** The new events parse from `hooks.json`, run with the same exit-code contract, and are documented in `docs/hooks.md`.
+- **Target:** Unscheduled.
+
+### Hooks: plugin `hooks.json` ingestion (`PLUGIN_ROOT`, `PLUGIN_DATA`)
+- **What:** Ingest `hooks.json` from installed plugins, exposing `PLUGIN_ROOT` (plugin directory) and `PLUGIN_DATA` (plugin persistent data directory) as environment variables to hook commands.
+- **Why:** Plugins need to ship their own hooks without requiring users to copy them into `~/.supergravity/hooks.json`.
+- **Decision:** Deferred; non-goal of the Stop hook change.
+- **Done when:** Plugin hooks are discovered alongside user/workspace hooks and `PLUGIN_ROOT`/`PLUGIN_DATA` are populated in the hook environment.
+- **Target:** Unscheduled.
+
+### Hooks: response protocol beyond exit codes (JSON allow/deny/rewrite)
+- **What:** Let hooks return a JSON object on stdout (e.g. `{"decision": "allow|deny|continue", "reason": "..."}`) instead of relying only on exit codes, enabling argument rewrites and structured feedback.
+- **Why:** Exit codes are coarse; structured output enables richer hook behavior like `overwrite` of tool arguments.
+- **Decision:** Deferred; the Stop hook ships with the exit-code contract only.
+- **Done when:** Hook stdout is parsed as JSON when present, with exit codes as the fallback.
+- **Target:** Unscheduled.
+
 (Entry 12 and Co-op Terminal Phases 1–4 shipped in `v0.1.25`; live `btop` binary capture remains to be verified on a host with `btop` installed. Embedded native browser shipped in `v0.1.29`; Windows/Linux backend verification remains pending on those hosts.)
+
+### Aux (side) pane: global retention — stay open until the user closes it
+- **What:** The Aux Pane open/tab state should be global, not per-conversation: whatever pane is open stays open (on the same tab) when switching conversations, and stays that way until the user explicitly closes or switches it.
+- **Why:** Observed by the user on macOS: switching conversations closes the side pane. Per-conversation save/restore exists (`auxPaneByConversation` in `src/stores/appStore.ts`, restored in `syncConversationContext`), but a conversation with no saved entry defaults to `{ open: false, tab: 'artifacts' }`, so the pane visibly closes on switch. User decision: replace per-conversation semantics with global retention.
+- **Decision:** Global retention approved by user (conversation switch must not change pane open/tab state). Open implementation question at implementation time: whether terminals/browser tabs are conversation-scoped under the hood — if so, keeping the pane open across conversations needs a defined behavior for those tabs (e.g. keep showing the previous conversation's tab read-only, or detach). Unscheduled.
+- **Done when:** Switching conversations no longer changes pane open/tab state; pane closes only via explicit user action; frontend test in `tests/frontend/` covers the switch behavior.
+- **Environment:** macOS (user-reported observation). Code paths: `src/stores/appStore.ts` (`syncConversationContext`, `auxPaneByConversation`), subscription in `src/stores/conversationStore.ts`.
+- **Target:** Unscheduled.
 
 ### Artifact viewer: brain dir as canonical artifact store (Stage 0–6)
 - **What:** Make the Artifacts tab a real artifact viewer backed by `~/.supergravity/brain/<conv>/`. Stages: (0) PDF embed spike — prove `<embed src="data:application/pdf;base64,...">` renders in Tauri webview on macOS WKWebView and Windows WebView2; (1) backend — enrich `list_artifacts` with summary/kind/language/is_upload/is_trashed, add trash IPC (move/restore/empty), upload capture IPC, brain dir quota janitor (`max_brain_dir_mb`); (2) frontend — ArtifactList panel decoupled from workspace navigator; (3) preview pipeline — images via base64 ``, PDF via native embed (or PDF.js fallback if spike fails), code with highlight.js + line numbers, binary placeholder; (4) HTML widgets full-height + maximize-to-modal (sandbox `allow-scripts` only); (5) trash view UI with restore/empty; (6) upload capture — persist chat attachments to `brain/<conv>/uploads/` on send.
