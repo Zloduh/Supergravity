@@ -5,14 +5,19 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
-## [Unreleased] - Artifact viewer
+## [Unreleased] - Artifact viewer, Stop hooks, Aux pane retention
 
 ### Added
 
+- **Stop hooks:** A new `Stop` lifecycle hook event runs when the agent is about to mark a task complete. Exit 2 asks the agent to continue (feedback is fed back as a `[Stop hook]` message, up to 3 times); any other non-zero exit or timeout is warned and the stop is allowed. `PreToolUse` stays fail-closed. Both the flat and nested `hooks.json` formats are supported, with per-hook timeouts and a camelCase stdin JSON payload.
 - **Artifacts tab:** The Artifacts pane now shows a dedicated artifact list backed by `brain/<conversation>/` instead of the workspace navigator, with trash/restore/empty actions for soft-deleted items.
 - **Preview pipeline:** Clicking an artifact previews images (base64), PDFs (native embed), code and markdown (rendered), and binary files (placeholder).
 - **HTML widget maximize:** HTML artifacts open full-height in the pane and can be maximized into a modal (sandbox `allow-scripts` only).
 - **Upload capture:** Chat attachments are persisted to `brain/<conversation>/uploads/` on send and appear in the artifact list.
+
+### Changed
+
+- **Aux pane retention:** The side pane now stays open on the same tab when you switch conversations, instead of closing. It stays that way until you explicitly close it. Terminal and browser tab content still follows the active conversation.
 
 ## [0.1.32] - 2026-12-19
 

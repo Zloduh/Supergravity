@@ -23,7 +23,7 @@ use crate::llm::{
     ToolDefinition, ToolFunctionDefinition, ToolCall,
 };
 use crate::mcp::{MCPClientManager, MCPToolCallRequest};
-use crate::skills::SkillManager;
+use crate::skills::{HookOutcome, SkillManager};
 use crate::terminal::TerminalManager;
 use crate::fs as fs_mod;
 
@@ -41,6 +41,9 @@ use policy::*;
 use web::*;
 
 const EMPTY_RESPONSE_RETRY_LIMIT: u32 = 2;
+
+/// Max times a Stop hook can ask the agent to continue before giving up.
+const STOP_HOOK_MAX_CONTINUATIONS: u32 = 3;
 
 /// Default cap for `read_file` results when no line range is given. Large
 /// reads used to flow into context unbounded; one careless read of a big
@@ -3807,6 +3810,7 @@ impl AgentEngineInner {
 
         let mut iteration: u32 = 0;
         let mut iteration_limit: u32 = effective_max_iterations;
+        let mut stop_hook_continuations: u32 = 0;
         while iteration < iteration_limit {
             // Pick up any mid-turn steering messages before building the next LLM request.
             if self
@@ -4403,6 +4407,71 @@ impl AgentEngineInner {
                     context_limit: effective_ctx,
                 })
                 .await;
+
+                // Stop hook: before marking the task complete, ask hooks whether
+                // the agent may stop. Exit 2 = continue with feedback; anything
+                // else broken = warn + allow stop.
+                if tool_calls.is_empty() {
+                    let ws = conversation.workspace_path.as_deref();
+                    let outcomes = self
+                        .skill_manager
+                        .run_lifecycle_hooks("Stop", "", &serde_json::json!({}), ws)
+                        .await;
+                    let mut stop_feedback = String::new();
+                    let mut should_continue = false;
+                    for outcome in outcomes {
+                        match outcome {
+                            HookOutcome::Passed => {}
+                            HookOutcome::CheckFailed { output } => {
+                                should_continue = true;
+                                if !output.is_empty() {
+                                    stop_feedback.push_str(&output);
+                                    stop_feedback.push('\n');
+                                }
+                            }
+                            HookOutcome::Broken { reason } => {
+                                tracing::warn!(
+                                    "Stop hook broken: {}",
+                                    reason
+                                );
+                            }
+                        }
+                    }
+                    if should_continue {
+                        if stop_hook_continuations >= STOP_HOOK_MAX_CONTINUATIONS {
+                            tracing::warn!(
+                                "Stop hook requested continuation but cap of {} reached; allowing stop",
+                                STOP_HOOK_MAX_CONTINUATIONS
+                            );
+                        } else {
+                            stop_hook_continuations += 1;
+                            let feedback = if stop_feedback.is_empty() {
+                                "[Stop hook] requested continuation.".to_string()
+                            } else {
+                                format!("[Stop hook] {}", stop_feedback.trim())
+                            };
+                            conversation.messages.push(ConversationMessage {
+                                id: Uuid::new_v4().to_string(),
+                                role: "user".to_string(),
+                                content: feedback,
+                                images: vec![],
+                                reasoning_content: None,
+                                created_at: Utc::now(),
+                                tool_calls: None,
+                                tool_call_id: None,
+                                tool_name: None,
+                            });
+                            conversation.updated_at = Utc::now();
+                            self.conversations
+                                .write()
+                                .await
+                                .insert(conversation_id.clone(), conversation.clone());
+                            let _ = self.persist_conversation(&conversation).await;
+                            self.emit_conversation(&conversation).await;
+                            continue;
+                        }
+                    }
+                }
 
                 let mut tasks = self.tasks.write().await;
                 if let Some(task) = tasks.get_mut(&task_id) {

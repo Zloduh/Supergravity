@@ -50,26 +50,43 @@ describe('Aux Pane Terminal & Per-Conversation State', () => {
     assert.equal(useAppStore.getState().artifactPaneOpen, false);
   });
 
-  it('persists Aux Pane open/tab state and active terminal per conversation', () => {
+  it('retains Aux Pane open/tab state across conversation switches', () => {
     useConversationStore.setState({ activeConversationId: 'conv-a' });
     useAppStore.getState().setArtifactPaneTab('terminal');
     useAppStore.getState().setArtifactPaneOpen(true);
     useTerminalStore.getState().selectTerminal('term-a2', 'conv-a');
 
-    // Switch to conv-b: starts with default closed/artifacts state
+    // Switch to conv-b: pane stays open on the same tab (global retention)
     useConversationStore.setState({ activeConversationId: 'conv-b' });
-    assert.equal(useAppStore.getState().artifactPaneOpen, false);
-    assert.equal(useAppStore.getState().artifactPaneTab, 'artifacts');
+    assert.equal(useAppStore.getState().artifactPaneOpen, true);
+    assert.equal(useAppStore.getState().artifactPaneTab, 'terminal');
 
     // Open browser tab in conv-b
     useAppStore.getState().setArtifactPaneTab('browser');
     useAppStore.getState().setArtifactPaneOpen(true);
 
-    // Switch back to conv-a: restores open Terminal tab and active terminal selection
+    // Switch back to conv-a: pane still shows conv-b's tab (global, not restored per-conversation)
     useConversationStore.setState({ activeConversationId: 'conv-a' });
     assert.equal(useAppStore.getState().artifactPaneOpen, true);
+    assert.equal(useAppStore.getState().artifactPaneTab, 'browser');
+  });
+
+  it('keeps Aux Pane open when the active conversation is deleted', async () => {
+    useConversationStore.setState({
+      conversations: [
+        { id: 'conv-del', title: 'To Delete', created_at: '', updated_at: '', messages: [] } as never,
+        { id: 'conv-keep', title: 'Keep', created_at: '', updated_at: '', messages: [] } as never,
+      ],
+      activeConversationId: 'conv-del',
+    });
+    useAppStore.getState().setArtifactPaneTab('terminal');
+    useAppStore.getState().setArtifactPaneOpen(true);
+
+    useConversationStore.getState().deleteConversation('conv-del');
+
+    assert.equal(useAppStore.getState().artifactPaneOpen, true);
     assert.equal(useAppStore.getState().artifactPaneTab, 'terminal');
-    assert.equal(useTerminalStore.getState().activeTerminalByConversation['conv-a'], 'term-a2');
+    assert.equal(useConversationStore.getState().activeConversationId, 'conv-keep');
   });
 
   it('isolates composer drafts per conversation and clears on delete', async () => {

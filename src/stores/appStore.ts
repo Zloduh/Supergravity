@@ -97,11 +97,6 @@ export function conversationContextKey(conversationId?: string | null): string {
     : UNASSIGNED_CONVERSATION_KEY;
 }
 
-export interface AuxPaneState {
-  open: boolean;
-  tab: AuxTab;
-}
-
 interface AppState {
   sidebarOpen: boolean;
   activeConversationKey: string;
@@ -112,7 +107,6 @@ interface AppState {
   settingsTab: 'providers' | 'mcp' | 'skills';
   artifactPaneOpen: boolean;
   artifactPaneTab: AuxTab;
-  auxPaneByConversation: Record<string, AuxPaneState>;
   activeArtifact: {
     title: string;
     content: string;
@@ -271,7 +265,6 @@ export const useAppStore = create<AppState>((set, get) => {
     settingsTab: 'providers',
     artifactPaneOpen: false,
     artifactPaneTab: 'artifacts' as AuxTab,
-    auxPaneByConversation: {},
     activeArtifact: null,
     artifacts: [],
     theme: 'dark',
@@ -308,28 +301,8 @@ export const useAppStore = create<AppState>((set, get) => {
       set((s) => ({ settingsOpen: open, settingsTab: tab || s.settingsTab })),
     setProjectModalOpen: (open, projectId = null) =>
       set({ projectModalOpen: open, editingProjectId: open ? projectId ?? null : null }),
-    setArtifactPaneOpen: (open) =>
-      set((state) => ({
-        artifactPaneOpen: open,
-        auxPaneByConversation: {
-          ...state.auxPaneByConversation,
-          [state.activeConversationKey]: {
-            open,
-            tab: state.artifactPaneTab,
-          },
-        },
-      })),
-    setArtifactPaneTab: (tab) =>
-      set((state) => ({
-        artifactPaneTab: tab,
-        auxPaneByConversation: {
-          ...state.auxPaneByConversation,
-          [state.activeConversationKey]: {
-            open: state.artifactPaneOpen,
-            tab,
-          },
-        },
-      })),
+    setArtifactPaneOpen: (open) => set({ artifactPaneOpen: open }),
+    setArtifactPaneTab: (tab) => set({ artifactPaneTab: tab }),
     setActiveArtifact: (artifact) =>
       set((state) => {
         const nextOpen = !!artifact;
@@ -338,27 +311,14 @@ export const useAppStore = create<AppState>((set, get) => {
           activeArtifact: artifact,
           artifactPaneOpen: nextOpen,
           artifactPaneTab: nextTab,
-          auxPaneByConversation: {
-            ...state.auxPaneByConversation,
-            [state.activeConversationKey]: {
-              open: nextOpen,
-              tab: nextTab,
-            },
-          },
         };
       }),
     syncConversationContext: (conversationId) =>
       set((state) => {
         const nextKey = conversationContextKey(conversationId);
         if (nextKey === state.activeConversationKey) return state;
-        const savedAux = state.auxPaneByConversation[nextKey] ?? {
-          open: false,
-          tab: 'artifacts' as AuxTab,
-        };
         return {
           activeConversationKey: nextKey,
-          artifactPaneOpen: savedAux.open,
-          artifactPaneTab: savedAux.tab,
           artifacts: [],
           activeArtifact: null,
           composerDraft: state.composerDrafts[nextKey] ?? '',
@@ -369,19 +329,10 @@ export const useAppStore = create<AppState>((set, get) => {
         const key = conversationContextKey(conversationId);
         const nextDrafts = { ...state.composerDrafts };
         delete nextDrafts[key];
-        const nextAux = { ...state.auxPaneByConversation };
-        delete nextAux[key];
         const isCurrent = key === state.activeConversationKey;
         return {
           composerDrafts: nextDrafts,
-          auxPaneByConversation: nextAux,
-          ...(isCurrent
-            ? {
-                composerDraft: '',
-                artifactPaneOpen: false,
-                artifactPaneTab: 'artifacts' as AuxTab,
-              }
-            : {}),
+          ...(isCurrent ? { composerDraft: '' } : {}),
         };
       }),
     setTheme: (theme) => {
@@ -403,20 +354,7 @@ export const useAppStore = create<AppState>((set, get) => {
     toggleSidebar: () => set((state) => ({ sidebarOpen: !state.sidebarOpen })),
     toggleCommandPalette: () =>
       set((state) => ({ commandPaletteOpen: !state.commandPaletteOpen })),
-    toggleArtifactPane: () =>
-      set((state) => {
-        const nextOpen = !state.artifactPaneOpen;
-        return {
-          artifactPaneOpen: nextOpen,
-          auxPaneByConversation: {
-            ...state.auxPaneByConversation,
-            [state.activeConversationKey]: {
-              open: nextOpen,
-              tab: state.artifactPaneTab,
-            },
-          },
-        };
-      }),
+    toggleArtifactPane: () => set((state) => ({ artifactPaneOpen: !state.artifactPaneOpen })),
 
     clearError: () => set({ lastError: null }),
     clearActionStatus: () => set({ actionStatus: null }),

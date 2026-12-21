@@ -9,7 +9,7 @@ use supergravity::config::{
 };
 use supergravity::llm::LLMProviderManager;
 use supergravity::mcp::{MCPClientManager, MCPServerStatus, MCPToolCallRequest};
-use supergravity::skills::SkillManager;
+use supergravity::skills::{HookOutcome, SkillManager};
 use supergravity::terminal::{
     ResizeTerminalRequest, SpawnTerminalRequest, TerminalManager, TerminalStatus,
     WriteTerminalRequest,
@@ -629,7 +629,7 @@ async fn agent_engine_synchronous_user_message_scoped_provider_and_brain_isolati
             Some(&proj_folder_1.to_string_lossy()),
         )
         .await;
-    assert!(hook_untrusted.is_ok());
+    assert!(hook_untrusted.is_empty());
 
     // With explicit workspace trust, the workspace hook blocks the tool.
     std::env::set_var("SUPERGRAVITY_TRUST_WORKSPACE_HOOKS", "1");
@@ -641,8 +641,12 @@ async fn agent_engine_synchronous_user_message_scoped_provider_and_brain_isolati
             Some(&proj_folder_1.to_string_lossy()),
         )
         .await;
-    assert!(hook_block.is_err());
-    assert!(hook_block.unwrap_err().contains("Forbidden by test hook"));
+    assert_eq!(hook_block.len(), 1);
+    assert!(matches!(
+        hook_block[0],
+        HookOutcome::Broken { ref reason }
+        if reason.contains("Forbidden by test hook")
+    ));
 
     let hook_allow = skills_mgr
         .run_lifecycle_hooks(
@@ -652,6 +656,60 @@ async fn agent_engine_synchronous_user_message_scoped_provider_and_brain_isolati
             Some(&proj_folder_1.to_string_lossy()),
         )
         .await;
-    assert!(hook_allow.is_ok());
+    assert!(hook_allow.is_empty());
+    std::env::remove_var("SUPERGRAVITY_TRUST_WORKSPACE_HOOKS");
+}
+
+// Stop hook: workspace trust gate applies, and exit 2 requests continuation.
+#[tokio::test]
+async fn stop_hook_workspace_trust_and_continuation() {
+    let _guard = TEST_ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let config = ConfigManager::new_with_path(&cfg_path).await.unwrap();
+    let proj_folder = tmp.path().join("proj");
+    std::fs::create_dir_all(proj_folder.join(".agents")).unwrap();
+
+    // Stop hook in workspace, untrusted by default: must not run.
+    std::fs::write(
+        proj_folder.join(".agents").join("hooks.json"),
+        r#"{
+            "Stop": [
+                {
+                    "matcher": "*",
+                    "command": "echo 'continue please' >&2; exit 2"
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+
+    let skills_mgr = SkillManager::new(config.clone()).await.unwrap();
+    let untrusted = skills_mgr
+        .run_lifecycle_hooks(
+            "Stop",
+            "",
+            &serde_json::json!({}),
+            Some(&proj_folder.to_string_lossy()),
+        )
+        .await;
+    assert!(untrusted.is_empty());
+
+    // Trusted: the Stop hook runs and returns CheckFailed (exit 2).
+    std::env::set_var("SUPERGRAVITY_TRUST_WORKSPACE_HOOKS", "1");
+    let trusted = skills_mgr
+        .run_lifecycle_hooks(
+            "Stop",
+            "",
+            &serde_json::json!({}),
+            Some(&proj_folder.to_string_lossy()),
+        )
+        .await;
+    assert_eq!(trusted.len(), 1);
+    assert!(matches!(
+        trusted[0],
+        HookOutcome::CheckFailed { ref output }
+        if output.contains("continue please")
+    ));
     std::env::remove_var("SUPERGRAVITY_TRUST_WORKSPACE_HOOKS");
 }

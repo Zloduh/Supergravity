@@ -1,6 +1,7 @@
 //! Split out of `agent/mod.rs`: tools.
 
 use super::*;
+use crate::skills::HookOutcome;
 
 impl AgentEngineInner {
     pub(super) async fn execute_tool(
@@ -11,12 +12,20 @@ impl AgentEngineInner {
         name: &str,
         args: serde_json::Value,
     ) -> String {
-        if let Err(blocked_reason) = self
+        for outcome in self
             .skill_manager
             .run_lifecycle_hooks("PreToolUse", name, &args, workspace_path)
             .await
         {
-            return blocked_reason;
+            match outcome {
+                HookOutcome::Passed => {}
+                HookOutcome::CheckFailed { output } | HookOutcome::Broken { reason: output } => {
+                    return format!(
+                        "Tool '{}' blocked by PreToolUse hook: {}",
+                        name, output
+                    );
+                }
+            }
         }
         let result = match name {
             "read_conversation_history" => {

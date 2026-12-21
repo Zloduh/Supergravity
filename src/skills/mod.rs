@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 use anyhow::Result;
 use walkdir::WalkDir;
@@ -23,6 +24,36 @@ pub mod retrieval;
 pub const SKILL_PROMPT_FULL_LIST_THRESHOLD: usize = 8;
 /// Maximum query-matched skills injected into `<skills>` when the catalog exceeds the threshold.
 pub const SKILL_PROMPT_TOP_K: usize = 6;
+
+/// Default hook timeout in seconds.
+pub const HOOK_TIMEOUT_SECS: u64 = 15;
+
+/// Outcome of running a single lifecycle hook command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookOutcome {
+    /// The hook passed (exit 0, or non-Stop phase with no blocking result).
+    Passed,
+    /// The hook failed with a feedback message (exit 2 on Stop/PostToolUse).
+    CheckFailed { output: String },
+    /// The hook is broken (non-zero exit on PreToolUse, timeout, or spawn error).
+    Broken { reason: String },
+}
+
+/// A single parsed hook entry from `hooks.json`.
+#[derive(Debug, Clone)]
+pub struct HookEntry {
+    pub matcher: String,
+    pub command: String,
+    pub timeout_secs: u64,
+}
+
+/// A parsed hook group (named entry in `hooks.json`).
+#[derive(Debug, Clone)]
+pub struct HookGroup {
+    pub name: String,
+    pub enabled: bool,
+    pub entries: Vec<HookEntry>,
+}
 
 const LEGACY_BUILTIN_SKILL_DIRS: &[&str] = &[
     "a11y-debugging",
@@ -535,18 +566,26 @@ impl SkillManager {
         }
     }
 
-    /// Execute lifecycle hooks (`PreToolUse` or `PostToolUse`) from `~/.supergravity/hooks.json`.
-    /// Workspace hooks (`<workspace>/.supergravity/hooks.json`, `<workspace>/.agents/hooks.json`)
-    /// run arbitrary shell commands from cloned repos, so they only run when
-    /// `SUPERGRAVITY_TRUST_WORKSPACE_HOOKS` is set to 1/true/yes.
-    /// Returns `Err(reason)` if a `PreToolUse` hook exits with non-zero status to block the tool call.
+    /// Execute lifecycle hooks (`PreToolUse`, `PostToolUse`, `Stop`) from
+    /// `~/.supergravity/hooks.json` and (when trusted) workspace hook files.
+    ///
+    /// Supports both the current flat format
+    /// `{"PreToolUse": [{"matcher": "...", "command": "..."}]}` and the
+    /// documented nested format
+    /// `{"<name>": {"enabled": bool, "<Event>": [{"matcher": "...",
+    /// "hooks": [{"type": "command", "command": "...", "timeout": secs}]}]}}`.
+    ///
+    /// Returns a `Vec<HookOutcome>` — one per hook that matched — so callers can
+    /// apply phase-specific exit-code contracts: PreToolUse stays fail-closed;
+    /// Stop exit 2 means continue with feedback; anything else broken means warn
+    /// and allow.
     pub async fn run_lifecycle_hooks(
         &self,
         phase: &str,
         tool_name: &str,
         args: &serde_json::Value,
         workspace_path: Option<&str>,
-    ) -> std::result::Result<(), String> {
+    ) -> Vec<HookOutcome> {
         let home = Self::home_dir();
         let mut hook_files = vec![home.join(".supergravity").join("hooks.json")];
         let trust_workspace_hooks = std::env::var("SUPERGRAVITY_TRUST_WORKSPACE_HOOKS")
@@ -559,6 +598,7 @@ impl SkillManager {
             }
         }
 
+        let mut outcomes = Vec::new();
         for hf in hook_files {
             if !hf.is_file() {
                 continue;
@@ -569,38 +609,166 @@ impl SkillManager {
             let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
                 continue;
             };
-            let Some(entries) = json.get(phase).and_then(|v| v.as_array()) else {
-                continue;
-            };
-            for entry in entries {
-                let matcher = entry.get("matcher").or_else(|| entry.get("tool")).and_then(|v| v.as_str()).unwrap_or("*");
-                if matcher != "*" && matcher != tool_name {
+            let groups = Self::parse_hook_groups(phase, &json);
+            for group in groups {
+                if !group.enabled {
                     continue;
                 }
-                let Some(cmd_str) = entry.get("command").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let payload = serde_json::json!({
-                    "phase": phase,
-                    "tool_name": tool_name,
-                    "arguments": args
-                })
-                .to_string();
-                const HOOK_TIMEOUT_SECS: u64 = 15;
-                Self::run_hook_command(phase, tool_name, cmd_str, &payload, HOOK_TIMEOUT_SECS)
-                    .await?;
+                for entry in &group.entries {
+                    if entry.matcher != "*" && entry.matcher != tool_name {
+                        continue;
+                    }
+                    let payload = Self::hook_payload(phase, tool_name, args);
+                    let outcome = Self::run_hook_command(
+                        phase,
+                        tool_name,
+                        &entry.command,
+                        &payload,
+                        entry.timeout_secs,
+                    )
+                    .await;
+                    outcomes.push(outcome);
+                }
             }
         }
-        Ok(())
+        outcomes
     }
 
+    /// Parse `hooks.json` into `HookGroup`s, accepting both the flat and nested
+    /// formats. Unknown top-level keys are ignored.
+    fn parse_hook_groups(phase: &str, json: &serde_json::Value) -> Vec<HookGroup> {
+        let mut groups = Vec::new();
+        let obj = match json.as_object() {
+            Some(o) => o,
+            None => return groups,
+        };
+        for (name, value) in obj {
+            // Nested format: {"<name>": {"enabled": bool, "<Event>": [...]}}.
+            if let Some(obj_val) = value.as_object() {
+                let enabled = obj_val
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let mut entries = Vec::new();
+                for (event_key, event_val) in obj_val {
+                    if event_key == "enabled" {
+                        continue;
+                    }
+                    if event_key != phase {
+                        continue;
+                    }
+                    if let Some(arr) = event_val.as_array() {
+                        for item in arr {
+                            if let Some(entry) = Self::parse_hook_entry(item) {
+                                entries.push(entry);
+                            }
+                        }
+                    }
+                }
+                if !entries.is_empty() {
+                    groups.push(HookGroup {
+                        name: name.clone(),
+                        enabled,
+                        entries,
+                    });
+                }
+                continue;
+            }
+
+            // Flat format: {"<Event>": [{"matcher": "...", "command": "..."}]}.
+            if value.is_array() && name == phase {
+                if let Some(arr) = value.as_array() {
+                    let mut entries = Vec::new();
+                    for item in arr {
+                        if let Some(entry) = Self::parse_hook_entry(item) {
+                            entries.push(entry);
+                        }
+                    }
+                    if !entries.is_empty() {
+                        groups.push(HookGroup {
+                            name: name.clone(),
+                            enabled: true,
+                            entries,
+                        });
+                    }
+                }
+            }
+        }
+        groups
+    }
+
+    /// Parse a single hook entry object, accepting both the flat shape
+    /// `{"matcher": "...", "command": "...", "timeout": N}` and the nested
+    /// shape `{"matcher": "...", "hooks": [{"type": "command", "command": "...", "timeout": N}]}`.
+    fn parse_hook_entry(value: &serde_json::Value) -> Option<HookEntry> {
+        let obj = value.as_object()?;
+
+        // Nested shape: the entry itself wraps a `hooks` array.
+        if let Some(hooks) = obj.get("hooks").and_then(|v| v.as_array()) {
+            let matcher = obj
+                .get("matcher")
+                .and_then(|v| v.as_str())
+                .unwrap_or("*")
+                .to_string();
+            for hook in hooks {
+                if let Some(entry) = Self::parse_hook_handler(hook, &matcher) {
+                    return Some(entry);
+                }
+            }
+            return None;
+        }
+
+        // Flat shape: {"matcher": "...", "command": "...", "timeout": N}.
+        Self::parse_hook_handler(value, "*")
+    }
+
+    /// Parse a single hook handler object `{"type": "command", "command": "...", "timeout": N}`.
+    fn parse_hook_handler(value: &serde_json::Value, default_matcher: &str) -> Option<HookEntry> {
+        let obj = value.as_object()?;
+        let r#type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("command");
+        if r#type != "command" {
+            return None;
+        }
+        let command = obj.get("command")?.as_str()?.to_string();
+        let timeout_secs = obj
+            .get("timeout")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(HOOK_TIMEOUT_SECS);
+        let matcher = obj
+            .get("matcher")
+            .or_else(|| obj.get("tool"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(default_matcher)
+            .to_string();
+        Some(HookEntry {
+            matcher,
+            command,
+            timeout_secs,
+        })
+    }
+
+    /// Build the stdin JSON payload for a hook invocation (camelCase keys).
+    fn hook_payload(phase: &str, tool_name: &str, args: &serde_json::Value) -> String {
+        serde_json::json!({
+            "hookEventName": phase,
+            "toolName": tool_name,
+            "arguments": args,
+            "cwd": std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            "continuationActive": false,
+            "stopHookActive": phase == "Stop",
+        })
+        .to_string()
+    }
+
+    /// Run a single hook command, piping the payload to stdin and applying the
+    /// exit-code contract.
     async fn run_hook_command(
         phase: &str,
         tool_name: &str,
         cmd_str: &str,
         payload: &str,
         timeout_secs: u64,
-    ) -> std::result::Result<(), String> {
+    ) -> HookOutcome {
         #[cfg(windows)]
         let mut cmd = {
             let mut c = tokio::process::Command::new("cmd");
@@ -618,21 +786,57 @@ impl SkillManager {
             .env("SUPERGRAVITY_HOOK_TOOL", tool_name)
             .env("SUPERGRAVITY_HOOK_ARGS", payload);
 
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(error) => {
+                tracing::warn!(
+                    phase,
+                    tool = tool_name,
+                    hook = cmd_str,
+                    error = %error,
+                    "Lifecycle hook failed to spawn"
+                );
+                return HookOutcome::Broken {
+                    reason: format!("hook ({}) failed to execute: {}", cmd_str, error),
+                };
+            }
+        };
+
+        // Pipe the payload to the hook's stdin.
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+
         match tokio::time::timeout(
             std::time::Duration::from_secs(timeout_secs),
-            cmd.output(),
+            child.wait_with_output(),
         )
         .await
         {
             Ok(Ok(out)) => {
-                if !out.status.success() && phase == "PreToolUse" {
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    let reason = if !stderr.is_empty() { stderr } else { stdout };
-                    return Err(format!(
-                        "Tool '{}' blocked by PreToolUse hook ({}): {}",
-                        tool_name, cmd_str, reason
-                    ));
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let output = if !stderr.is_empty() { stderr } else { stdout };
+
+                if out.status.success() {
+                    return HookOutcome::Passed;
+                }
+
+                let code = out.status.code().unwrap_or(-1);
+                // Exit 2 on Stop/PostToolUse = check failed with feedback.
+                if code == 2 && (phase == "Stop" || phase == "PostToolUse") {
+                    return HookOutcome::CheckFailed { output };
+                }
+                // Any other non-zero exit (including PreToolUse non-zero) = broken.
+                HookOutcome::Broken {
+                    reason: format!(
+                        "hook ({}) exited with code {}: {}",
+                        cmd_str, code, output
+                    ),
                 }
             }
             Ok(Err(error)) => {
@@ -641,13 +845,10 @@ impl SkillManager {
                     tool = tool_name,
                     hook = cmd_str,
                     error = %error,
-                    "Lifecycle hook failed to spawn"
+                    "Lifecycle hook failed to wait"
                 );
-                if phase == "PreToolUse" {
-                    return Err(format!(
-                        "Tool '{}' blocked: PreToolUse hook ({}) failed to execute: {}",
-                        tool_name, cmd_str, error
-                    ));
+                HookOutcome::Broken {
+                    reason: format!("hook ({}) failed to wait: {}", cmd_str, error),
                 }
             }
             Err(_) => {
@@ -658,15 +859,14 @@ impl SkillManager {
                     timeout_secs,
                     "Lifecycle hook timed out"
                 );
-                if phase == "PreToolUse" {
-                    return Err(format!(
-                        "Tool '{}' blocked: PreToolUse hook ({}) timed out after {}s",
-                        tool_name, cmd_str, timeout_secs
-                    ));
+                HookOutcome::Broken {
+                    reason: format!(
+                        "hook ({}) timed out after {}s",
+                        cmd_str, timeout_secs
+                    ),
                 }
             }
         }
-        Ok(())
     }
 
     fn home_dir() -> PathBuf {
@@ -937,16 +1137,18 @@ mod tests {
 
     #[tokio::test]
     async fn pre_tool_use_hook_blocks_on_nonzero_exit_and_timeout() {
-        let err = SkillManager::run_hook_command(
+        let outcome = SkillManager::run_hook_command(
             "PreToolUse",
             "run_command",
             "echo blocked-by-policy >&2; exit 1",
             "{}",
             5,
         )
-        .await
-        .expect_err("PreToolUse hook exiting non-zero must block tool");
-        assert!(err.contains("blocked-by-policy"));
+        .await;
+        assert!(matches!(
+            outcome,
+            HookOutcome::Broken { reason } if reason.contains("blocked-by-policy")
+        ));
 
         let timeout_err = SkillManager::run_hook_command(
             "PreToolUse",
@@ -955,9 +1157,123 @@ mod tests {
             "{}",
             1,
         )
-        .await
-        .expect_err("PreToolUse hook timing out must fail closed");
-        assert!(timeout_err.contains("timed out"));
+        .await;
+        assert!(matches!(
+            timeout_err,
+            HookOutcome::Broken { reason } if reason.contains("timed out")
+        ));
+    }
+
+    #[tokio::test]
+    async fn stop_hook_exit_2_is_check_failed() {
+        let outcome = SkillManager::run_hook_command(
+            "Stop",
+            "",
+            "echo 'please continue' >&2; exit 2",
+            "{}",
+            5,
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            HookOutcome::CheckFailed { output } if output.contains("please continue")
+        ));
+    }
+
+    #[tokio::test]
+    async fn stop_hook_exit_1_is_broken() {
+        let outcome = SkillManager::run_hook_command(
+            "Stop",
+            "",
+            "echo 'broken hook' >&2; exit 1",
+            "{}",
+            5,
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            HookOutcome::Broken { reason } if reason.contains("broken hook")
+        ));
+    }
+
+    #[tokio::test]
+    async fn stop_hook_timeout_is_broken() {
+        let outcome = SkillManager::run_hook_command(
+            "Stop",
+            "",
+            "sleep 5",
+            "{}",
+            1,
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            HookOutcome::Broken { reason } if reason.contains("timed out")
+        ));
+    }
+
+    #[tokio::test]
+    async fn parse_hook_groups_flat_and_nested() {
+        // Flat format.
+        let flat = serde_json::json!({
+            "PreToolUse": [
+                {"matcher": "run_command", "command": "echo hi", "timeout": 7}
+            ]
+        });
+        let groups = SkillManager::parse_hook_groups("PreToolUse", &flat);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "PreToolUse");
+        assert!(groups[0].enabled);
+        assert_eq!(groups[0].entries.len(), 1);
+        assert_eq!(groups[0].entries[0].matcher, "run_command");
+        assert_eq!(groups[0].entries[0].command, "echo hi");
+        assert_eq!(groups[0].entries[0].timeout_secs, 7);
+
+        // Nested format with enabled: false.
+        let nested = serde_json::json!({
+            "safety-gate": {
+                "enabled": false,
+                "PreToolUse": [
+                    {
+                        "matcher": "run_command",
+                        "hooks": [
+                            {"type": "command", "command": "echo blocked", "timeout": 3}
+                        ]
+                    }
+                ]
+            },
+            "lint-checker": {
+                "PreToolUse": [
+                    {
+                        "matcher": "read_file",
+                        "hooks": [
+                            {"type": "command", "command": "echo lint"}
+                        ]
+                    }
+                ]
+            }
+        });
+        let groups = SkillManager::parse_hook_groups("PreToolUse", &nested);
+        assert_eq!(groups.len(), 2);
+        // safety-gate is parsed but disabled.
+        let safety = groups.iter().find(|g| g.name == "safety-gate").unwrap();
+        assert!(!safety.enabled);
+        // lint-checker is enabled.
+        let lint = groups.iter().find(|g| g.name == "lint-checker").unwrap();
+        assert!(lint.enabled);
+        assert_eq!(lint.entries[0].command, "echo lint");
+        assert_eq!(lint.entries[0].timeout_secs, HOOK_TIMEOUT_SECS);
+    }
+
+    #[tokio::test]
+    async fn hook_payload_is_camel_case() {
+        let payload = SkillManager::hook_payload("Stop", "", &serde_json::json!({}));
+        let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v.get("hookEventName").and_then(|v| v.as_str()), Some("Stop"));
+        assert_eq!(v.get("toolName").and_then(|v| v.as_str()), Some(""));
+        assert_eq!(v.get("stopHookActive").and_then(|v| v.as_bool()), Some(true));
+        assert!(v.get("cwd").is_some());
+        assert_eq!(v.get("continuationActive").and_then(|v| v.as_bool()), Some(false));
     }
 
     fn make_skill(name: &str, description: &str) -> Skill {
