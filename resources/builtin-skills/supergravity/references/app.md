@@ -79,6 +79,6 @@ take priority over their global counterparts when a project is active:
 
 ## 3. Further Reading
 
-For all other questions, search the live documentation at
-`https://supergravity.dev/llms.txt` (an index of every docs page; append
-`.md` to a docs page URL to fetch its Markdown version).
+For current behavior, inspect the repository source (this repo is the product)
+and the bundled references: [cli.md](cli.md), [ide.md](ide.md),
+[sdk.md](sdk.md), and [tools.md](tools.md).

@@ -1,44 +1,38 @@
 # Supergravity CLI (`supergravity`) Reference
 
-The Supergravity CLI (`supergravity`) is a lightweight, terminal-based interface for fast
-agent interaction. For full details, always consult the live public
-documentation:
+The Supergravity CLI is built into the Supergravity desktop binary: the same
+executable that launches the app also runs agent tasks and queries
+configuration directly from the terminal. The authoritative reference is the
+binary's own help output:
 
--   **CLI Features & Subagents**: `https://supergravity.dev/docs/features.md`
-    (see the `### Supergravity CLI` subsections)
--   **CLI Best Practices**:
-    `https://supergravity.dev/docs/cli/best-practices.md`
--   **CLI Reference**: `https://supergravity.dev/docs/cli/reference.md`
+```bash
+supergravity --help
+```
 
-When the user asks about CLI specifics, **fetch the relevant page above** for
-authoritative, up-to-date information.
+## 1. Subcommands
 
---------------------------------------------------------------------------------
+-   `supergravity` — launch the Tauri desktop app.
+-   `supergravity run "<prompt>"` — run an agent task from the terminal;
+    prints the final assistant message when the task completes.
+-   `supergravity projects` — list configured multi-folder projects.
+-   `supergravity skills` — list discovered `SKILL.md` skills.
+-   `supergravity --version` — print the version.
+-   `supergravity --screenshot <out.png>` — capture a desktop window
+    screenshot (Linux only).
 
-## 1. Getting Started
+If `supergravity` is not on your `PATH`, invoke the built binary directly,
+e.g. `./target/release/supergravity` from a source checkout.
 
--   **Launch**: Run `supergravity` to start the CLI.
--   **Authentication**: On first run, follow the on-screen prompts to
-    authenticate. See `https://supergravity.dev/docs/cli/reference.md` for
-    details.
--   **Exit**: `Ctrl+D Ctrl+D` (or `/exit` or `/quit`).
+## 2. Configuration
 
---------------------------------------------------------------------------------
+The CLI has no separate settings file — it uses the same app configuration as
+the desktop application (`config.toml` in the platform config directory, and
+`~/.supergravity/` for skills, plugins, and MCP servers). See
+`references/app.md` for the configuration surface.
 
-## 2. CLI Slash Commands
+## 3. Implementation
 
--   **CLI flags & subcommands**: Run `supergravity --help` to see all command-line flags
-    and subcommands.
--   **Slash commands** (inside the TUI): Launch `supergravity` and run `/help` to see all
-    available slash commands.
--   **Full reference**: Fetch
-    `https://supergravity.dev/docs/cli/reference.md` for the authoritative
-    list of all slash commands and CLI options.
-
---------------------------------------------------------------------------------
-
-## 3. Configuration
-
-The CLI is configured via **`~/.supergravity/supergravity-cli/settings.json`**. For the
-full list of settings keys, types, and defaults, fetch the live docs:
-`https://supergravity.dev/docs/cli/reference.md`
+The subcommand handling lives in `src/main.rs` (argument parsing before the
+Tauri runtime starts). When the user asks about CLI behavior, inspect
+`src/main.rs` for current behavior rather than treating this reference as
+authoritative.
