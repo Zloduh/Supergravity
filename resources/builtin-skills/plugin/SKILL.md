@@ -20,15 +20,15 @@ skill does not restate that material.
 
 ## Quick Start
 
-After writing `/tmp/lsrpc.sh` in **Step 0**, prefix `lsrpc GetAllPlugins` with
-`source /tmp/lsrpc.sh &&` and key every `customization://<dir>` link on `<dir>`
+After writing the helper to `$LSRPC_SH` in **Step 0**, prefix `lsrpc GetAllPlugins` with
+`source "$LSRPC_SH" &&` and key every `customization://<dir>` link on `<dir>`
 (the install directory name `(.path | split("/") | last)` from Step 0, never
 `plugin.json`'s `name`):
 
 <!-- mdformat off -->
 | Operation | Command / Action | Key Guardrail |
 | :--- | :--- | :--- |
-| **Inventory installed plugins** (Step 0) | `source /tmp/lsrpc.sh && lsrpc GetAllPlugins '{"workspaceUris":["file:///path/to/workspace"]}' \| jq '[.plugins[] \| {name, dir: (.path \| split("/") \| last), disabled: (.disabled // false), isGlobal, skills: [.skills[]?.name], agents: [.agents[]?.name], rules: [.rules[]?.absolutePath], hooks: ((.hooksJson // "") \| length > 0), mcp: [.mcpServers[]?.name]}]'` | Never read `GetAllPlugins` unfiltered (inlines full `SKILL.md` text); always pipe through `jq` and use `dir` for links (`'{}'` if no workspace is active). |
+| **Inventory installed plugins** (Step 0) | `source "$LSRPC_SH" && lsrpc GetAllPlugins '{"workspaceUris":["file:///path/to/workspace"]}' \| jq '[.plugins[] \| {name, dir: (.path \| split("/") \| last), disabled: (.disabled // false), isGlobal, skills: [.skills[]?.name], agents: [.agents[]?.name], rules: [.rules[]?.absolutePath], hooks: ((.hooksJson // "") \| length > 0), mcp: [.mcpServers[]?.name]}]'` | Never read `GetAllPlugins` unfiltered (inlines full `SKILL.md` text); always pipe through `jq` and use `dir` for links (`'{}'` if no workspace is active). |
 | **Enable / Disable plugin** (Step 2A) | Give the user `[<name>](customization://<dir>)` so they can toggle it on the Customizations page | Takes effect live (no restart). Never call `JetboxWriteState` (restricted in `run_command`) or hand-edit `~/.supergravity/config.json`. |
 | **Uninstall user plugin** (Step 2A) | Give the user `[<name>](customization://<dir>)` so they can uninstall it on the Customizations page | If `.path` contains `/builtin/plugins/`, explain that built-in plugins cannot be uninstalled and can only be disabled on that page. Never call `DeletePlugin` (restricted in `run_command`). |
 | **Install Marketplace plugin** (Step 2A) | Call `search_marketplace` (if the ID is unknown) and emit `<plugin-card catalog-id="<marketplace-id>"></plugin-card>` on its own line | Never call `InstallCustomization` (restricted in `run_command`) or guess `<marketplace-id>` from `name`. Tell the user they can install it from the card. |
@@ -46,12 +46,15 @@ in your shell environment; you do not need to hunt for a port file.
 curl -sS "http://${SUPERGRAVITY_LS_ADDRESS}/healthz"
 ```
 
-Write the helper to a file once, then source it in every call below. Each
-command you run is a fresh shell, so a function defined in one call is gone by
-the next; sourcing a file is what makes it reusable.
+Write the helper to a private temp file once, then source it in every call
+below. Each command you run is a fresh shell, so a function defined in one call
+is gone by the next; sourcing a file is what makes it reusable. Use `mktemp`
+under a private directory instead of a fixed `/tmp` path so the helper script
+cannot be pre-created or symlinked by another user.
 
 ```bash
-cat > /tmp/lsrpc.sh <<'EOF'
+LSRPC_SH="$(mktemp -d)/lsrpc.sh"
+cat > "$LSRPC_SH" <<'EOF'
 : "${SUPERGRAVITY_LS_ADDRESS:=localhost:5387}"
 lsrpc() {  # usage: lsrpc <MethodName> <json-body>
   curl -sS -X POST \
@@ -66,10 +69,10 @@ EOF
 Now list the installed plugins, passing active workspace URIs in
 `workspaceUris` so workspace-scoped plugins are discovered (or `'{}'` when no
 workspace is active). Prefix every `lsrpc` snippet in this skill with
-`source /tmp/lsrpc.sh &&`:
+`source "$LSRPC_SH" &&`:
 
 ```bash
-source /tmp/lsrpc.sh && lsrpc GetAllPlugins '{"workspaceUris":["file:///path/to/workspace"]}' | jq '[.plugins[] | {
+source "$LSRPC_SH" && lsrpc GetAllPlugins '{"workspaceUris":["file:///path/to/workspace"]}' | jq '[.plugins[] | {
   name,
   dir: (.path | split("/") | last),
   disabled: (.disabled // false),

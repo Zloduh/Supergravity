@@ -1393,7 +1393,7 @@ async fn subagent_inherits_parent_project() {
     // is created first and must carry the parent's project.
     let _ = engine
         .inner
-        .run_subagent(&parent_id, "parent-task", None, "research", "Researcher", "look around", None)
+        .run_subagent(&parent_id, "parent-task", None, "research", "Researcher", "look around", None, true, true)
         .await;
 
     let subs: Vec<_> = engine
@@ -1693,6 +1693,8 @@ async fn run_command_scope_check_applies_even_when_approved() {
             Some("/etc"),
             "run_command",
             serde_json::json!({ "CommandLine": "echo hi" }),
+            true,
+            true,
         )
         .await;
     assert!(
@@ -1709,6 +1711,8 @@ async fn run_command_scope_check_applies_even_when_approved() {
             Some(workspace.to_str().unwrap()),
             "run_command",
             serde_json::json!({ "CommandLine": "echo hi" }),
+            true,
+            true,
         )
         .await;
     assert!(ok.contains("hi"), "expected command output, got: {ok}");
@@ -1777,6 +1781,8 @@ async fn no_project_chat_uses_scratch_workspace_and_allows_sandboxed_run_command
             None,
             "run_command",
             serde_json::json!({ "CommandLine": "pwd" }),
+            true,
+            true,
         )
         .await;
     assert!(
@@ -1795,6 +1801,8 @@ async fn no_project_chat_uses_scratch_workspace_and_allows_sandboxed_run_command
             Some("/etc"),
             "run_command",
             serde_json::json!({ "CommandLine": "echo hi" }),
+            true,
+            true,
         )
         .await;
     assert!(
@@ -1838,6 +1846,8 @@ async fn run_command_denylist_matches_full_command_line() {
                 Some(workspace.to_str().unwrap()),
                 "run_command",
                 serde_json::json!({ "CommandLine": cmd }),
+                true,
+                true,
             )
             .await;
         assert!(
@@ -1882,6 +1892,8 @@ async fn search_files_respects_file_boundary() {
                 "directory": outside.to_str().unwrap(),
                 "pattern": "SECRET_TOKEN"
             }),
+            true,
+            true,
         )
         .await;
     assert!(
@@ -2118,6 +2130,8 @@ async fn allowlist_exempts_command_under_always_ask_preset_but_not_denylist_or_c
             Some(workspace.to_str().unwrap()),
             "run_command",
             serde_json::json!({ "CommandLine": "echo allowed_ok" }),
+            true,
+            true,
         )
         .await;
     assert!(ok.contains("allowed_ok"), "expected allowlisted command to run, got: {ok}");
@@ -2131,6 +2145,8 @@ async fn allowlist_exempts_command_under_always_ask_preset_but_not_denylist_or_c
             Some(workspace.to_str().unwrap()),
             "run_command",
             serde_json::json!({ "CommandLine": "echo hi && rm -rf /" }),
+            true,
+            true,
         )
         .await;
     assert!(
@@ -2374,6 +2390,8 @@ async fn open_terminal_enforces_denylist_and_cwd_boundary() {
             Some(&ws_str),
             "open_terminal",
             serde_json::json!({ "Cwd": outside.to_string_lossy() }),
+            true,
+            true,
         )
         .await;
     assert!(
@@ -2392,6 +2410,8 @@ async fn open_terminal_enforces_denylist_and_cwd_boundary() {
             Some(&ws_str),
             "open_terminal",
             serde_json::json!({ "Command": "rm -rf /" }),
+            true,
+            true,
         )
         .await;
     assert!(
@@ -2472,6 +2492,8 @@ async fn write_terminal_copilot_pins_approved_terminal_id_across_focus_change() 
                 None,
                 "write_terminal",
                 serde_json::json!({ "Data": "pin-check\\n" }),
+                true,
+                true,
             )
             .await
     });
@@ -2600,6 +2622,8 @@ async fn ask_question_exits_immediately_on_task_cancel_token() {
                 None,
                 "ask_question",
                 serde_json::json!({ "questions": [{ "question": "continue?" }] }),
+                true,
+                true,
             )
             .await
     });

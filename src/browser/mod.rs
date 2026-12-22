@@ -754,6 +754,40 @@ impl BrowserManager {
         Ok(res)
     }
 
+    /// Validate a caller-supplied screenshot path: reject absolute paths and
+    /// `..` escapes so the write stays inside the app temp directory.
+    fn screenshot_target_path(file_path: &str) -> Result<PathBuf> {
+        let trimmed = file_path.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("filePath must not be empty"));
+        }
+        let p = PathBuf::from(trimmed);
+        if p.is_absolute() {
+            return Err(anyhow!(
+                "filePath must be relative to the app temp directory: {trimmed}"
+            ));
+        }
+        let mut comps = p.components();
+        let mut depth = 0usize;
+        for comp in comps {
+            match comp {
+                std::path::Component::ParentDir => {
+                    return Err(anyhow!(
+                        "filePath must not contain '..' segments: {trimmed}"
+                    ));
+                }
+                std::path::Component::Normal(_) => {
+                    depth += 1;
+                }
+                _ => {}
+            }
+        }
+        if depth == 0 {
+            return Err(anyhow!("filePath must name a file: {trimmed}"));
+        }
+        Ok(std::env::temp_dir().join(p))
+    }
+
     pub async fn take_screenshot(
         &self,
         session_id: &str,
@@ -771,7 +805,7 @@ impl BrowserManager {
 
         let png_bytes = self.backend.take_screenshot(&app, session_id).await?;
         let target_path: PathBuf = match file_path.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(p) => PathBuf::from(p),
+            Some(p) => Self::screenshot_target_path(p)?,
             None => std::env::temp_dir().join(format!(
                 "supergravity-browser-{}-{}.png",
                 session_id,

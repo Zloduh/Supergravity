@@ -5,7 +5,11 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
-## [Unreleased] - Artifact viewer, Stop hooks, Aux pane retention
+## [0.1.34] - 2026-12-22
+
+### Summary
+
+This release hardens the agent against a set of security issues found in an internal scan: subagent permission escalation, unapproved scheduled tasks, path traversal in artifact restore and screenshot capture, SSRF via DNS rebinding and NAT64, cloud metadata access through browser navigation, MCP server endpoint hijacking, hook command cwd escape, and predictable temp-file paths.
 
 ### Added
 
@@ -18,6 +22,31 @@ published.
 ### Changed
 
 - **Aux pane retention:** The side pane now stays open on the same tab when you switch conversations, instead of closing. It stays that way until you explicitly close it. Terminal and browser tab content still follows the active conversation.
+
+### Fixed
+
+- **Subagent permission escalation:** Subagents can no longer exceed their parent's write/MCP tool permissions. `define_subagent` now defaults `EnableWriteTools` and `EnableMCPTools` to `false`, and `run_subagent` clamps child flags to `min(caller, definition)`.
+- **Unrestricted destructive tools:** `run_command`, `open_terminal`, `write_terminal`, `manage_task`, and `schedule` are now blocked for read-only subagents (write tools disabled).
+- **Unapproved scheduled tasks:** Creating, updating, or manually running a scheduled task now requires explicit user approval.
+- **Uncapped file reads:** `read_file_range` now enforces the same 10 MB size cap as `read_file`.
+- **Hook command cwd escape:** Hook commands now run with their working directory set to the hook file's parent directory instead of the process cwd.
+- **Predictable temp-file path:** The plugin skill's `lsrpc.sh` helper is now written to a `mktemp`-created private directory instead of a fixed `/tmp/lsrpc.sh`.
+- **Bundled skills dir shadowing:** The cwd-relative `resources/builtin-skills` candidate is now checked last, so an attacker-controlled cwd cannot shadow the real bundled skills directory.
+- **Artifact restore path traversal:** `restore_artifact` now rejects absolute paths outside the conversation brain directory and any path that escapes the brain root (`..`, symlinks).
+- **Screenshot path traversal:** `take_screenshot` now rejects absolute paths and `..` segments, resolving the target against the temp directory.
+- **SSRF via DNS rebinding and NAT64:** `fetch_url` now resolves DNS and classifies resolved IPs, blocking cloud metadata and private/loopback addresses; NAT64 IPv4-embedded IPv6 addresses (RFC 6052/8215) are decoded and classified as their embedded IPv4.
+- **Cloud metadata via browser navigation:** Browser navigation now blocks cloud metadata hostnames and private/loopback IPs on every navigation hop.
+- **MCP SSE endpoint hijacking:** The MCP SSE client now requires the server-controlled endpoint URL to be same-origin (scheme, host, port).
+
+### Compatibility
+
+- Conversations saved by earlier versions still load.
+- `define_subagent` callers that relied on `EnableWriteTools`/`EnableMCPTools` defaulting to `true` must now set them explicitly.
+- Hook commands that depended on inheriting the process cwd now run from the hook file's directory.
+
+### Known issues
+
+- PDF embed in the artifact preview pipeline is not yet verified in a real Tauri webview on Windows WebView2; a PDF.js fallback is available.
 
 ## [0.1.32] - 2026-12-19
 

@@ -249,6 +249,24 @@ impl InProcessMcpServer for BrowserMcpServer {
                         .and_then(|v| v.as_str())
                         .unwrap_or("load");
 
+                    // Gate navigation through the same internet-access policy as
+                    // open_browser: block cloud metadata and require user
+                    // approval for loopback/private/LAN destinations.
+                    if let Some(app) = self.browser_manager.get_app_handle().await {
+                        use crate::agent::web::validate_fetch_url_with_dns;
+                        match validate_fetch_url_with_dns(url).await {
+                            crate::agent::web::FetchUrlPolicy::Blocked(reason) => {
+                                return Ok(Self::err_msg(format!("Blocked: {reason}")));
+                            }
+                            crate::agent::web::FetchUrlPolicy::RequiresApproval => {
+                                return Ok(Self::err_msg(format!(
+                                    "Navigation to '{url}' requires user approval (private/loopback destination)."
+                                )));
+                            }
+                            crate::agent::web::FetchUrlPolicy::Allowed => {}
+                        }
+                    }
+
                     let session = if new_tab {
                         self.browser_manager
                             .open_session(url, conversation_id, None, None, true)

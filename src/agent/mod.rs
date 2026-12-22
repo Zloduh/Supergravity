@@ -1852,7 +1852,9 @@ impl AgentEngine {
     }
 
     /// Restore a trashed artifact to its original path recorded in the
-    /// `.trashinfo` sidecar.
+    /// `.trashinfo` sidecar. The restored path is validated against the
+    /// conversation brain directory so an attacker-writable sidecar cannot
+    /// redirect the restore to an arbitrary filesystem path.
     pub async fn restore_artifact(&self, conversation_id: &str, trash_path: &str) -> Result<String> {
         let src = PathBuf::from(trash_path);
         if !src.exists() {
@@ -1878,7 +1880,41 @@ impl AgentEngine {
             String::new()
         };
         let dest = if !original_path.is_empty() {
-            PathBuf::from(original_path)
+            let brain_dir = AgentEngineInner::brain_dir(conversation_id);
+            let canonical_brain = match brain_dir.canonicalize() {
+                Ok(c) => c,
+                Err(_) => brain_dir.clone(),
+            };
+            let candidate = PathBuf::from(original_path.clone());
+            let resolved = if candidate.is_absolute() {
+                // Absolute paths are allowed only when they resolve inside the
+                // brain directory; anything else is a redirect attack.
+                candidate
+            } else {
+                brain_dir.join(&candidate)
+            };
+            let canonical_dest = match resolved.canonicalize() {
+                Ok(c) => c,
+                Err(_) => {
+                    // File may not exist yet (e.g. restoring from trash).
+                    // Canonicalize the parent directory instead.
+                    match resolved
+                        .parent()
+                        .and_then(|p| p.canonicalize().ok())
+                    {
+                        Some(canonical_parent) => canonical_parent
+                            .join(resolved.file_name().unwrap_or_default()),
+                        None => resolved.clone(),
+                    }
+                }
+            };
+            if !canonical_dest.starts_with(&canonical_brain) {
+                return Err(anyhow::anyhow!(
+                    "Restore target escapes the conversation brain directory: {}",
+                    original_path
+                ));
+            }
+            resolved
         } else {
             AgentEngineInner::brain_dir(conversation_id).join(
                 src.file_name()
@@ -4524,7 +4560,7 @@ impl AgentEngineInner {
                     let futs = leading.into_iter().map(|(id, name, args)| async move {
                         let out = match tokio::time::timeout(
                             tool_timeout,
-                            self.execute_tool(cid, tid, ws, &name, args),
+                            self.execute_tool(cid, tid, ws, &name, args, enable_write, enable_mcp),
                         )
                         .await
                         {
@@ -4587,7 +4623,16 @@ impl AgentEngineInner {
                         // tool list: a model can still request a tool by name.
                         let tool_fut = async {
                             if !enable_write
-                                && matches!(tc.function.name.as_str(), "write_file" | "edit_file")
+                                && matches!(
+                                    tc.function.name.as_str(),
+                                    "write_file"
+                                        | "edit_file"
+                                        | "run_command"
+                                        | "open_terminal"
+                                        | "write_terminal"
+                                        | "manage_task"
+                                        | "schedule"
+                                )
                             {
                                 return format!(
                                     "Error: tool '{}' is disabled for this subagent (read-only mode).",
@@ -4609,6 +4654,8 @@ impl AgentEngineInner {
                                 conversation.workspace_path.as_deref(),
                                 &tc.function.name,
                                 args,
+                                enable_write,
+                                enable_mcp,
                             )
                             .await
                         };
@@ -4785,6 +4832,8 @@ impl AgentEngineInner {
         role: &str,
         prompt: &str,
         model: Option<String>,
+        enable_write: bool,
+        enable_mcp: bool,
     ) -> String {
         let agent_cfg = self.config.get_agent_config().await;
         let running_count = self
@@ -4805,9 +4854,14 @@ impl AgentEngineInner {
             name: type_name.to_string(),
             description: role.to_string(),
             system_prompt: format!("You are a {} subagent.", role),
-            enable_write_tools: type_name != "research",
-            enable_mcp_tools: type_name != "research",
+            enable_write_tools: false,
+            enable_mcp_tools: false,
         });
+
+        // Clamp child flags to the caller's flags: a subagent can never exceed
+        // its parent's permissions, only narrow them.
+        let enable_write = enable_write && def.enable_write_tools;
+        let enable_mcp = enable_mcp && def.enable_mcp_tools;
 
         // Inherit the parent's project so the subagent resolves the same
         // permission preset and file boundary as its parent.
@@ -4884,8 +4938,8 @@ impl AgentEngineInner {
             None,
             None,
             model,
-            def.enable_write_tools,
-            def.enable_mcp_tools,
+            enable_write,
+            enable_mcp,
             true,
             Vec::new(),
         ))

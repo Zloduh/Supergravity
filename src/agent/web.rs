@@ -6,13 +6,36 @@ use std::path::Path;
 use super::{html_convert, truncate_at_char_boundary, AgentEngineInner};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum FetchUrlPolicy {
+pub(crate) enum FetchUrlPolicy {
     /// Public HTTP(S) destination allowed under normal internet policy.
     Allowed,
     /// Loopback or private-network HTTP(S) destination — requires explicit user approval.
     RequiresApproval,
     /// Disallowed scheme, invalid URL, or cloud metadata endpoint.
     Blocked(String),
+}
+
+/// Decode an RFC 6052 / RFC 8215 NAT64 IPv4-embedded IPv6 address into its
+/// embedded IPv4 address, if the prefix matches a known NAT64 prefix.
+fn nat64_to_ipv4(v6: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let segs = v6.segments();
+    // Well-known NAT64 prefix: 64:ff9b::/96 (RFC 6052)
+    if segs[0] == 0x64ff && segs[1] == 0x9b && segs[2..6] == [0, 0, 0, 0] {
+        let a = (segs[6] >> 8) as u8;
+        let b = (segs[6] & 0xff) as u8;
+        let c = (segs[7] >> 8) as u8;
+        let d = (segs[7] & 0xff) as u8;
+        return Some(std::net::Ipv4Addr::new(a, b, c, d));
+    }
+    // RFC 8215 local-use prefix: 64:ff9b:1::/48
+    if segs[0] == 0x64ff && segs[1] == 0x9b && segs[2] == 0x0001 && segs[3..6] == [0, 0, 0, 0] {
+        let a = (segs[6] >> 8) as u8;
+        let b = (segs[6] & 0xff) as u8;
+        let c = (segs[7] >> 8) as u8;
+        let d = (segs[7] & 0xff) as u8;
+        return Some(std::net::Ipv4Addr::new(a, b, c, d));
+    }
+    None
 }
 
 pub(crate) fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
@@ -27,6 +50,9 @@ pub(crate) fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_cloud_metadata_ip(IpAddr::V4(mapped));
             }
+            if let Some(embedded) = nat64_to_ipv4(&v6) {
+                return is_cloud_metadata_ip(IpAddr::V4(embedded));
+            }
             let segs = v6.segments();
             // AWS EC2 IPv6 IMDS: fd00:ec2::254
             segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
@@ -34,7 +60,7 @@ pub(crate) fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             v4.is_loopback()
@@ -49,6 +75,9 @@ fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_private_or_loopback_ip(IpAddr::V4(mapped));
+            }
+            if let Some(embedded) = nat64_to_ipv4(&v6) {
+                return is_private_or_loopback_ip(IpAddr::V4(embedded));
             }
             v6.is_loopback()
                 || v6.is_unspecified()
@@ -113,7 +142,7 @@ pub(super) fn validate_fetch_url(raw_url: &str) -> FetchUrlPolicy {
     FetchUrlPolicy::Allowed
 }
 
-pub(super) async fn validate_fetch_url_with_dns(raw_url: &str) -> FetchUrlPolicy {
+pub(crate) async fn validate_fetch_url_with_dns(raw_url: &str) -> FetchUrlPolicy {
     validate_fetch_url_with_resolver(raw_url, |host, port| async move {
         tokio::net::lookup_host((host, port))
             .await
@@ -283,6 +312,12 @@ where
         return format!("Fetch blocked: {}", reason);
     }
     let allow_private_redirects = matches!(initial_policy, FetchUrlPolicy::RequiresApproval);
+    // The host the user approved: private redirects are only tolerated while
+    // they stay on the same host, so an approved fetch cannot pivot to an
+    // arbitrary internal service.
+    let approved_host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_string()));
 
     let mut current_url = url.to_string();
     let mut redirects = 0usize;
@@ -311,7 +346,17 @@ where
         };
         match validate_fetch_url_with_resolver(&next_url, resolver.clone()).await {
             FetchUrlPolicy::Allowed => {}
-            FetchUrlPolicy::RequiresApproval if allow_private_redirects => {}
+            FetchUrlPolicy::RequiresApproval if allow_private_redirects => {
+                // Only tolerate a private redirect to the same host the user
+                // approved; anything else is a pivot to a different internal
+                // service and must be blocked.
+                let next_host = url::Url::parse(&next_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|h| h.to_string()));
+                if next_host != approved_host {
+                    return "Fetch blocked: redirect to a different local/private host blocked".to_string();
+                }
+            }
             FetchUrlPolicy::RequiresApproval => {
                 return "Fetch blocked: redirect to local/private network address blocked".to_string();
             }

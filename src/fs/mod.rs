@@ -612,6 +612,14 @@ pub async fn search_files_with_filter(
 
 pub async fn read_file_range(request: ReadFileRangeRequest) -> Result<ReadFileRangeResponse> {
     let path = Path::new(&request.path);
+    let size = tokio::fs::metadata(path).await?.len();
+    if size > MAX_READ_FILE_BYTES {
+        anyhow::bail!(
+            "File too large to read into memory ({} bytes; limit is {} bytes)",
+            size,
+            MAX_READ_FILE_BYTES
+        );
+    }
     let bytes = tokio::fs::read(path).await?;
     if is_binary_bytes(&bytes) {
         return Err(anyhow::anyhow!(

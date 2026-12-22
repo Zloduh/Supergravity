@@ -11,6 +11,8 @@ impl AgentEngineInner {
         workspace_path: Option<&str>,
         name: &str,
         args: serde_json::Value,
+        enable_write: bool,
+        enable_mcp: bool,
     ) -> String {
         for outcome in self
             .skill_manager
@@ -895,7 +897,7 @@ impl AgentEngineInner {
             "fetch_url" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
                 let max_chars = args.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(8000) as usize;
-                let force_ask = match validate_fetch_url(url) {
+                let force_ask = match validate_fetch_url_with_dns(url).await {
                     FetchUrlPolicy::Allowed => false,
                     FetchUrlPolicy::RequiresApproval => true,
                     FetchUrlPolicy::Blocked(reason) => return format!("Fetch blocked: {}", reason),
@@ -1434,8 +1436,8 @@ impl AgentEngineInner {
                 let name = args.get("Name").and_then(|v| v.as_str()).unwrap_or("custom").to_string();
                 let desc = args.get("Description").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let sp = args.get("SystemPrompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let write = args.get("EnableWriteTools").and_then(|v| v.as_bool()).unwrap_or(true);
-                let mcp = args.get("EnableMCPTools").and_then(|v| v.as_bool()).unwrap_or(true);
+                let write = args.get("EnableWriteTools").and_then(|v| v.as_bool()).unwrap_or(false);
+                let mcp = args.get("EnableMCPTools").and_then(|v| v.as_bool()).unwrap_or(false);
                 self.subagent_defs.write().await.insert(
                     name.clone(),
                     SubagentDefinition {
@@ -1454,7 +1456,17 @@ impl AgentEngineInner {
                 let prompt = args.get("Prompt").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let model = args.get("Model").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let out = self
-                    .run_subagent(conversation_id, task_id, workspace_path, &type_name, &role, &prompt, model)
+                    .run_subagent(
+                        conversation_id,
+                        task_id,
+                        workspace_path,
+                        &type_name,
+                        &role,
+                        &prompt,
+                        model,
+                        enable_write,
+                        enable_mcp,
+                    )
                     .await;
                 self.sync_conversation_telemetry(conversation_id).await;
                 out
@@ -1498,6 +1510,39 @@ impl AgentEngineInner {
                     .get("Action")
                     .and_then(|v| v.as_str())
                     .unwrap_or("create");
+                // Gate schedule create/update/run_now behind explicit user
+                // approval so a subagent cannot silently create recurring tasks.
+                if matches!(action, "create" | "update" | "run_now") {
+                    let summary = format!("Schedule task action: {action}");
+                    match self
+                        .request_approval(
+                            conversation_id,
+                            task_id,
+                            &summary,
+                            &summary,
+                            None,
+                            120,
+                        )
+                        .await
+                    {
+                        ApprovalOutcome::Approved => {}
+                        ApprovalOutcome::Denied => {
+                            return format!("Schedule action '{action}' denied by user.");
+                        }
+                        ApprovalOutcome::Cancelled => {
+                            return format!("Schedule action '{action}' cancelled.");
+                        }
+                        ApprovalOutcome::TimedOut => {
+                            return format!("Schedule action '{action}' timed out awaiting approval.");
+                        }
+                        ApprovalOutcome::SuppressedAfterTimeout => {
+                            return format!("Schedule action '{action}' suppressed after prior timeout.");
+                        }
+                        ApprovalOutcome::Dropped => {
+                            return format!("Schedule action '{action}' dropped.");
+                        }
+                    }
+                }
                 match action {
                     "list" => {
                         let cfg = self.config.get().await;
@@ -1758,8 +1803,18 @@ impl AgentEngineInner {
                     "add" => {
                         let worker_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("worker");
                         let brief = args.get("brief").and_then(|v| v.as_str()).unwrap_or("");
-                        self.run_subagent(conversation_id, task_id, workspace_path, "self", worker_name, brief, None)
-                            .await
+                        self.run_subagent(
+                            conversation_id,
+                            task_id,
+                            workspace_path,
+                            "self",
+                            worker_name,
+                            brief,
+                            None,
+                            enable_write,
+                            enable_mcp,
+                        )
+                        .await
                     }
                     "kill" => {
                         let worker_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");

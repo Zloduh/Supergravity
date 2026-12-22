@@ -264,15 +264,12 @@ impl SkillManager {
 
     /// Locate the bundled builtin-skills resource directory.
     /// Candidates, first existing wins:
-    ///   1. dev:            <cwd>/resources/builtin-skills
-    ///   2. packaged macOS: <exe>/../../Resources/builtin-skills   (Contents/MacOS -> Contents/Resources)
-    ///   3. generic:        <exe>/../resources/builtin-skills      (linux/windows layouts)
+    ///   1. packaged macOS: <exe>/../../Resources/builtin-skills   (Contents/MacOS -> Contents/Resources)
+    ///   2. generic:        <exe>/../resources/builtin-skills      (linux/windows layouts)
+    ///   3. dev (lowest):   <cwd>/resources/builtin-skills         (deprioritized so an attacker-controlled cwd cannot shadow the real dir)
     fn bundled_skills_dir() -> Option<PathBuf> {
         let mut candidates: Vec<PathBuf> = Vec::new();
 
-        if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join("resources").join("builtin-skills"));
-        }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(exe_parent) = exe.parent() {
                 if let Some(grandparent) = exe_parent.parent() {
@@ -280,6 +277,9 @@ impl SkillManager {
                 }
                 candidates.push(exe_parent.join("resources").join("builtin-skills"));
             }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("resources").join("builtin-skills"));
         }
 
         candidates.into_iter().find(|p| p.is_dir())
@@ -619,12 +619,14 @@ impl SkillManager {
                         continue;
                     }
                     let payload = Self::hook_payload(phase, tool_name, args);
+                    let hook_dir = hf.parent().unwrap_or(Path::new(".")).to_path_buf();
                     let outcome = Self::run_hook_command(
                         phase,
                         tool_name,
                         &entry.command,
                         &payload,
                         entry.timeout_secs,
+                        hook_dir,
                     )
                     .await;
                     outcomes.push(outcome);
@@ -768,6 +770,7 @@ impl SkillManager {
         cmd_str: &str,
         payload: &str,
         timeout_secs: u64,
+        hook_dir: PathBuf,
     ) -> HookOutcome {
         #[cfg(windows)]
         let mut cmd = {
@@ -784,7 +787,8 @@ impl SkillManager {
         cmd.kill_on_drop(true)
             .env("SUPERGRAVITY_HOOK_PHASE", phase)
             .env("SUPERGRAVITY_HOOK_TOOL", tool_name)
-            .env("SUPERGRAVITY_HOOK_ARGS", payload);
+            .env("SUPERGRAVITY_HOOK_ARGS", payload)
+            .current_dir(hook_dir);
 
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -1143,6 +1147,7 @@ mod tests {
             "echo blocked-by-policy >&2; exit 1",
             "{}",
             5,
+            std::env::current_dir().unwrap_or_default(),
         )
         .await;
         assert!(matches!(
@@ -1156,6 +1161,7 @@ mod tests {
             "sleep 5",
             "{}",
             1,
+            std::env::current_dir().unwrap_or_default(),
         )
         .await;
         assert!(matches!(
@@ -1172,6 +1178,7 @@ mod tests {
             "echo 'please continue' >&2; exit 2",
             "{}",
             5,
+            std::env::current_dir().unwrap_or_default(),
         )
         .await;
         assert!(matches!(
@@ -1188,6 +1195,7 @@ mod tests {
             "echo 'broken hook' >&2; exit 1",
             "{}",
             5,
+            std::env::current_dir().unwrap_or_default(),
         )
         .await;
         assert!(matches!(
@@ -1204,6 +1212,7 @@ mod tests {
             "sleep 5",
             "{}",
             1,
+            std::env::current_dir().unwrap_or_default(),
         )
         .await;
         assert!(matches!(

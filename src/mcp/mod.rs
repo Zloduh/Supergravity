@@ -1274,6 +1274,23 @@ impl MCPClientManager {
                                         } else {
                                             data.to_string()
                                         };
+                                        // Only accept an endpoint on the same origin as the SSE stream URL:
+                                        // same scheme, host, and port. Anything else is a server-directed
+                                        // SSRF from the user's machine.
+                                        if let (Ok(base), Ok(endpoint)) =
+                                            (url::Url::parse(&base_url), url::Url::parse(&endpoint_url))
+                                        {
+                                            if base.scheme() != endpoint.scheme()
+                                                || base.host_str() != endpoint.host_str()
+                                                || base.port_or_known_default()
+                                                    != endpoint.port_or_known_default()
+                                            {
+                                                let _ = tx.send(format!(
+                                                    "Blocked: MCP SSE endpoint '{endpoint_url}' is not same-origin with '{base_url}'"
+                                                ));
+                                                continue;
+                                            }
+                                        }
                                         let _ = tx.send(endpoint_url);
                                     }
                                 } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {

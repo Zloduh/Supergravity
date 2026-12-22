@@ -5,6 +5,7 @@
 //! macOS, `WebKit2GTK` on Linux, `WebView2` on Windows) without `X-Frame-Options`
 //! or `frame-ancestors` restrictions.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -30,8 +31,31 @@ impl WryBrowserBackend {
     }
 }
 
+/// Same-origin scheme check plus cloud-metadata / private-IP blocking for
+/// every navigation hop, including server-side redirects.
 pub fn is_allowed_navigation_url(url: &tauri::Url) -> bool {
-    matches!(url.scheme(), "http" | "https" | "about")
+    if !matches!(url.scheme(), "http" | "https" | "about") {
+        return false;
+    }
+    let Some(host_str) = url.host_str() else {
+        return false;
+    };
+    let lower_host = host_str.trim_end_matches('.').to_lowercase();
+    if lower_host == "metadata.google.internal"
+        || lower_host == "metadata.goog"
+        || lower_host.ends_with(".metadata.google.internal")
+    {
+        return false;
+    }
+    let ip_candidate = host_str.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+        if crate::agent::web::is_cloud_metadata_ip(ip)
+            || crate::agent::web::is_private_or_loopback_ip(ip)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 impl BrowserBackend for WryBrowserBackend {
