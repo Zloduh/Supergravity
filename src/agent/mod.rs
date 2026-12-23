@@ -3713,12 +3713,13 @@ impl AgentEngineInner {
             .ok_or_else(|| anyhow::anyhow!("Conversation not found"))?;
 
         // SessionStart hooks: observe-only (warn on broken, never block).
+        let mut session_start_payload = serde_json::json!({ "conversationId": conversation_id });
         for outcome in self
             .skill_manager
             .run_lifecycle_hooks(
                 "SessionStart",
                 "",
-                &serde_json::json!({ "conversationId": conversation_id }),
+                &mut session_start_payload,
                 conversation.workspace_path.as_deref(),
             )
             .await
@@ -4212,12 +4213,14 @@ impl AgentEngineInner {
             };
 
             // PreInvocation hooks gate the model call (fail-closed).
+            let mut pre_invocation_payload =
+                serde_json::json!({ "conversationId": conversation_id, "model": chosen_model.clone() });
             for outcome in self
                 .skill_manager
                 .run_lifecycle_hooks(
                     "PreInvocation",
                     "",
-                    &serde_json::json!({ "conversationId": conversation_id, "model": chosen_model.clone() }),
+                    &mut pre_invocation_payload,
                     conversation.workspace_path.as_deref(),
                 )
                 .await
@@ -4557,9 +4560,10 @@ impl AgentEngineInner {
                 // else broken = warn + allow stop.
                 if tool_calls.is_empty() {
                     let ws = conversation.workspace_path.as_deref();
+                    let mut stop_payload = serde_json::json!({});
                     let outcomes = self
                         .skill_manager
-                        .run_lifecycle_hooks("Stop", "", &serde_json::json!({}), ws)
+                        .run_lifecycle_hooks("Stop", "", &mut stop_payload, ws)
                         .await;
                     let mut stop_feedback = String::new();
                     let mut should_continue = false;
@@ -4617,21 +4621,8 @@ impl AgentEngineInner {
                     }
                 }
 
-                // SessionEnd hooks: observe-only (warn on broken, never block).
-                for outcome in self
-                    .skill_manager
-                    .run_lifecycle_hooks(
-                        "SessionEnd",
-                        "",
-                        &serde_json::json!({ "conversationId": conversation_id }),
-                        conversation.workspace_path.as_deref(),
-                    )
-                    .await
-                {
-                    if let HookOutcome::Broken { reason } = outcome {
-                        tracing::warn!("SessionEnd hook broken: {reason}");
-                    }
-                }
+                self.run_session_end_hooks(&conversation_id, conversation.workspace_path.as_deref())
+                    .await;
 
                 let mut tasks = self.tasks.write().await;
                 if let Some(task) = tasks.get_mut(&task_id) {
@@ -4898,16 +4889,17 @@ impl AgentEngineInner {
             }
 
             // PostInvocation hooks observe finished tool calls (warn only).
+            let mut post_invocation_payload = serde_json::json!({
+                "conversationId": conversation_id,
+                "iteration": iteration,
+                "toolCalls": n_calls,
+            });
             for outcome in self
                 .skill_manager
                 .run_lifecycle_hooks(
                     "PostInvocation",
                     "",
-                    &serde_json::json!({
-                        "conversationId": conversation_id,
-                        "iteration": iteration,
-                        "toolCalls": n_calls,
-                    }),
+                    &mut post_invocation_payload,
                     conversation.workspace_path.as_deref(),
                 )
                 .await
@@ -4943,21 +4935,8 @@ impl AgentEngineInner {
         let _ = self.persist_conversation(&conversation).await;
         self.emit_conversation(&conversation).await;
 
-        // SessionEnd hooks: observe-only (warn on broken, never block).
-        for outcome in self
-            .skill_manager
-            .run_lifecycle_hooks(
-                "SessionEnd",
-                "",
-                &serde_json::json!({ "conversationId": conversation_id }),
-                conversation.workspace_path.as_deref(),
-            )
-            .await
-        {
-            if let HookOutcome::Broken { reason } = outcome {
-                tracing::warn!("SessionEnd hook broken: {reason}");
-            }
-        }
+        self.run_session_end_hooks(&conversation_id, conversation.workspace_path.as_deref())
+            .await;
 
         let mut tasks = self.tasks.write().await;
         if let Some(task) = tasks.get_mut(&task_id) {
@@ -4971,7 +4950,36 @@ impl AgentEngineInner {
         Ok(msg)
     }
 
+    /// SessionEnd hooks: observe-only (warn on broken, never block).
+    /// Fired on natural completion and on failure alike.
+    async fn run_session_end_hooks(&self, conversation_id: &str, workspace_path: Option<&str>) {
+        let mut payload = serde_json::json!({ "conversationId": conversation_id });
+        for outcome in self
+            .skill_manager
+            .run_lifecycle_hooks("SessionEnd", "", &mut payload, workspace_path)
+            .await
+        {
+            if let HookOutcome::Broken { reason } = outcome {
+                tracing::warn!("SessionEnd hook broken: {reason}");
+            }
+        }
+    }
+
     async fn fail_task(&self, task_id: &str, err: anyhow::Error) -> Result<String> {
+        let conversation_id = {
+            let tasks = self.tasks.read().await;
+            tasks.get(task_id).map(|t| t.conversation_id.clone())
+        };
+        if let Some(conversation_id) = conversation_id {
+            let workspace_path = self
+                .conversations
+                .read()
+                .await
+                .get(&conversation_id)
+                .and_then(|c| c.workspace_path.clone());
+            self.run_session_end_hooks(&conversation_id, workspace_path.as_deref())
+                .await;
+        }
         let mut tasks = self.tasks.write().await;
         if let Some(task) = tasks.get_mut(task_id) {
             task.status = AgentTaskStatus::Failed;

@@ -197,6 +197,7 @@ async fn concurrent_short_timeout_discovery_does_not_stall_on_unreachable_provid
             frequency_penalty: None,
             presence_penalty: None,
             stop: None,
+            reasoning_effort: None,
         })
         .await
         .unwrap_err();

@@ -16,7 +16,7 @@ impl AgentEngineInner {
     ) -> String {
         for outcome in self
             .skill_manager
-            .run_lifecycle_hooks("PreToolUse", name, &args, workspace_path)
+            .run_lifecycle_hooks("PreToolUse", name, &mut args, workspace_path)
             .await
         {
             match outcome {
@@ -2005,9 +2005,10 @@ impl AgentEngineInner {
             }
             unknown => format!("Unknown tool: {}", unknown),
         };
+        let mut hook_args = args.clone();
         let _ = self
             .skill_manager
-            .run_lifecycle_hooks("PostToolUse", name, &args, workspace_path)
+            .run_lifecycle_hooks("PostToolUse", name, &mut hook_args, workspace_path)
             .await;
         result
     }

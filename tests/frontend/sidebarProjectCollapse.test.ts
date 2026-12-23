@@ -30,7 +30,9 @@ const convB = {
 
 function projectButton(html: string, name: string): string {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const match = html.match(new RegExp(`<button[^>]*aria-label="Select project ${escaped}"[^>]*>`));
+  const match = html.match(
+    new RegExp(`<button[^>]*aria-label="Select and expand or collapse project ${escaped}"[^>]*>`)
+  );
   assert.ok(match, `Expected project button for ${name}`);
   return match[0];
 }

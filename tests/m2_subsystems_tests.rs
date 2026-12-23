@@ -621,11 +621,12 @@ async fn agent_engine_synchronous_user_message_scoped_provider_and_brain_isolati
     assert!(rules_text.contains("Workspace AGENTS rule."));
 
     // Workspace hooks are untrusted by default: the workspace hook must not run.
+    let mut hook_untrusted_payload = serde_json::json!({});
     let hook_untrusted = skills_mgr
         .run_lifecycle_hooks(
             "PreToolUse",
             "forbidden_tool",
-            &serde_json::json!({}),
+            &mut hook_untrusted_payload,
             Some(&proj_folder_1.to_string_lossy()),
         )
         .await;
@@ -633,11 +634,12 @@ async fn agent_engine_synchronous_user_message_scoped_provider_and_brain_isolati
 
     // With explicit workspace trust, the workspace hook blocks the tool.
     std::env::set_var("SUPERGRAVITY_TRUST_WORKSPACE_HOOKS", "1");
+    let mut hook_block_payload = serde_json::json!({});
     let hook_block = skills_mgr
         .run_lifecycle_hooks(
             "PreToolUse",
             "forbidden_tool",
-            &serde_json::json!({}),
+            &mut hook_block_payload,
             Some(&proj_folder_1.to_string_lossy()),
         )
         .await;
@@ -648,11 +650,12 @@ async fn agent_engine_synchronous_user_message_scoped_provider_and_brain_isolati
         if reason.contains("Forbidden by test hook")
     ));
 
+    let mut hook_allow_payload = serde_json::json!({});
     let hook_allow = skills_mgr
         .run_lifecycle_hooks(
             "PreToolUse",
             "read_file",
-            &serde_json::json!({}),
+            &mut hook_allow_payload,
             Some(&proj_folder_1.to_string_lossy()),
         )
         .await;
@@ -685,11 +688,12 @@ async fn stop_hook_workspace_trust_and_continuation() {
     .unwrap();
 
     let skills_mgr = SkillManager::new(config.clone()).await.unwrap();
+    let mut untrusted_payload = serde_json::json!({});
     let untrusted = skills_mgr
         .run_lifecycle_hooks(
             "Stop",
             "",
-            &serde_json::json!({}),
+            &mut untrusted_payload,
             Some(&proj_folder.to_string_lossy()),
         )
         .await;
@@ -697,11 +701,12 @@ async fn stop_hook_workspace_trust_and_continuation() {
 
     // Trusted: the Stop hook runs and returns CheckFailed (exit 2).
     std::env::set_var("SUPERGRAVITY_TRUST_WORKSPACE_HOOKS", "1");
+    let mut trusted_payload = serde_json::json!({});
     let trusted = skills_mgr
         .run_lifecycle_hooks(
             "Stop",
             "",
-            &serde_json::json!({}),
+            &mut trusted_payload,
             Some(&proj_folder.to_string_lossy()),
         )
         .await;

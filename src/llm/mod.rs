@@ -135,8 +135,14 @@ fn detect_supports_reasoning(model: &LLMModel) -> Option<bool> {
             return Some(v);
         }
     }
-    if model.raw.get("reasoning").is_some_and(|v| !v.is_null()) {
-        return Some(true);
+    if let Some(v) = model.raw.get("reasoning") {
+        // Truthy non-null means reasoning is supported; explicit `false`
+        // means the provider says it is not.
+        return Some(match v {
+            serde_json::Value::Bool(b) => *b,
+            serde_json::Value::Null => return None,
+            _ => true,
+        });
     }
     let id = model.id.to_lowercase();
     if id.starts_with("o1")
@@ -1327,6 +1333,15 @@ mod tests {
         let mut m = bare_model("plain-chat");
         m.capabilities = Some(serde_json::json!({ "reasoning": true }));
         assert_eq!(detect_supports_reasoning(&m), Some(true));
+
+        // Explicit `false` must not be read as support, even for a
+        // reasoning-family id.
+        let mut m = bare_model("gpt-5");
+        m.raw.insert(
+            "reasoning".to_string(),
+            serde_json::Value::Bool(false),
+        );
+        assert_eq!(detect_supports_reasoning(&m), Some(false));
     }
 
     #[test]

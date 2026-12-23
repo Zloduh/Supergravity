@@ -87,7 +87,8 @@ JSON on stdout (takes precedence over the exit code):
 ```
 
 - `allow` — pass. With `updatedInput` (or `updated_input`) on `PreToolUse`,
-  the tool runs with the replacement arguments.
+  the tool runs with the replacement arguments. Rewrites apply immediately:
+  each subsequent hook sees the previous hook's rewritten arguments.
 - `deny` — block (fail-closed phases) or feedback (`Stop` / `PostToolUse`).
 - `continue` — on `Stop`, ask the agent to continue with `reason` as
   feedback; elsewhere, pass.

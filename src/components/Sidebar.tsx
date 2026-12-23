@@ -622,7 +622,7 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
                             toggleExpanded();
                           }}
                           className="flex items-center gap-2 min-w-0 flex-1 text-left"
-                          aria-label={`Select project ${proj.name}`}
+                          aria-label={`Select and expand or collapse project ${proj.name}`}
                           aria-expanded={isExpanded}
                         >
                           {isExpanded ? (

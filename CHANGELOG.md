@@ -5,6 +5,40 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.35] - 2026-12-23
+
+### Summary
+
+This release adds per-conversation thinking levels for reasoning models, a full hook lifecycle (invocation and session events, plugin hooks, JSON decisions with argument rewrites), and a `local_network_policy` setting that restores localhost navigation in the embedded browser without weakening cloud-metadata blocking.
+
+### Added
+
+- **Thinking level:** A Low/Medium/High selector beside the composer model picker, shown only for models detected as reasoning-capable. The choice is saved per conversation and sent as `reasoning_effort` on the next agent turn; models without reasoning support show no selector and receive no parameter.
+- **Hook lifecycle events:** `PreInvocation` (before the model is called, fail-closed), `PostInvocation` (after tool calls finish), `SessionStart`, and `SessionEnd`, alongside the existing `PreToolUse`, `PostToolUse`, and `Stop`. Hooks can now also ship inside plugins (`~/.supergravity/plugins/*/hooks.json`) with `PLUGIN_ROOT` and `PLUGIN_DATA` set in their environment, and can return a JSON decision (`allow`/`deny`/`continue`, optional `reason`, and `updatedInput` argument rewrites for `PreToolUse`); exit codes remain as the fallback. See `docs/hooks.md`.
+- **Local network policy:** `local_network_policy` (`allow`/`ask`/`deny`) for localhost and private-network destinations, set globally in Settings and overridable per project. The embedded browser now prompts for approval instead of silently allowing or hard-erroring, and `navigate_page` honors the policy.
+- **Refresh model list:** A refresh button beside the composer model selector re-fetches the active provider's models in place, so newly loaded local models appear without restarting or visiting Settings.
+
+### Changed
+
+- **Sidebar:** Each project expands and collapses its conversation list independently of which project is active, with a chevron and `aria-expanded` state.
+- **Aux pane retention:** The side pane now stays open on its tab when switching conversations (the v0.1.33 behavior now holds in practice), until you explicitly close it.
+
+### Fixed
+
+- **Embedded browser localhost navigation:** Private and loopback addresses (e.g. `http://127.0.0.1:8765/`) load again instead of failing with a mislabeled "disallowed URL scheme 'http'" error. Cloud-metadata endpoints and IPs stay blocked on every navigation hop.
+- **NAT64 classification:** IPv6 NAT64-embedded IPv4 addresses were decoded with the prefix segments in the wrong order; metadata addresses behind NAT64 are now classified correctly.
+
+### Upgrade and compatibility notes
+
+- `local_network_policy` defaults to `ask`; existing configs load unchanged. Set it to `allow` or `deny` globally or per project to change behavior.
+- `reasoning_effort` is only sent to models detected as reasoning-capable (provider payload signals, or known reasoning model families such as o-series, DeepSeek-R1, QwQ, and GPT-5). Anthropic-style budget-based `thinking` is not yet supported.
+
+### Known issues
+
+- Windows-only behavior is unverified on a real Windows host: `pwsh` banner readiness, ConPTY pseudo-terminals, and `cmd /C` quoting normalization remain pending.
+- PDF preview via native embed has not been verified in a real Tauri webview yet.
+- A public page redirecting to a loopback address still loads without a prompt (the navigation hook cannot prompt); cloud-metadata hops remain blocked.
+
 ## [0.1.34] - 2026-12-22
 
 ### Summary

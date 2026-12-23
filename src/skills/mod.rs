@@ -590,7 +590,7 @@ impl SkillManager {
         &self,
         phase: &str,
         tool_name: &str,
-        args: &serde_json::Value,
+        args: &mut serde_json::Value,
         workspace_path: Option<&str>,
     ) -> Vec<HookOutcome> {
         let home = Self::home_dir();
@@ -636,7 +636,7 @@ impl SkillManager {
     async fn run_hooks_from_file(
         phase: &str,
         tool_name: &str,
-        args: &serde_json::Value,
+        args: &mut serde_json::Value,
         hf: &Path,
         env_vars: &[(String, String)],
     ) -> Vec<HookOutcome> {
@@ -671,6 +671,11 @@ impl SkillManager {
                     env_vars,
                 )
                 .await;
+                // Apply rewrites immediately so the next hook validates the
+                // rewritten arguments, not the original ones.
+                if let HookOutcome::UpdatedArgs { updated_input } = &outcome {
+                    *args = updated_input.clone();
+                }
                 outcomes.push(outcome);
             }
         }

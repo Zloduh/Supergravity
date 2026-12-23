@@ -264,7 +264,7 @@ impl InProcessMcpServer for BrowserMcpServer {
                                 .await =>
                         {
                             return Ok(Self::err_msg(format!(
-                                "Blocked: local/private URL '{url}' is not allowed by local_network_policy."
+                                "Blocked: local/private URL '{url}' was denied by local_network_policy (deny, or 'ask' with no running task to approve it)."
                             )));
                         }
                         _ => {}

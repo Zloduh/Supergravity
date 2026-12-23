@@ -782,8 +782,8 @@ export const useConversationStore = create<ConversationState>((set, get) => {
           return {
             conversations: updated,
             activeConversation:
-              state.activeConversationId === conversationId
-                ? { ...state.activeConversation!, reasoning_effort: reasoningEffort }
+              state.activeConversationId === conversationId && state.activeConversation
+                ? { ...state.activeConversation, reasoning_effort: reasoningEffort }
                 : state.activeConversation,
           };
         });

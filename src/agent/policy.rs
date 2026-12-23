@@ -603,6 +603,11 @@ impl AgentEngineInner {
                         .map(|(id, _)| id.clone())
                 };
                 let Some(task_id) = task_id else {
+                    // Fail closed, but say why: `ask` needs a running task
+                    // to prompt through, and there is none for this conversation.
+                    tracing::warn!(
+                        "local_network_policy=ask denied {url}: no running task for conversation {conversation_id} to approve"
+                    );
                     return false;
                 };
                 matches!(
