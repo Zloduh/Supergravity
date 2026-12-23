@@ -20,7 +20,7 @@ pub(crate) enum FetchUrlPolicy {
 fn nat64_to_ipv4(v6: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
     let segs = v6.segments();
     // Well-known NAT64 prefix: 64:ff9b::/96 (RFC 6052)
-    if segs[0] == 0x64ff && segs[1] == 0x9b && segs[2..6] == [0, 0, 0, 0] {
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
         let a = (segs[6] >> 8) as u8;
         let b = (segs[6] & 0xff) as u8;
         let c = (segs[7] >> 8) as u8;
@@ -28,7 +28,7 @@ fn nat64_to_ipv4(v6: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
         return Some(std::net::Ipv4Addr::new(a, b, c, d));
     }
     // RFC 8215 local-use prefix: 64:ff9b:1::/48
-    if segs[0] == 0x64ff && segs[1] == 0x9b && segs[2] == 0x0001 && segs[3..6] == [0, 0, 0, 0] {
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 && segs[3..6] == [0, 0, 0, 0] {
         let a = (segs[6] >> 8) as u8;
         let b = (segs[6] & 0xff) as u8;
         let c = (segs[7] >> 8) as u8;
@@ -444,6 +444,17 @@ mod tests {
         assert!(matches!(
             validate_fetch_url("http://[::ffff:127.0.0.1]:8080/"),
             FetchUrlPolicy::RequiresApproval
+        ));
+    }
+
+    #[test]
+    fn nat64_embedded_metadata_ip_is_blocked() {
+        let ip: IpAddr = "64:ff9b::a9fe:a9fe".parse().unwrap();
+        assert_eq!(nat64_to_ipv4(&ip.to_string().parse().unwrap()), Some("169.254.169.254".parse().unwrap()));
+        assert!(is_cloud_metadata_ip(ip));
+        assert!(matches!(
+            validate_fetch_url("http://[64:ff9b::a9fe:a9fe]/"),
+            FetchUrlPolicy::Blocked(_)
         ));
     }
 

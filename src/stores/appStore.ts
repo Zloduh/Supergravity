@@ -157,6 +157,7 @@ interface AppState {
       mime?: string;
     } | null
   ) => void;
+  clearActiveArtifact: () => void;
   setTheme: (theme: ThemeMode) => void;
   setActiveWorkspace: (path: string) => void;
   setSelectedModel: (model: string) => void;
@@ -313,6 +314,7 @@ export const useAppStore = create<AppState>((set, get) => {
           artifactPaneTab: nextTab,
         };
       }),
+    clearActiveArtifact: () => set({ activeArtifact: null }),
     syncConversationContext: (conversationId) =>
       set((state) => {
         const nextKey = conversationContextKey(conversationId);

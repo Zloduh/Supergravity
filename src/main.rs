@@ -335,6 +335,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::agent::list_conversations,
             commands::agent::create_conversation,
             commands::agent::rename_conversation,
+            commands::agent::set_conversation_reasoning_effort,
             commands::agent::delete_conversation,
             commands::agent::get_conversation,
             commands::agent::send_message,

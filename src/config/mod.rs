@@ -228,6 +228,7 @@ pub struct AgentConfig {
     pub sandbox_enabled: bool,
     pub non_workspace_file_access: String,
     pub internet_access_policy: String,
+    pub local_network_policy: String,
     pub command_allowlist: Vec<String>,
     pub command_denylist: Vec<String>,
 }
@@ -355,6 +356,7 @@ pub struct ProjectSettings {
     pub allowed_paths: Vec<String>,
     pub file_access_policy: Option<String>,
     pub internet_access_policy: Option<String>,
+    pub local_network_policy: Option<String>,
     pub sandbox_enabled: Option<bool>,
 }
 
@@ -461,6 +463,7 @@ impl Default for AgentConfig {
             sandbox_enabled: true,
             non_workspace_file_access: "deny".to_string(),
             internet_access_policy: "ask".to_string(),
+            local_network_policy: "ask".to_string(),
             command_allowlist: vec![],
             command_denylist: vec![],
         }
@@ -950,6 +953,28 @@ mod tests {
     use tempfile::TempDir;
 
     static ENV_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[test]
+    fn local_network_policy_defaults_to_ask_and_round_trips() {
+        assert_eq!(AgentConfig::default().local_network_policy, "ask");
+        let mut cfg = AppConfig::default();
+        cfg.agent.local_network_policy = "allow".to_string();
+        let mut project = ProjectConfig::default();
+        project.id = "proj-1".to_string();
+        project.settings.local_network_policy = Some("deny".to_string());
+        cfg.workspace.projects.push(project);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("local_network_policy = \"allow\""));
+        let back: AppConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.agent.local_network_policy, "allow");
+        assert_eq!(
+            back.workspace.projects[0].settings.local_network_policy.as_deref(),
+            Some("deny")
+        );
+        // Missing field on old configs falls back to the default.
+        let legacy: AgentConfig = toml::from_str("max_iterations = 3\n").unwrap();
+        assert_eq!(legacy.local_network_policy, "ask");
+    }
 
     #[test]
     fn default_config_has_no_providers() {

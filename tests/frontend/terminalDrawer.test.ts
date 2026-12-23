@@ -71,6 +71,26 @@ describe('Aux Pane Terminal & Per-Conversation State', () => {
     assert.equal(useAppStore.getState().artifactPaneTab, 'browser');
   });
 
+  it('clearActiveArtifact on conversation switch keeps pane open on same tab', () => {
+    useAppStore.getState().setArtifactPaneOpen(false);
+    useAppStore.getState().setArtifactPaneTab('artifacts');
+    useAppStore.getState().setActiveArtifact({ title: 'notes.md', content: '# hi' });
+    assert.equal(useAppStore.getState().artifactPaneOpen, true);
+    useAppStore.getState().setArtifactPaneTab('browser');
+
+    // Component-path sequence on conversation/workspace switch
+    useAppStore.getState().clearActiveArtifact();
+    useAppStore.getState().syncConversationContext('conv-other');
+
+    assert.equal(useAppStore.getState().activeArtifact, null);
+    assert.equal(useAppStore.getState().artifactPaneOpen, true);
+    assert.equal(useAppStore.getState().artifactPaneTab, 'browser');
+    assert.equal(
+      fs.readFileSync(path.resolve(process.cwd(), 'src/components/ArtifactPane.tsx'), 'utf8').includes('setActiveArtifact(null)'),
+      false
+    );
+  });
+
   it('keeps Aux Pane open when the active conversation is deleted', async () => {
     useConversationStore.setState({
       conversations: [

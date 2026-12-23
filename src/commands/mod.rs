@@ -517,6 +517,19 @@ pub mod agent {
     }
 
     #[tauri::command(rename_all = "snake_case")]
+    pub async fn set_conversation_reasoning_effort(
+        state: State<'_, AppState>,
+        conversation_id: String,
+        reasoning_effort: Option<String>,
+    ) -> Result<crate::agent::Conversation, String> {
+        state
+            .agent_engine
+            .set_conversation_reasoning_effort(&conversation_id, reasoning_effort)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
     pub async fn delete_conversation(
         state: State<'_, AppState>,
         conversation_id: String,

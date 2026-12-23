@@ -147,6 +147,7 @@ export function ArtifactPane() {
     setArtifactPaneTab: setTab,
     activeArtifact,
     setActiveArtifact,
+    clearActiveArtifact,
     artifacts,
     fetchArtifacts,
     activeWorkspace,
@@ -244,8 +245,8 @@ export function ArtifactPane() {
   useEffect(() => {
     openFileGenRef.current += 1;
     setBrowsingDir(null);
-    setActiveArtifact(null);
-  }, [effectiveWorkspace, activeConversationId, setActiveArtifact]);
+    clearActiveArtifact();
+  }, [effectiveWorkspace, activeConversationId, clearActiveArtifact]);
 
   // Keep the pane within the half-window ceiling when the window is resized,
   // so a pane widened on a large monitor does not overflow a smaller one.

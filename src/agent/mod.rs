@@ -666,6 +666,9 @@ pub struct Conversation {
     /// IDs of conversations quoted/referenced by this conversation.
     #[serde(default)]
     pub referenced_conversation_ids: Vec<String>,
+    /// Per-conversation thinking level (`low`/`medium`/`high`); `None` = provider default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -957,7 +960,29 @@ impl AgentEngine {
 
         inner.load_saved_conversations().await;
 
-        Ok(Arc::new(Self { inner }))
+        let engine = Arc::new(Self { inner });
+        // Wire local_network_policy + approval into the browser's
+        // navigate_page path, which has no task id of its own.
+        let weak = Arc::downgrade(&engine);
+        engine.inner.browser_manager.set_local_network_gate(Arc::new(
+            move |conversation_id: &str, url: &str| {
+                let weak = weak.clone();
+                let conversation_id = conversation_id.to_string();
+                let url = url.to_string();
+                Box::pin(async move {
+                    match weak.upgrade() {
+                        Some(engine) => {
+                            engine
+                                .inner
+                                .check_local_network_for_browser(&conversation_id, &url)
+                                .await
+                        }
+                        None => true,
+                    }
+                })
+            },
+        ));
+        Ok(engine)
     }
 
     pub fn set_app_handle(&self, handle: tauri::AppHandle) {
@@ -1088,6 +1113,7 @@ impl AgentEngine {
                     .map(|r| r.conversation_id.clone())
                     .filter(|id| !id.trim().is_empty())
                     .collect(),
+                reasoning_effort: None,
             };
             self.inner.ensure_project_worktrees(&mut conversation).await;
             let conv_id = conversation.id.clone();
@@ -1431,6 +1457,7 @@ impl AgentEngine {
             acceptance_criteria: Vec::new(),
             compacted_summary: None,
             referenced_conversation_ids: Vec::new(),
+            reasoning_effort: None,
         };
 
         self.inner.ensure_project_worktrees(&mut conversation).await;
@@ -1461,6 +1488,28 @@ impl AgentEngine {
                 anyhow::bail!("Conversation not found: {}", conversation_id);
             };
             c.title = trimmed.to_string();
+            c.updated_at = Utc::now();
+            c.clone()
+        };
+        let _ = self.inner.persist_conversation(&updated).await;
+        self.inner.emit_conversation(&updated).await;
+        Ok(updated)
+    }
+
+    pub async fn set_conversation_reasoning_effort(
+        &self,
+        conversation_id: &str,
+        reasoning_effort: Option<String>,
+    ) -> Result<Conversation> {
+        let value = reasoning_effort
+            .map(|v| v.trim().to_lowercase())
+            .filter(|v| matches!(v.as_str(), "low" | "medium" | "high"));
+        let updated = {
+            let mut convs = self.inner.conversations.write().await;
+            let Some(c) = convs.get_mut(conversation_id) else {
+                anyhow::bail!("Conversation not found: {}", conversation_id);
+            };
+            c.reasoning_effort = value;
             c.updated_at = Utc::now();
             c.clone()
         };
@@ -3663,6 +3712,22 @@ impl AgentEngineInner {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Conversation not found"))?;
 
+        // SessionStart hooks: observe-only (warn on broken, never block).
+        for outcome in self
+            .skill_manager
+            .run_lifecycle_hooks(
+                "SessionStart",
+                "",
+                &serde_json::json!({ "conversationId": conversation_id }),
+                conversation.workspace_path.as_deref(),
+            )
+            .await
+        {
+            if let HookOutcome::Broken { reason } = outcome {
+                tracing::warn!("SessionStart hook broken: {reason}");
+            }
+        }
+
         let compact_cmd = Self::parse_compact_command(&prompt);
         if append_user_msg && compact_cmd.is_none() {
             if conversation.messages.is_empty() && conversation.title == "New Conversation" {
@@ -4108,8 +4173,26 @@ impl AgentEngineInner {
 
             let has_request_images = !request_images.is_empty();
 
+            // Only send reasoning_effort to models detected as reasoning-capable,
+            // and only for a valid per-conversation level.
+            let model_supports_reasoning = provider
+                .models
+                .iter()
+                .find(|m| m.id == chosen_model)
+                .map(|m| m.supports_reasoning)
+                .unwrap_or(false);
+            let reasoning_effort = if model_supports_reasoning {
+                conversation
+                    .reasoning_effort
+                    .as_deref()
+                    .filter(|v| matches!(*v, "low" | "medium" | "high"))
+                    .map(str::to_string)
+            } else {
+                None
+            };
+
             let llm_request = ChatCompletionRequest {
-                model: chosen_model,
+                model: chosen_model.clone(),
                 messages: llm_messages,
                 images: request_images,
                 temperature: if llm_config.inherit_model_settings {
@@ -4125,7 +4208,32 @@ impl AgentEngineInner {
                 frequency_penalty: None,
                 presence_penalty: None,
                 stop: None,
+                reasoning_effort,
             };
+
+            // PreInvocation hooks gate the model call (fail-closed).
+            for outcome in self
+                .skill_manager
+                .run_lifecycle_hooks(
+                    "PreInvocation",
+                    "",
+                    &serde_json::json!({ "conversationId": conversation_id, "model": chosen_model.clone() }),
+                    conversation.workspace_path.as_deref(),
+                )
+                .await
+            {
+                match outcome {
+                    HookOutcome::Passed | HookOutcome::UpdatedArgs { .. } => {}
+                    HookOutcome::CheckFailed { output } | HookOutcome::Broken { reason: output } => {
+                        return self
+                            .fail_task(
+                                &task_id,
+                                anyhow::anyhow!("Blocked by PreInvocation hook: {output}"),
+                            )
+                            .await;
+                    }
+                }
+            }
 
             let assistant_msg_id = Uuid::new_v4().to_string();
             let mut full_content = String::new();
@@ -4457,7 +4565,7 @@ impl AgentEngineInner {
                     let mut should_continue = false;
                     for outcome in outcomes {
                         match outcome {
-                            HookOutcome::Passed => {}
+                            HookOutcome::Passed | HookOutcome::UpdatedArgs { .. } => {}
                             HookOutcome::CheckFailed { output } => {
                                 should_continue = true;
                                 if !output.is_empty() {
@@ -4506,6 +4614,22 @@ impl AgentEngineInner {
                             self.emit_conversation(&conversation).await;
                             continue;
                         }
+                    }
+                }
+
+                // SessionEnd hooks: observe-only (warn on broken, never block).
+                for outcome in self
+                    .skill_manager
+                    .run_lifecycle_hooks(
+                        "SessionEnd",
+                        "",
+                        &serde_json::json!({ "conversationId": conversation_id }),
+                        conversation.workspace_path.as_deref(),
+                    )
+                    .await
+                {
+                    if let HookOutcome::Broken { reason } = outcome {
+                        tracing::warn!("SessionEnd hook broken: {reason}");
                     }
                 }
 
@@ -4772,6 +4896,27 @@ impl AgentEngineInner {
                 )
                 .await;
             }
+
+            // PostInvocation hooks observe finished tool calls (warn only).
+            for outcome in self
+                .skill_manager
+                .run_lifecycle_hooks(
+                    "PostInvocation",
+                    "",
+                    &serde_json::json!({
+                        "conversationId": conversation_id,
+                        "iteration": iteration,
+                        "toolCalls": n_calls,
+                    }),
+                    conversation.workspace_path.as_deref(),
+                )
+                .await
+            {
+                if let HookOutcome::Broken { reason } = outcome {
+                    tracing::warn!("PostInvocation hook broken: {reason}");
+                }
+            }
+
             iteration += 1;
         }
 
@@ -4797,6 +4942,22 @@ impl AgentEngineInner {
             .insert(conversation_id.clone(), conversation.clone());
         let _ = self.persist_conversation(&conversation).await;
         self.emit_conversation(&conversation).await;
+
+        // SessionEnd hooks: observe-only (warn on broken, never block).
+        for outcome in self
+            .skill_manager
+            .run_lifecycle_hooks(
+                "SessionEnd",
+                "",
+                &serde_json::json!({ "conversationId": conversation_id }),
+                conversation.workspace_path.as_deref(),
+            )
+            .await
+        {
+            if let HookOutcome::Broken { reason } = outcome {
+                tracing::warn!("SessionEnd hook broken: {reason}");
+            }
+        }
 
         let mut tasks = self.tasks.write().await;
         if let Some(task) = tasks.get_mut(&task_id) {
@@ -4896,6 +5057,7 @@ impl AgentEngineInner {
             acceptance_criteria: Vec::new(),
             compacted_summary: None,
             referenced_conversation_ids: Vec::new(),
+            reasoning_effort: None,
         };
         self.conversations.write().await.insert(conv_id.clone(), conv);
         self.conversation_parents

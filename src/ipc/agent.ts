@@ -101,6 +101,16 @@ export function renameConversation(
   });
 }
 
+export function setConversationReasoningEffort(
+  conversationId: string,
+  reasoningEffort: 'low' | 'medium' | 'high' | null
+): Promise<Conversation> {
+  return safeInvoke<Conversation>('set_conversation_reasoning_effort', {
+    conversation_id: conversationId,
+    reasoning_effort: reasoningEffort,
+  });
+}
+
 export function deleteConversation(conversationId: string): Promise<void> {
   return safeInvoke<void>('delete_conversation', { conversation_id: conversationId });
 }

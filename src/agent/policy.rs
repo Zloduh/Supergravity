@@ -2,9 +2,30 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{AgentEngineInner, ApprovalOutcome};
+use super::{AgentEngineInner, AgentTaskStatus, ApprovalOutcome};
 
 pub(super) const APPROVAL_TIMEOUT_SECS: u64 = 120;
+
+/// Project override wins when non-empty and not `inherit`; else global.
+pub(super) fn resolve_policy_value(project: Option<&str>, global: &str) -> String {
+    project
+        .filter(|s| !s.is_empty() && *s != "inherit")
+        .unwrap_or(global)
+        .to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_policy_value;
+
+    #[test]
+    fn project_policy_override_wins_unless_inherit_or_empty() {
+        assert_eq!(resolve_policy_value(Some("deny"), "ask"), "deny");
+        assert_eq!(resolve_policy_value(Some("inherit"), "allow"), "allow");
+        assert_eq!(resolve_policy_value(Some(""), "deny"), "deny");
+        assert_eq!(resolve_policy_value(None, "ASK"), "ask");
+    }
+}
 
 pub(super) fn path_is_within_scope(path: &str, scope: &str) -> bool {
     !scope.is_empty() && path_is_within_root(path, scope)
@@ -470,6 +491,38 @@ impl AgentEngineInner {
         }
     }
 
+    /// Resolve the effective network policy for a destination: project
+    /// override (non-empty, non-`inherit`) wins over the global agent config.
+    /// `is_local` selects `local_network_policy` (private/loopback) over
+    /// `internet_access_policy` (public).
+    pub(crate) async fn resolve_network_policy(
+        &self,
+        conversation_id: &str,
+        is_local: bool,
+    ) -> String {
+        let agent_cfg = self.config.get_agent_config().await;
+        let conv_opt = self.conversations.read().await.get(conversation_id).cloned();
+        let proj_opt = match conv_opt.as_ref() {
+            Some(c) => self.resolve_conversation_project(c).await,
+            None => None,
+        };
+        let project_policy = proj_opt.as_ref().and_then(|p| {
+            if is_local {
+                p.settings.local_network_policy.as_deref()
+            } else {
+                p.settings.internet_access_policy.as_deref()
+            }
+        });
+        resolve_policy_value(
+            project_policy,
+            if is_local {
+                agent_cfg.local_network_policy.as_str()
+            } else {
+                agent_cfg.internet_access_policy.as_str()
+            },
+        )
+    }
+
     pub(super) async fn authorize_internet_access(
         &self,
         conversation_id: &str,
@@ -477,24 +530,20 @@ impl AgentEngineInner {
         action_label: &str,
         command_preview: &str,
         summary: &str,
-        force_ask: bool,
+        is_local: bool,
     ) -> std::result::Result<(), String> {
-        let agent_cfg = self.config.get_agent_config().await;
-        let conv_opt = self.conversations.read().await.get(conversation_id).cloned();
-        let proj_opt = match conv_opt.as_ref() {
-            Some(c) => self.resolve_conversation_project(c).await,
-            None => None,
+        let policy_name = if is_local {
+            "local_network_policy"
+        } else {
+            "internet_access_policy"
         };
-        let net_policy = proj_opt
-            .as_ref()
-            .and_then(|p| p.settings.internet_access_policy.as_deref())
-            .filter(|s| !s.is_empty() && *s != "inherit")
-            .unwrap_or(agent_cfg.internet_access_policy.as_str())
-            .to_lowercase();
+        let net_policy = self.resolve_network_policy(conversation_id, is_local).await;
         if net_policy == "deny" {
-            return Err("Blocked: internet_access_policy is set to 'deny'.".to_string());
+            return Err(format!(
+                "Blocked: {policy_name} is set to 'deny'."
+            ));
         }
-        if net_policy == "ask" || force_ask {
+        if net_policy == "ask" {
             let decision = self
                 .request_approval(
                     conversation_id,
@@ -520,16 +569,56 @@ impl AgentEngineInner {
                     action_label
                 )),
                 ApprovalOutcome::Denied | ApprovalOutcome::Dropped => {
-                    let reason = if force_ask && net_policy != "ask" {
-                        "local/private network URL requires explicit approval"
-                    } else {
-                        "internet_access_policy = ask"
-                    };
-                    Err(format!("{} rejected by user ({}).", action_label, reason))
+                    Err(format!(
+                        "{} rejected by user ({} = ask).",
+                        action_label, policy_name
+                    ))
                 }
             }
         } else {
             Ok(())
+        }
+    }
+
+    /// Gate for the embedded browser's `navigate_page` MCP tool, which has no
+    /// task id of its own: resolve `local_network_policy` and, on `ask`,
+    /// prompt via the active running task for the conversation.
+    pub(crate) async fn check_local_network_for_browser(
+        &self,
+        conversation_id: &str,
+        url: &str,
+    ) -> bool {
+        let policy = self.resolve_network_policy(conversation_id, true).await;
+        match policy.as_str() {
+            "deny" => false,
+            "ask" => {
+                let task_id = {
+                    let tasks = self.tasks.read().await;
+                    tasks
+                        .iter()
+                        .find(|(_, t)| {
+                            t.conversation_id == conversation_id
+                                && t.status == AgentTaskStatus::Running
+                        })
+                        .map(|(id, _)| id.clone())
+                };
+                let Some(task_id) = task_id else {
+                    return false;
+                };
+                matches!(
+                    self.request_approval(
+                        conversation_id,
+                        &task_id,
+                        &format!("navigate_page: {url}"),
+                        &format!("Navigate to local/private URL: {url}"),
+                        None,
+                        APPROVAL_TIMEOUT_SECS,
+                    )
+                    .await,
+                    ApprovalOutcome::Approved
+                )
+            }
+            _ => true,
         }
     }
 }

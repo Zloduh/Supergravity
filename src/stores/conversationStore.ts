@@ -80,6 +80,10 @@ interface ConversationState {
     worktreeMode?: WorktreeMode | null
   ) => Promise<Conversation | null>;
   renameConversation: (conversationId: string, title: string) => Promise<Conversation | null>;
+  setConversationReasoningEffort: (
+    conversationId: string,
+    reasoningEffort: 'low' | 'medium' | 'high' | null
+  ) => Promise<void>;
   addReferencedConversation: (
     targetConversationId: string,
     ref: { conversation_id: string; title: string; excerpt?: string }
@@ -766,6 +770,37 @@ export const useConversationStore = create<ConversationState>((set, get) => {
       } catch (error) {
         set({ error: formatTauriError(error) });
         return null;
+      }
+    },
+
+    setConversationReasoningEffort: async (conversationId, reasoningEffort) => {
+      if (!isTauri()) {
+        set((state) => {
+          const updated = state.conversations.map((c) =>
+            c.id === conversationId ? { ...c, reasoning_effort: reasoningEffort } : c
+          );
+          return {
+            conversations: updated,
+            activeConversation:
+              state.activeConversationId === conversationId
+                ? { ...state.activeConversation!, reasoning_effort: reasoningEffort }
+                : state.activeConversation,
+          };
+        });
+        return;
+      }
+      try {
+        const updated = await agentIpc.setConversationReasoningEffort(
+          conversationId,
+          reasoningEffort
+        );
+        set((state) => ({
+          conversations: upsertConversation(state.conversations, updated),
+          activeConversation:
+            state.activeConversationId === updated.id ? updated : state.activeConversation,
+        }));
+      } catch (error) {
+        set({ error: formatTauriError(error) });
       }
     },
 

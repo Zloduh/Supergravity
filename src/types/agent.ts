@@ -82,6 +82,7 @@ export interface Conversation {
   background_tasks?: BgTaskSummary[];
   compacted_summary?: string | null;
   referenced_conversation_ids?: string[];
+  reasoning_effort?: 'low' | 'medium' | 'high' | null;
 }
 
 export interface ConversationReference {

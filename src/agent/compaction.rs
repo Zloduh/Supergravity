@@ -295,6 +295,7 @@ impl AgentEngineInner {
                 frequency_penalty: None,
                 presence_penalty: None,
                 stop: None,
+                reasoning_effort: None,
             };
             match self
                 .llm_providers

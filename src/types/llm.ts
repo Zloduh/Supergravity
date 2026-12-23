@@ -13,6 +13,7 @@ export interface LLMModel {
   supports_streaming: boolean;
   supports_tools: boolean;
   supports_vision: boolean;
+  supports_reasoning: boolean;
   owned_by?: string;
   meta?: Record<string, unknown> | null;
 }

@@ -83,6 +83,7 @@ export interface AgentConfig {
   sandbox_enabled?: boolean;
   non_workspace_file_access?: 'allow' | 'ask' | 'deny' | string;
   internet_access_policy?: 'allow' | 'ask' | 'deny' | string;
+  local_network_policy?: 'allow' | 'ask' | 'deny' | string;
   command_allowlist?: string[];
   command_denylist?: string[];
 }
@@ -138,6 +139,7 @@ export interface ProjectSettings {
   allowed_paths: string[];
   file_access_policy?: string | null;
   internet_access_policy?: string | null;
+  local_network_policy?: string | null;
   sandbox_enabled?: boolean | null;
 }
 
@@ -217,6 +219,7 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
     sandbox_enabled: true,
     non_workspace_file_access: 'deny',
     internet_access_policy: 'ask',
+    local_network_policy: 'ask',
     command_allowlist: [],
     command_denylist: [],
   },

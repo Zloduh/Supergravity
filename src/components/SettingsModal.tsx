@@ -160,6 +160,7 @@ export function SettingsModal() {
   const [sandboxEnabled, setSandboxEnabled] = useState(true);
   const [nonWorkspaceFileAccess, setNonWorkspaceFileAccess] = useState('allow');
   const [internetAccessPolicy, setInternetAccessPolicy] = useState('allow');
+  const [localNetworkPolicy, setLocalNetworkPolicy] = useState('ask');
   const [commandAllowlist, setCommandAllowlist] = useState('');
   const [commandDenylist, setCommandDenylist] = useState('');
 
@@ -203,6 +204,7 @@ export function SettingsModal() {
       setSandboxEnabled(cfg.agent.sandbox_enabled ?? true);
       setNonWorkspaceFileAccess(cfg.agent.non_workspace_file_access || 'allow');
       setInternetAccessPolicy(cfg.agent.internet_access_policy || 'allow');
+      setLocalNetworkPolicy(cfg.agent.local_network_policy || 'ask');
       setCommandAllowlist((cfg.agent.command_allowlist || []).join(', '));
       setCommandDenylist((cfg.agent.command_denylist || []).join(', '));
 
@@ -350,6 +352,7 @@ export function SettingsModal() {
         sandbox_enabled: sandboxEnabled,
         non_workspace_file_access: nonWorkspaceFileAccess,
         internet_access_policy: internetAccessPolicy,
+        local_network_policy: localNetworkPolicy,
         command_allowlist: commandAllowlist
           .split(',')
           .map((s) => s.trim())
@@ -1292,6 +1295,21 @@ export function SettingsModal() {
                       aria-label="Internet Access Policy"
                       value={internetAccessPolicy}
                       onChange={(e) => setInternetAccessPolicy(e.target.value)}
+                      className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded text-xs text-white"
+                    >
+                      <option value="allow">Allow</option>
+                      <option value="ask">Ask</option>
+                      <option value="deny">Deny</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-gray-400 mb-1">
+                      Local Network Policy (localhost / private)
+                    </label>
+                    <select
+                      aria-label="Local Network Policy"
+                      value={localNetworkPolicy}
+                      onChange={(e) => setLocalNetworkPolicy(e.target.value)}
                       className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded text-xs text-white"
                     >
                       <option value="allow">Allow</option>

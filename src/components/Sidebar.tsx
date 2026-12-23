@@ -70,6 +70,9 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
   } = useAppStore();
 
   const [search, setSearch] = useState('');
+  // Per-project expand state, independent of active-project selection.
+  // Unset entries default to expanded for the active project only.
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const [movingConversationId, setMovingConversationId] = useState<string | null>(null);
   const [editingConversationId, setEditingConversationId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
@@ -592,6 +595,13 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
               ) : (
                 projects.map((proj) => {
                   const isProjActive = activeProjectId === proj.id;
+                  const isExpanded =
+                    (expandedProjects[proj.id] ?? isProjActive) || Boolean(searchLower);
+                  const toggleExpanded = () =>
+                    setExpandedProjects((prev) => ({
+                      ...prev,
+                      [proj.id]: !(prev[proj.id] ?? isProjActive),
+                    }));
                   const allProjConvs = conversations.filter((c) => c.project_id === proj.id);
                   const visibleProjConvs = allProjConvs.filter(matchesSearch);
                   return (
@@ -607,10 +617,19 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
                       <div className="flex items-center justify-between px-2.5 py-1.5">
                         <button
                           type="button"
-                          onClick={() => setActiveProject(isProjActive ? null : proj.id)}
+                          onClick={() => {
+                            setActiveProject(isProjActive ? null : proj.id);
+                            toggleExpanded();
+                          }}
                           className="flex items-center gap-2 min-w-0 flex-1 text-left"
                           aria-label={`Select project ${proj.name}`}
+                          aria-expanded={isExpanded}
                         >
+                          {isExpanded ? (
+                            <ChevronDown className="w-3.5 h-3.5 flex-shrink-0 text-gray-400" />
+                          ) : (
+                            <ChevronUp className="w-3.5 h-3.5 flex-shrink-0 text-gray-500" />
+                          )}
                           <Layers
                             className={cn(
                               'w-3.5 h-3.5 flex-shrink-0',
@@ -657,7 +676,7 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
                         </div>
                       </div>
 
-                      {isProjActive && proj.folders.length > 0 && (
+                      {isExpanded && proj.folders.length > 0 && (
                         <div className="px-2.5 pb-1.5 pt-1 space-y-1 border-t border-indigo-500/20">
                           {proj.folders.map((f) => (
                             <div
@@ -683,6 +702,7 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
                         </div>
                       )}
 
+                      {isExpanded && (
                       <div className="px-1.5 pb-1.5 pt-1 space-y-0.5 border-t border-gray-800/60">
                         {visibleProjConvs.length === 0 ? (
                           <p className="px-2 py-1 text-[11px] text-gray-500">
@@ -692,6 +712,7 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
                           visibleProjConvs.map((c) => renderConversationItem(c, true))
                         )}
                       </div>
+                      )}
                     </div>
                   );
                 })

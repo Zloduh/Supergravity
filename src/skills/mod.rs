@@ -37,6 +37,8 @@ pub enum HookOutcome {
     CheckFailed { output: String },
     /// The hook is broken (non-zero exit on PreToolUse, timeout, or spawn error).
     Broken { reason: String },
+    /// PreToolUse JSON decision `allow`/`continue` carrying replacement tool arguments.
+    UpdatedArgs { updated_input: serde_json::Value },
 }
 
 /// A single parsed hook entry from `hooks.json`.
@@ -566,19 +568,24 @@ impl SkillManager {
         }
     }
 
-    /// Execute lifecycle hooks (`PreToolUse`, `PostToolUse`, `Stop`) from
-    /// `~/.supergravity/hooks.json` and (when trusted) workspace hook files.
+    /// Execute lifecycle hooks (`PreToolUse`, `PostToolUse`, `Stop`,
+    /// `PreInvocation`, `PostInvocation`, `SessionStart`, `SessionEnd`) from
+    /// `~/.supergravity/hooks.json`, installed plugins
+    /// (`~/.supergravity/plugins/*/hooks.json`, with `PLUGIN_ROOT` /
+    /// `PLUGIN_DATA` set), and (when trusted) workspace hook files.
     ///
-    /// Supports both the current flat format
+    /// Supports both the flat format
     /// `{"PreToolUse": [{"matcher": "...", "command": "..."}]}` and the
-    /// documented nested format
+    /// nested format
     /// `{"<name>": {"enabled": bool, "<Event>": [{"matcher": "...",
     /// "hooks": [{"type": "command", "command": "...", "timeout": secs}]}]}}`.
     ///
     /// Returns a `Vec<HookOutcome>` — one per hook that matched — so callers can
     /// apply phase-specific exit-code contracts: PreToolUse stays fail-closed;
     /// Stop exit 2 means continue with feedback; anything else broken means warn
-    /// and allow.
+    /// and allow. A hook may instead print a JSON decision on stdout
+    /// (`{"decision": "allow"|"deny"|"continue", "reason": "...",
+    /// "updatedInput": {...}}`); exit codes are the fallback.
     pub async fn run_lifecycle_hooks(
         &self,
         phase: &str,
@@ -587,50 +594,84 @@ impl SkillManager {
         workspace_path: Option<&str>,
     ) -> Vec<HookOutcome> {
         let home = Self::home_dir();
-        let mut hook_files = vec![home.join(".supergravity").join("hooks.json")];
+        let mut outcomes = Vec::new();
+        let mut files: Vec<(PathBuf, Vec<(String, String)>)> =
+            vec![(home.join(".supergravity").join("hooks.json"), Vec::new())];
         let trust_workspace_hooks = std::env::var("SUPERGRAVITY_TRUST_WORKSPACE_HOOKS")
             .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
         if trust_workspace_hooks {
             if let Some(ws) = workspace_path {
-                hook_files.push(Path::new(ws).join(".supergravity").join("hooks.json"));
-                hook_files.push(Path::new(ws).join(".agents").join("hooks.json"));
+                files.push((Path::new(ws).join(".supergravity").join("hooks.json"), Vec::new()));
+                files.push((Path::new(ws).join(".agents").join("hooks.json"), Vec::new()));
             }
         }
-
-        let mut outcomes = Vec::new();
-        for hf in hook_files {
-            if !hf.is_file() {
-                continue;
-            }
-            let Ok(raw) = tokio::fs::read_to_string(&hf).await else {
-                continue;
-            };
-            let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
-                continue;
-            };
-            let groups = Self::parse_hook_groups(phase, &json);
-            for group in groups {
-                if !group.enabled {
+        // Installed plugins: ~/.supergravity/plugins/*/hooks.json. Plugin
+        // hooks run with their own directory as cwd plus PLUGIN_ROOT /
+        // PLUGIN_DATA so they can ship and persist state alongside the plugin.
+        let plugins_dir = home.join(".supergravity").join("plugins");
+        if let Ok(mut entries) = tokio::fs::read_dir(&plugins_dir).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let plugin_root = entry.path();
+                if !plugin_root.is_dir() {
                     continue;
                 }
-                for entry in &group.entries {
-                    if entry.matcher != "*" && entry.matcher != tool_name {
-                        continue;
-                    }
-                    let payload = Self::hook_payload(phase, tool_name, args);
-                    let hook_dir = hf.parent().unwrap_or(Path::new(".")).to_path_buf();
-                    let outcome = Self::run_hook_command(
-                        phase,
-                        tool_name,
-                        &entry.command,
-                        &payload,
-                        entry.timeout_secs,
-                        hook_dir,
-                    )
-                    .await;
-                    outcomes.push(outcome);
+                let data_dir = plugin_root.join("data");
+                let _ = tokio::fs::create_dir_all(&data_dir).await;
+                files.push((
+                    plugin_root.join("hooks.json"),
+                    vec![
+                        ("PLUGIN_ROOT".to_string(), plugin_root.to_string_lossy().to_string()),
+                        ("PLUGIN_DATA".to_string(), data_dir.to_string_lossy().to_string()),
+                    ],
+                ));
+            }
+        }
+        for (hf, env_vars) in files {
+            outcomes.extend(Self::run_hooks_from_file(phase, tool_name, args, &hf, &env_vars).await);
+        }
+        outcomes
+    }
+
+    async fn run_hooks_from_file(
+        phase: &str,
+        tool_name: &str,
+        args: &serde_json::Value,
+        hf: &Path,
+        env_vars: &[(String, String)],
+    ) -> Vec<HookOutcome> {
+        let mut outcomes = Vec::new();
+        if !hf.is_file() {
+            return outcomes;
+        }
+        let Ok(raw) = tokio::fs::read_to_string(hf).await else {
+            return outcomes;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return outcomes;
+        };
+        let groups = Self::parse_hook_groups(phase, &json);
+        for group in groups {
+            if !group.enabled {
+                continue;
+            }
+            for entry in &group.entries {
+                if entry.matcher != "*" && entry.matcher != tool_name {
+                    continue;
                 }
+                let payload = Self::hook_payload(phase, tool_name, args);
+                let hook_dir = hf.parent().unwrap_or(Path::new(".")).to_path_buf();
+                let outcome = Self::run_hook_command_with_env(
+                    phase,
+                    tool_name,
+                    &entry.command,
+                    &payload,
+                    entry.timeout_secs,
+                    hook_dir,
+                    env_vars,
+                )
+                .await;
+                outcomes.push(outcome);
             }
         }
         outcomes
@@ -762,6 +803,43 @@ impl SkillManager {
         .to_string()
     }
 
+    /// Map a hook's stdout JSON decision to an outcome. Returns `None` when
+    /// stdout is not a JSON object with a recognized `decision`, so callers
+    /// fall back to the exit-code contract.
+    fn hook_json_decision(phase: &str, stdout: &str) -> Option<HookOutcome> {
+        let value: serde_json::Value = serde_json::from_str(stdout).ok()?;
+        let decision = value.get("decision")?.as_str()?;
+        let reason = value
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let updated_input = value
+            .get("updatedInput")
+            .or_else(|| value.get("updated_input"))
+            .cloned();
+        match decision {
+            "deny" => Some(if phase == "Stop" || phase == "PostToolUse" {
+                HookOutcome::CheckFailed { output: reason }
+            } else {
+                HookOutcome::Broken { reason }
+            }),
+            "continue" => Some(if phase == "Stop" {
+                HookOutcome::CheckFailed { output: reason }
+            } else if let Some(input) = updated_input {
+                HookOutcome::UpdatedArgs { updated_input: input }
+            } else {
+                HookOutcome::Passed
+            }),
+            "allow" => Some(if let Some(input) = updated_input {
+                HookOutcome::UpdatedArgs { updated_input: input }
+            } else {
+                HookOutcome::Passed
+            }),
+            _ => None,
+        }
+    }
+
     /// Run a single hook command, piping the payload to stdin and applying the
     /// exit-code contract.
     async fn run_hook_command(
@@ -771,6 +849,19 @@ impl SkillManager {
         payload: &str,
         timeout_secs: u64,
         hook_dir: PathBuf,
+    ) -> HookOutcome {
+        Self::run_hook_command_with_env(phase, tool_name, cmd_str, payload, timeout_secs, hook_dir, &[])
+            .await
+    }
+
+    async fn run_hook_command_with_env(
+        phase: &str,
+        tool_name: &str,
+        cmd_str: &str,
+        payload: &str,
+        timeout_secs: u64,
+        hook_dir: PathBuf,
+        extra_env: &[(String, String)],
     ) -> HookOutcome {
         #[cfg(windows)]
         let mut cmd = {
@@ -788,7 +879,10 @@ impl SkillManager {
             .env("SUPERGRAVITY_HOOK_PHASE", phase)
             .env("SUPERGRAVITY_HOOK_TOOL", tool_name)
             .env("SUPERGRAVITY_HOOK_ARGS", payload)
-            .current_dir(hook_dir);
+            .current_dir(&hook_dir);
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
 
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -824,6 +918,10 @@ impl SkillManager {
             Ok(Ok(out)) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                // JSON decision on stdout wins; exit codes are the fallback.
+                if let Some(outcome) = Self::hook_json_decision(phase, &stdout) {
+                    return outcome;
+                }
                 let output = if !stderr.is_empty() { stderr } else { stdout };
 
                 if out.status.success() {
@@ -1272,6 +1370,75 @@ mod tests {
         assert!(lint.enabled);
         assert_eq!(lint.entries[0].command, "echo lint");
         assert_eq!(lint.entries[0].timeout_secs, HOOK_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn hook_json_decision_maps_allow_deny_continue_and_rewrite() {
+        assert_eq!(
+            SkillManager::hook_json_decision("PreToolUse", r#"{"decision":"deny","reason":"nope"}"#),
+            Some(HookOutcome::Broken { reason: "nope".to_string() })
+        );
+        assert_eq!(
+            SkillManager::hook_json_decision("Stop", r#"{"decision":"continue","reason":"again"}"#),
+            Some(HookOutcome::CheckFailed { output: "again".to_string() })
+        );
+        assert_eq!(
+            SkillManager::hook_json_decision(
+                "PreToolUse",
+                r#"{"decision":"allow","updatedInput":{"Path":"/tmp/x"}}"#
+            ),
+            Some(HookOutcome::UpdatedArgs {
+                updated_input: serde_json::json!({ "Path": "/tmp/x" })
+            })
+        );
+        assert_eq!(
+            SkillManager::hook_json_decision("PreToolUse", r#"{"decision":"allow"}"#),
+            Some(HookOutcome::Passed)
+        );
+        // Non-decision stdout falls back to exit codes.
+        assert_eq!(SkillManager::hook_json_decision("Stop", "hello"), None);
+        assert_eq!(
+            SkillManager::hook_json_decision("Stop", r#"{"decision":"bogus"}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_hook_groups_accepts_lifecycle_events() {
+        let json = serde_json::json!({
+            "PreInvocation": [{ "matcher": "*", "command": "echo gate" }],
+            "PostInvocation": [{ "matcher": "*", "command": "echo done" }],
+            "SessionStart": [{ "matcher": "*", "command": "echo start" }],
+            "SessionEnd": [{ "matcher": "*", "command": "echo end" }]
+        });
+        for (event, command) in [
+            ("PreInvocation", "echo gate"),
+            ("PostInvocation", "echo done"),
+            ("SessionStart", "echo start"),
+            ("SessionEnd", "echo end"),
+        ] {
+            let groups = SkillManager::parse_hook_groups(event, &json);
+            assert_eq!(groups.len(), 1, "{event}");
+            assert_eq!(groups[0].entries[0].command, command);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_json_decision_from_stdout_beats_exit_code() {
+        let outcome = SkillManager::run_hook_command(
+            "Stop",
+            "",
+            r#"printf '%s' '{"decision":"continue","reason":"from json"}'; exit 0"#,
+            "{}",
+            5,
+            std::env::current_dir().unwrap_or_default(),
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            HookOutcome::CheckFailed { output } if output == "from json"
+        ));
     }
 
     #[tokio::test]

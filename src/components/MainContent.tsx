@@ -41,6 +41,7 @@ import {
   Paperclip,
   Sparkles,
   MessageSquareQuote,
+  RefreshCw,
 } from 'lucide-react';
 import { cn } from '../utils/cn';
 import { isLinux, isTauri } from '../utils/tauri';
@@ -658,6 +659,7 @@ export function MainContent() {
     regenerateLastResponse,
     stopActiveConversation,
     createConversation,
+    setConversationReasoningEffort,
     answerQuestion,
     approveCommand,
     submitPlanReview,
@@ -683,6 +685,7 @@ export function MainContent() {
     setSelectedModel,
     activeProviderId,
     setActiveProvider,
+    refreshProviderModels,
     skills,
     mcpServers,
     artifactPaneOpen,
@@ -726,6 +729,7 @@ export function MainContent() {
     activeProject?.settings?.default_worktree_mode ||
     'local';
 
+  const [refreshingModels, setRefreshingModels] = useState(false);
   const [showSlashPicker, setShowSlashPicker] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
   const [showFilePicker, setShowFilePicker] = useState(false);
@@ -2122,6 +2126,53 @@ export function MainContent() {
                     ))
                   )}
                 </select>
+                {activeConversationId &&
+                  models.find((m) => m.id === selectedModel)?.supports_reasoning && (
+                    <select
+                      aria-label="Thinking level"
+                      value={activeConversation?.reasoning_effort ?? ''}
+                      onChange={(e) =>
+                        setConversationReasoningEffort(
+                          activeConversationId,
+                          (e.target.value || null) as 'low' | 'medium' | 'high' | null
+                        )
+                      }
+                      style={{ colorScheme: 'dark' }}
+                      className="appearance-none bg-gray-900 border border-gray-800 rounded-md px-2 py-1 text-xs text-gray-300 focus:outline-none focus:border-blue-500"
+                      title="Thinking level for this conversation"
+                    >
+                      <option value="">Default</option>
+                      <option value="low">Low</option>
+                      <option value="medium">Medium</option>
+                      <option value="high">High</option>
+                    </select>
+                  )}
+                {activeProviderId && (
+                  <button
+                    type="button"
+                    disabled={refreshingModels}
+                    onClick={async () => {
+                      setRefreshingModels(true);
+                      try {
+                        const refreshed = await refreshProviderModels(activeProviderId);
+                        if (
+                          refreshed.length > 0 &&
+                          selectedModel &&
+                          !refreshed.some((m) => m.id === selectedModel)
+                        ) {
+                          setSelectedModel('');
+                        }
+                      } finally {
+                        setRefreshingModels(false);
+                      }
+                    }}
+                    className="p-1 text-gray-400 hover:text-white rounded hover:bg-gray-800 disabled:opacity-50"
+                    aria-label="Refresh model list"
+                    title="Refresh model list from active provider"
+                  >
+                    <RefreshCw className={cn('w-3.5 h-3.5', refreshingModels && 'animate-spin')} />
+                  </button>
+                )}
 
                 {/* Worktree Mode Selector (Local vs New Worktree, hidden in Knowledge Work layout) */}
                 {activeProject && !isKnowledgeWorkLayout && (

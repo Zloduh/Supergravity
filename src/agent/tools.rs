@@ -10,7 +10,7 @@ impl AgentEngineInner {
         task_id: &str,
         workspace_path: Option<&str>,
         name: &str,
-        args: serde_json::Value,
+        mut args: serde_json::Value,
         enable_write: bool,
         enable_mcp: bool,
     ) -> String {
@@ -21,6 +21,7 @@ impl AgentEngineInner {
         {
             match outcome {
                 HookOutcome::Passed => {}
+                HookOutcome::UpdatedArgs { updated_input } => args = updated_input,
                 HookOutcome::CheckFailed { output } | HookOutcome::Broken { reason: output } => {
                     return format!(
                         "Tool '{}' blocked by PreToolUse hook: {}",

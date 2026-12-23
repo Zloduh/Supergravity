@@ -598,6 +598,7 @@ async fn system_prompt_names_every_tool_the_model_receives() {
         acceptance_criteria: Vec::new(),
         compacted_summary: None,
         referenced_conversation_ids: Vec::new(),
+        reasoning_effort: None,
     };
 
     // The prompt must name every tool the model actually receives, so the
@@ -713,6 +714,7 @@ async fn system_prompt_places_mandatory_user_instructions_last_in_precedence_ord
         acceptance_criteria: Vec::new(),
         compacted_summary: None,
         referenced_conversation_ids: Vec::new(),
+        reasoning_effort: None,
     };
 
     let prompt = engine
@@ -860,6 +862,7 @@ async fn auto_compaction_triggers_at_80_percent_and_preserves_recent_tool_pairs(
         acceptance_criteria: vec![],
         compacted_summary: None,
         referenced_conversation_ids: Vec::new(),
+        reasoning_effort: None,
     };
 
     // 30 messages * ~500 chars / 3 ≈ 5000 tokens; with effective_ctx = 2000 (80% = 1600), must compact
@@ -1051,6 +1054,7 @@ async fn mid_turn_auto_compaction_pins_active_user_prompt_verbatim() {
         acceptance_criteria: vec![],
         compacted_summary: None,
         referenced_conversation_ids: Vec::new(),
+        reasoning_effort: None,
     };
 
     let compacted = engine
@@ -1219,6 +1223,7 @@ async fn parse_compact_command_and_forced_checkpoint_clears_active_window() {
         acceptance_criteria: vec![],
         compacted_summary: None,
         referenced_conversation_ids: Vec::new(),
+        reasoning_effort: None,
     };
 
     let compacted = engine
@@ -1681,6 +1686,7 @@ async fn run_command_scope_check_applies_even_when_approved() {
                 acceptance_criteria: vec![],
                 compacted_summary: None,
                 referenced_conversation_ids: Vec::new(),
+                reasoning_effort: None,
             },
         );
 
@@ -1757,6 +1763,7 @@ async fn no_project_chat_uses_scratch_workspace_and_allows_sandboxed_run_command
         acceptance_criteria: vec![],
         compacted_summary: None,
         referenced_conversation_ids: Vec::new(),
+        reasoning_effort: None,
     };
     let expected_scratch = AgentEngineInner::no_project_scratch_dir(&conv.id);
     let prompt = engine.inner.build_system_prompt(&conv, None).await;
@@ -3130,6 +3137,7 @@ fn builtin_tool_packs_defer_terminal_and_orchestration_until_needed() {
         acceptance_criteria: vec![],
         compacted_summary: None,
         referenced_conversation_ids: Vec::new(),
+        reasoning_effort: None,
     };
 
     // Plain prompt with no open terminal -> neither pack active.
@@ -3232,6 +3240,7 @@ async fn build_system_prompt_always_includes_shell_context_without_attached_term
         acceptance_criteria: vec![],
         compacted_summary: None,
         referenced_conversation_ids: Vec::new(),
+        reasoning_effort: None,
     };
 
     let prompt = engine.inner.build_system_prompt(&conv, None).await;
@@ -3394,6 +3403,7 @@ async fn referenced_conversation_digest_caps_length_strips_images_and_tools_and_
         acceptance_criteria: vec![],
         compacted_summary: Some("Compact summary of prior work.".to_string()),
         referenced_conversation_ids: vec![],
+        reasoning_effort: None,
     };
     engine
         .inner
@@ -3494,6 +3504,7 @@ async fn read_conversation_history_paginates_and_handles_missing_id() {
         acceptance_criteria: vec![],
         compacted_summary: None,
         referenced_conversation_ids: vec![],
+        reasoning_effort: None,
     };
     engine
         .inner

@@ -31,31 +31,35 @@ impl WryBrowserBackend {
     }
 }
 
-/// Same-origin scheme check plus cloud-metadata / private-IP blocking for
-/// every navigation hop, including server-side redirects.
-pub fn is_allowed_navigation_url(url: &tauri::Url) -> bool {
+/// Reason a navigation is blocked, or `None` if allowed. Only disallowed
+/// schemes and cloud-metadata endpoints are hard floors; private/loopback
+/// destinations are allowed (local dev servers) — agent-driven paths still
+/// gate them via `FetchUrlPolicy::RequiresApproval`.
+pub fn navigation_block_reason(url: &tauri::Url) -> Option<&'static str> {
     if !matches!(url.scheme(), "http" | "https" | "about") {
-        return false;
+        return Some("disallowed URL scheme");
     }
     let Some(host_str) = url.host_str() else {
-        return false;
+        return Some("missing host");
     };
     let lower_host = host_str.trim_end_matches('.').to_lowercase();
     if lower_host == "metadata.google.internal"
         || lower_host == "metadata.goog"
         || lower_host.ends_with(".metadata.google.internal")
     {
-        return false;
+        return Some("cloud metadata endpoint");
     }
     let ip_candidate = host_str.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
-        if crate::agent::web::is_cloud_metadata_ip(ip)
-            || crate::agent::web::is_private_or_loopback_ip(ip)
-        {
-            return false;
+        if crate::agent::web::is_cloud_metadata_ip(ip) {
+            return Some("cloud metadata IP");
         }
     }
-    true
+    None
+}
+
+pub fn is_allowed_navigation_url(url: &tauri::Url) -> bool {
+    navigation_block_reason(url).is_none()
 }
 
 impl BrowserBackend for WryBrowserBackend {
@@ -77,10 +81,11 @@ impl BrowserBackend for WryBrowserBackend {
             let parsed_url: tauri::Url = url
                 .parse()
                 .map_err(|e| anyhow!("Invalid browser URL '{}': {}", url, e))?;
-            if !is_allowed_navigation_url(&parsed_url) {
+            if let Some(reason) = navigation_block_reason(&parsed_url) {
                 return Err(anyhow!(
-                    "Blocked navigation to disallowed URL scheme '{}'",
-                    parsed_url.scheme()
+                    "Blocked navigation to '{}': {}",
+                    parsed_url,
+                    reason
                 ));
             }
 
@@ -131,10 +136,11 @@ impl BrowserBackend for WryBrowserBackend {
             let parsed_url: tauri::Url = url
                 .parse()
                 .map_err(|e| anyhow!("Invalid browser URL '{}': {}", url, e))?;
-            if !is_allowed_navigation_url(&parsed_url) {
+            if let Some(reason) = navigation_block_reason(&parsed_url) {
                 return Err(anyhow!(
-                    "Blocked navigation to disallowed URL scheme '{}'",
-                    parsed_url.scheme()
+                    "Blocked navigation to '{}': {}",
+                    parsed_url,
+                    reason
                 ));
             }
             let webview = Self::get_webview(app, session_id)?;
@@ -717,6 +723,36 @@ mod tests {
         let sync_wrapped = wrap_eval_script("return 1 + 2;");
         assert!(!sync_wrapped.contains("async function()"));
         assert!(sync_wrapped.contains("typeof __res.then === 'function'"));
+    }
+
+    #[test]
+    fn navigation_allows_localhost_private_and_lan() {
+        for url in [
+            "http://127.0.0.1:8765/index.html",
+            "http://localhost:3000/",
+            "http://[::1]:5173/",
+            "http://[::ffff:127.0.0.1]:8080/",
+            "http://192.168.1.10/",
+            "https://example.com/",
+        ] {
+            let parsed: tauri::Url = url.parse().unwrap();
+            assert!(is_allowed_navigation_url(&parsed), "should allow {url}");
+        }
+    }
+
+    #[test]
+    fn navigation_blocks_metadata_and_bad_schemes() {
+        for (url, reason) in [
+            ("http://169.254.169.254/", "cloud metadata IP"),
+            ("http://metadata.google.internal/", "cloud metadata endpoint"),
+            ("http://[::ffff:169.254.169.254]/", "cloud metadata IP"),
+            ("http://[64:ff9b::a9fe:a9fe]/", "cloud metadata IP"),
+            ("file:///etc/passwd", "disallowed URL scheme"),
+            ("javascript:alert(1)", "disallowed URL scheme"),
+        ] {
+            let parsed: tauri::Url = url.parse().unwrap();
+            assert_eq!(navigation_block_reason(&parsed), Some(reason), "{url}");
+        }
     }
 
     #[test]

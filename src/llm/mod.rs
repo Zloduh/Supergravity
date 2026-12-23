@@ -54,6 +54,8 @@ pub struct LLMModel {
     #[serde(default)]
     pub supports_vision: bool,
     #[serde(default)]
+    pub supports_reasoning: bool,
+    #[serde(default)]
     pub owned_by: Option<String>,
     /// Capabilities reported by the provider (e.g. { vision: true, tools: true }).
     #[serde(default)]
@@ -117,6 +119,35 @@ fn detect_supports_vision(model: &LLMModel) -> Option<bool> {
         });
     if let Some(modalities) = modalities {
         return Some(modalities.iter().any(|v| v.as_str() == Some("image")));
+    }
+    None
+}
+
+/// Detect reasoning capability from provider-reported metadata, falling back
+/// to model-id heuristics for known reasoning families. Returns `None` when
+/// the payload carries no signal and the id is not a known reasoning model.
+fn detect_supports_reasoning(model: &LLMModel) -> Option<bool> {
+    if let Some(v) = model.raw.get("supports_reasoning").and_then(|v| v.as_bool()) {
+        return Some(v);
+    }
+    if let Some(caps) = model.capabilities.as_ref().and_then(|c| c.as_object()) {
+        if let Some(v) = caps.get("reasoning").and_then(|v| v.as_bool()) {
+            return Some(v);
+        }
+    }
+    if model.raw.get("reasoning").is_some_and(|v| !v.is_null()) {
+        return Some(true);
+    }
+    let id = model.id.to_lowercase();
+    if id.starts_with("o1")
+        || id.starts_with("o3")
+        || id.starts_with("o4")
+        || id.contains("deepseek-r1")
+        || id.contains("qwq")
+        || id.starts_with("gpt-5")
+        || id.contains("-reasoning")
+    {
+        return Some(true);
     }
     None
 }
@@ -272,6 +303,8 @@ pub struct ChatCompletionRequest {
     pub presence_penalty: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -570,6 +603,7 @@ impl LLMProviderManager {
             // models absent from the map are genuinely unknown (false) until
             // the next refresh can detect them from the provider payload.
             supports_vision: config.model_vision.get(m).copied().unwrap_or(false),
+            supports_reasoning: false,
             capabilities: None,
             owned_by: Some(config.provider_type.to_string()),
             meta: None,
@@ -848,6 +882,9 @@ impl LLMProviderManager {
             // config instead of blanking it.
             if let Some(vision) = detect_supports_vision(&m) {
                 m.supports_vision = vision;
+            }
+            if let Some(reasoning) = detect_supports_reasoning(&m) {
+                m.supports_reasoning = reasoning;
             }
         }
         provider.models = models_resp.data;
@@ -1260,6 +1297,48 @@ mod tests {
     use tokio::net::TcpListener;
 
     static ENV_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn bare_model(id: &str) -> LLMModel {
+        LLMModel {
+            id: id.to_string(),
+            name: id.to_string(),
+            context_length: None,
+            supports_streaming: true,
+            supports_tools: true,
+            supports_vision: false,
+            supports_reasoning: false,
+            owned_by: None,
+            capabilities: None,
+            meta: None,
+            architecture: None,
+            raw: serde_json::Map::new(),
+        }
+    }
+
+    #[test]
+    fn detect_supports_reasoning_prefers_payload_over_id_heuristic() {
+        let mut m = bare_model("gpt-5");
+        m.raw.insert(
+            "supports_reasoning".to_string(),
+            serde_json::Value::Bool(false),
+        );
+        assert_eq!(detect_supports_reasoning(&m), Some(false));
+
+        let mut m = bare_model("plain-chat");
+        m.capabilities = Some(serde_json::json!({ "reasoning": true }));
+        assert_eq!(detect_supports_reasoning(&m), Some(true));
+    }
+
+    #[test]
+    fn detect_supports_reasoning_falls_back_to_id_heuristic() {
+        assert_eq!(detect_supports_reasoning(&bare_model("o3-mini")), Some(true));
+        assert_eq!(
+            detect_supports_reasoning(&bare_model("deepseek-ai/DeepSeek-R1")),
+            Some(true)
+        );
+        assert_eq!(detect_supports_reasoning(&bare_model("qwq-32b")), Some(true));
+        assert_eq!(detect_supports_reasoning(&bare_model("gpt-4o")), None);
+    }
 
     #[test]
     fn chat_messages_serialize_image_data_urls_as_vision_content_blocks() {
@@ -1738,6 +1817,7 @@ mod tests {
             frequency_penalty: None,
             presence_penalty: None,
             stop: None,
+            reasoning_effort: None,
         };
 
         let resp = mgr.chat_completion(req.clone()).await.unwrap();
@@ -1820,6 +1900,7 @@ mod tests {
                 frequency_penalty: None,
                 presence_penalty: None,
                 stop: None,
+                reasoning_effort: None,
             },
             |chunk| chunks.push(chunk),
         )

@@ -59,6 +59,7 @@ export function ProjectModal() {
   const [allowedPathsInput, setAllowedPathsInput] = useState('');
   const [fileAccessPolicy, setFileAccessPolicy] = useState('inherit');
   const [internetAccessPolicy, setInternetAccessPolicy] = useState('inherit');
+  const [localNetworkPolicy, setLocalNetworkPolicy] = useState('inherit');
   const [sandboxOverride, setSandboxOverride] = useState<'inherit' | 'enabled' | 'disabled'>(
     'inherit'
   );
@@ -85,6 +86,7 @@ export function ProjectModal() {
       setAllowedPathsInput((editingProject.settings.allowed_paths || []).join(', '));
       setFileAccessPolicy(editingProject.settings.file_access_policy || 'inherit');
       setInternetAccessPolicy(editingProject.settings.internet_access_policy || 'inherit');
+      setLocalNetworkPolicy(editingProject.settings.local_network_policy || 'inherit');
       setSandboxOverride(
         editingProject.settings.sandbox_enabled === true
           ? 'enabled'
@@ -108,6 +110,7 @@ export function ProjectModal() {
       setAllowedPathsInput('');
       setFileAccessPolicy('inherit');
       setInternetAccessPolicy('inherit');
+      setLocalNetworkPolicy('inherit');
       setSandboxOverride('inherit');
     }
   }, [projectModalOpen, editingProject, activeWorkspace]);
@@ -226,6 +229,8 @@ export function ProjectModal() {
             file_access_policy: fileAccessPolicy === 'inherit' ? null : fileAccessPolicy,
             internet_access_policy:
               internetAccessPolicy === 'inherit' ? null : internetAccessPolicy,
+            local_network_policy:
+              localNetworkPolicy === 'inherit' ? null : localNetworkPolicy,
             sandbox_enabled:
               sandboxOverride === 'inherit' ? null : sandboxOverride === 'enabled',
           },
@@ -246,6 +251,8 @@ export function ProjectModal() {
             file_access_policy: fileAccessPolicy === 'inherit' ? null : fileAccessPolicy,
             internet_access_policy:
               internetAccessPolicy === 'inherit' ? null : internetAccessPolicy,
+            local_network_policy:
+              localNetworkPolicy === 'inherit' ? null : localNetworkPolicy,
             sandbox_enabled:
               sandboxOverride === 'inherit' ? null : sandboxOverride === 'enabled',
           },
@@ -559,6 +566,22 @@ export function ProjectModal() {
                   aria-label="Project Internet Access Policy"
                   value={internetAccessPolicy}
                   onChange={(e) => setInternetAccessPolicy(e.target.value)}
+                  className="w-full px-3 py-1.5 bg-gray-950 border border-gray-700 rounded-lg text-xs text-white focus:outline-none focus:border-blue-500"
+                >
+                  <option value="inherit">Inherit Global</option>
+                  <option value="allow">Allow</option>
+                  <option value="ask">Ask</option>
+                  <option value="deny">Deny</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-gray-300 mb-1">
+                  Local Network Override (localhost / private)
+                </label>
+                <select
+                  aria-label="Project Local Network Policy"
+                  value={localNetworkPolicy}
+                  onChange={(e) => setLocalNetworkPolicy(e.target.value)}
                   className="w-full px-3 py-1.5 bg-gray-950 border border-gray-700 rounded-lg text-xs text-white focus:outline-none focus:border-blue-500"
                 >
                   <option value="inherit">Inherit Global</option>

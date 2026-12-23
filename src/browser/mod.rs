@@ -177,7 +177,16 @@ pub struct BrowserManager {
     backend: Arc<dyn BrowserBackend>,
     sessions: Arc<RwLock<HashMap<String, SessionRecord>>>,
     app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
+    /// Approval gate for local/private destinations, set by the agent engine.
+    /// Signature: (conversation_id, url) -> allowed. Unset means allow
+    /// (metadata/scheme floors still apply in the backend).
+    local_network_gate: Arc<RwLock<Option<Arc<LocalNetworkGate>>>>,
 }
+
+pub type LocalNetworkGate =
+    dyn Fn(&str, &str) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        + Send
+        + Sync;
 
 impl BrowserManager {
     pub fn new_wry() -> Arc<Self> {
@@ -189,7 +198,24 @@ impl BrowserManager {
             backend,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             app_handle: Arc::new(RwLock::new(None)),
+            local_network_gate: Arc::new(RwLock::new(None)),
         })
+    }
+
+    pub fn set_local_network_gate(&self, gate: Arc<LocalNetworkGate>) {
+        if let Ok(mut guard) = self.local_network_gate.try_write() {
+            *guard = Some(gate);
+        }
+    }
+
+    /// Whether a local/private destination may be navigated to. Defaults to
+    /// allowed when no gate is installed (hard floors still apply).
+    pub async fn local_network_allowed(&self, conversation_id: Option<&str>, url: &str) -> bool {
+        let gate = self.local_network_gate.read().await.clone();
+        match gate {
+            Some(gate) => gate(conversation_id.unwrap_or(""), url).await,
+            None => true,
+        }
     }
 
     pub fn set_app_handle(&self, handle: tauri::AppHandle) {

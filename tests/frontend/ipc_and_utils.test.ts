@@ -108,7 +108,7 @@ describe('utils/tauri & typed IPC wrappers', () => {
     });
     assert.deepEqual(byCmd.get('answer_question'), { question_id: 'q-1', answers: { q: ['a'] } });
     assert.deepEqual(byCmd.get('approve_command'), { approval_id: 'a-1', approved: true });
-    assert.deepEqual(byCmd.get('list_artifacts'), { conversation_id: 'conv-1' });
+    assert.deepEqual(byCmd.get('list_artifacts'), { conversation_id: 'conv-1', include_trash: false });
     assert.deepEqual(byCmd.get('refresh_provider_models'), { provider_id: 'custom-1' });
     assert.deepEqual(byCmd.get('list_models'), { provider_id: 'custom-1' });
     assert.deepEqual(byCmd.get('kill_terminal'), { terminal_id: 'term-1' });
