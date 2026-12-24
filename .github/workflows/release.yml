@@ -225,6 +225,9 @@ jobs:
             exit 1
           fi
 
+      - name: Clean stale release workspace
+        run: rm -rf flat-assets release-assets release-notes.md
+
       - name: Download all platform artifacts
         uses: actions/download-artifact@v8
         with:
