@@ -89,9 +89,16 @@ jobs:
           fi
           echo "TAURI_SIGNING_PRIVATE_KEY=$key_path" >> "$GITHUB_ENV"
 
+      - name: Clean stale build bundles
+        run: rm -rf target/release/bundle
+
       - name: Build Tauri bundles
         if: matrix.artifact_name != 'macos-aarch64'
         run: npm run tauri build
+
+      - name: Clean stale build bundles
+        if: matrix.artifact_name == 'macos-aarch64'
+        run: rm -rf target/release/bundle
 
       - name: Build macOS updater bundle
         if: matrix.artifact_name == 'macos-aarch64'
@@ -257,20 +264,33 @@ jobs:
           PY
           ls -lh flat-assets
           RELEASE_VERSION="${RELEASE_TAG#v}" python3 - <<'PY'
-          import os, re
+          import os, re, shutil
           from pathlib import Path
           version = os.environ["RELEASE_VERSION"]
           semver = re.compile(r"0\.1\.\d+")
-          stale = []
+          # Drop stale-version files (leaked via cached target/ bundles on the
+          # build runners) instead of failing, but never silently: log it.
+          removed = []
           for p in Path("flat-assets").iterdir():
               if not p.is_file():
                   continue
-              for m in semver.finditer(p.name):
-                  if m.group(0) != version:
-                      stale.append(p.name)
-                      break
-          if stale:
-              raise SystemExit(f"Refusing to publish stale-version assets for {version}: {stale}")
+              if any(m.group(0) != version for m in semver.finditer(p.name)):
+                  p.unlink()
+                  sig = p.with_suffix(p.suffix + ".sig")
+                  if sig.exists():
+                      sig.unlink()
+                  removed.append(p.name)
+          if removed:
+              print(f"::warning::Removed stale-version assets leaked from cached build outputs: {removed}")
+          # Hard requirement: every platform asset must be present at the release version.
+          required = {
+              "dmg": "*.dmg", "appimage": "*.AppImage", "deb": "*.deb",
+              "rpm": "*.rpm", "msi": "*.msi", "nsis": "*-setup.exe",
+              "macos": "*.app.tar.gz",
+          }
+          missing = [kind for kind, pat in required.items() if not list(Path("flat-assets").glob(pat))]
+          if missing:
+              raise SystemExit(f"Missing required release assets: {missing}")
           PY
 
       - name: Prepare human-written release notes
