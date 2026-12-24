@@ -230,8 +230,12 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.run_id }}
 
       - name: Flatten release assets
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -249,6 +253,22 @@ jobs:
               shutil.copy2(item, destination)
           PY
           ls -lh flat-assets
+          RELEASE_VERSION="${RELEASE_TAG#v}" python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          version = os.environ["RELEASE_VERSION"]
+          semver = re.compile(r"0\.1\.\d+")
+          stale = []
+          for p in Path("flat-assets").iterdir():
+              if not p.is_file():
+                  continue
+              for m in semver.finditer(p.name):
+                  if m.group(0) != version:
+                      stale.append(p.name)
+                      break
+          if stale:
+              raise SystemExit(f"Refusing to publish stale-version assets for {version}: {stale}")
+          PY
 
       - name: Prepare human-written release notes
         env:
