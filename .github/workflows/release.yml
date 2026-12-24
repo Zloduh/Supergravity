@@ -229,6 +229,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: release-assets
+          merge-multiple: true
 
       - name: Flatten release assets
         run: |

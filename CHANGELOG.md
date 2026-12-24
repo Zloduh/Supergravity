@@ -17,6 +17,7 @@ This release adds nine new slash commands for structured workflows (plan, learn,
 - **Plan review gate:** When `/plan` is invoked, `plan.md` writes now require explicit user approval before code edits proceed. The Proceed widget fires without model cooperation.
 
 ### Fixed
+- **Release version sync:** `tauri.conf.json` was missed in the v0.1.36 version bump, so the first v0.1.36 build embedded 0.1.35 bundle metadata and the in-app updater rejected it (`update bundle ... is not signed for version 0.1.36`). The release was retagged and re-published with correct versions; stale 0.1.35-named assets were removed.
 
 - **Subagent sidebar badge:** The sidebar `Subagents (N)` count now updates immediately when a subagent spawns and again when it completes, so `/teamwork` shows (2) while subagents are running instead of staying at (0).
 
