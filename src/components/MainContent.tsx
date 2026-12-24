@@ -299,23 +299,29 @@ export function AssistantActivityGroup({
   const timestamp =
     createdAt || steps[steps.length - 1]?.created_at;
 
-  // Pick a concise 1-line status label (latest running tool, or latest tool, or thinking)
+  // Pick a concise 1-line status label (latest pending tool, or thinking)
   let statusText = isLive ? 'Thinking' : `Ran ${totalTools} ${totalTools === 1 ? 'step' : 'steps'}`;
   if (isLive) {
-    let latestTool: { name: string; args?: string } | null = null;
+    let pendingTool: { name: string; args?: string } | null = null;
     for (let i = steps.length - 1; i >= 0; i--) {
       const tcs = steps[i].tool_calls;
-      if (tcs && tcs.length > 0) {
-        const last: any = tcs[tcs.length - 1];
-        latestTool = {
-          name: last.function?.name || last.name || 'tool',
-          args: last.function?.arguments || (last.arguments ? JSON.stringify(last.arguments) : undefined),
-        };
-        break;
+      if (!tcs || tcs.length === 0) continue;
+      for (let j = tcs.length - 1; j >= 0; j--) {
+        const tc: any = tcs[j];
+        if (!tc.id || !toolResultsMap.has(tc.id)) {
+          pendingTool = {
+            name: tc.function?.name || tc.name || 'tool',
+            args:
+              tc.function?.arguments ||
+              (tc.arguments ? JSON.stringify(tc.arguments) : undefined),
+          };
+          break;
+        }
       }
+      if (pendingTool) break;
     }
-    if (latestTool) {
-      statusText = summarizeToolCall(latestTool.name, latestTool.args);
+    if (pendingTool) {
+      statusText = summarizeToolCall(pendingTool.name, pendingTool.args);
     }
   } else if (totalTools === 0) {
     statusText = 'Thought';
@@ -644,6 +650,7 @@ export function MainContent() {
     isStopping,
     streamingContent,
     streamingReasoning,
+    streamingMessageId,
     pendingQuestions,
     pendingApprovals,
     pendingPlanReviews,
@@ -1092,27 +1099,10 @@ export function MainContent() {
     }
     // Strip attached_image tags from stored/displayed content; full images render from message.images
     prompt = prompt.replace(/<attached_image[^>]*>\s*/g, '');
-    if (prompt.startsWith('/plan ')) {
-      prompt = `Create a detailed step-by-step implementation plan and save it as a plan.md artifact using write_file with ArtifactMetadata: { "Summary": "Implementation Plan", "UserFacing": true, "RequestFeedback": true } so the user can click Proceed before you edit code:\n\n${prompt.slice(6)}`;
-    } else if (prompt === '/compact' || prompt.startsWith('/compact ')) {
+    if (prompt === '/compact' || prompt.startsWith('/compact ')) {
       // Pass bare `/compact` (compact and stop) or `/compact <instructions>`
       // (compact and continue) straight to the agent backend.
       prompt = prompt.trim();
-    } else if (prompt.startsWith('/goal ')) {
-      prompt = `Autonomous Goal Mode: Work step-by-step using your tools until this goal is completely achieved and verified:\n\n${prompt.slice(6)}`;
-    } else if (prompt.startsWith('/grill-me')) {
-      prompt = `Interactive Design Interview (/grill-me): Ask me targeted multiple-choice questions using the ask_question tool to clarify architecture, edge cases, and design decisions before writing code:\n\n${prompt.slice(9).trim()}`;
-    } else if (prompt.startsWith('/boost ')) {
-      prompt = `Boost Mode (/boost): Analyze this problem from multiple architectural perspectives, create a verification plan, implement the solution, and verify all edge cases:\n\n${prompt.slice(7)}`;
-    } else if (prompt.startsWith('/teamwork ') || prompt.startsWith('/swarm ')) {
-      const rest = prompt.replace(/^\/(teamwork|swarm)\s+/, '');
-      prompt = `Multi-Agent Swarm Mode: Break this objective into parallel workstreams, invoke specialist subagents via invoke_subagent, and synthesize their verified results:\n\n${rest}`;
-    } else if (prompt.startsWith('/learn ')) {
-      prompt = `Learn Mode (/learn): Persist the following rule, workflow, or setup instruction into .agents/rules/ or a SKILL.md file so future sessions remember it:\n\n${prompt.slice(7)}`;
-    } else if (prompt.startsWith('/schedule ')) {
-      prompt = `Schedule Mode (/schedule): Use the schedule tool to register this recurring cron job or one-shot timer:\n\n${prompt.slice(10)}`;
-    } else if (prompt.startsWith('/browser ')) {
-      prompt = `Browser Subagent Mode (/browser): Delegate this web/UI task to the browser subagent via invoke_subagent(TypeName="browser"), which uses Supergravity's embedded Aux Pane browser (mcp__browser__*):\n\n${prompt.slice(9)}`;
     }
 
     setInput('');
@@ -1180,28 +1170,55 @@ export function MainContent() {
     return map;
   }, [transcriptMessages]);
 
-  const visibleMessages = useMemo(
-    () =>
-      transcriptMessages.filter((m) => m.role !== 'tool' && m.role !== 'system'),
-    [transcriptMessages]
-  );
+  const visibleMessages = useMemo(() => {
+    const filtered = transcriptMessages.filter(
+      (m) => m.role !== 'tool' && m.role !== 'system'
+    );
+    if (!isStreaming || !streamingMessageId) return filtered;
+    return filtered.map((m) => {
+      if (m.id !== streamingMessageId || (m.tool_calls?.length || 0) > 0) {
+        return m;
+      }
+      const nextContent =
+        streamingContent.length > (m.content?.length || 0)
+          ? streamingContent
+          : m.content;
+      const nextReasoning =
+        streamingReasoning.length > (m.reasoning_content?.length || 0)
+          ? streamingReasoning
+          : m.reasoning_content;
+      if (nextContent === m.content && nextReasoning === m.reasoning_content) {
+        return m;
+      }
+      return { ...m, content: nextContent, reasoning_content: nextReasoning };
+    });
+  }, [
+    transcriptMessages,
+    isStreaming,
+    streamingMessageId,
+    streamingContent,
+    streamingReasoning,
+  ]);
 
-  const [streamElapsedSec, setStreamElapsedSec] = useState(0);
-  const [streamStartedAt, setStreamStartedAt] = useState<string | null>(null);
+  const [stepElapsedSec, setStepElapsedSec] = useState(0);
+  const [stepStartedAt, setStepStartedAt] = useState<string | null>(null);
+  const stepKey = isStreaming
+    ? `${streamingMessageId ?? ''}:${visibleMessages.length}:${toolResultsMap.size}`
+    : '';
   useEffect(() => {
     if (!isStreaming) {
-      setStreamElapsedSec(0);
-      setStreamStartedAt(null);
+      setStepElapsedSec(0);
+      setStepStartedAt(null);
       return;
     }
     const start = Date.now();
-    setStreamStartedAt(new Date(start).toISOString());
-    setStreamElapsedSec(0);
+    setStepStartedAt(new Date(start).toISOString());
+    setStepElapsedSec(0);
     const id = setInterval(() => {
-      setStreamElapsedSec(Math.floor((Date.now() - start) / 1000));
+      setStepElapsedSec(Math.floor((Date.now() - start) / 1000));
     }, 1000);
     return () => clearInterval(id);
-  }, [isStreaming]);
+  }, [isStreaming, stepKey]);
 
   const renderItems = useMemo(
     () => buildTranscriptItems(visibleMessages, isStreaming),
@@ -1461,8 +1478,11 @@ export function MainContent() {
                 steps={item.steps}
                 toolResultsMap={toolResultsMap}
                 isLive={item.isLive}
-                createdAt={item.isLive ? streamStartedAt ?? undefined : undefined}
-                elapsedSec={item.isLive ? streamElapsedSec : 0}
+                createdAt={
+                  item.steps[item.steps.length - 1]?.created_at ??
+                  (item.isLive ? stepStartedAt ?? undefined : undefined)
+                }
+                elapsedSec={item.isLive ? stepElapsedSec : 0}
                 liveThinking={item.isLive ? streamingReasoning : ''}
                 showInlineThinking={showInlineThinking}
                 compact={compactMode}
@@ -1582,10 +1602,15 @@ export function MainContent() {
             const hasLiveActivity = renderItems.some(
               (it) => it.kind === 'activity' && it.isLive
             );
+            const alreadyInMessages = Boolean(
+              streamingMessageId &&
+                activeConversation?.messages.some((m) => m.id === streamingMessageId)
+            );
             const showPreview =
-              !lastMsg ||
-              lastMsg.role !== 'assistant' ||
-              (lastMsg.tool_calls?.length || 0) > 0;
+              !alreadyInMessages &&
+              (!lastMsg ||
+                lastMsg.role !== 'assistant' ||
+                (lastMsg.tool_calls?.length || 0) > 0);
             if (!showPreview) return null;
 
             const { thinking, body } = extractThinkBlocks(
@@ -1596,12 +1621,12 @@ export function MainContent() {
               if (hasLiveActivity) return null;
               return (
                 <div className="max-w-4xl mx-auto animate-fade-in">
-                  <MessageMeta speaker="Assistant" createdAt={streamStartedAt ?? undefined} />
+                  <MessageMeta speaker="Assistant" createdAt={stepStartedAt ?? undefined} />
                   <div className="inline-flex items-center gap-2 py-1 text-[13px] text-gray-400">
                     <span className="animate-pulse">Thinking</span>
-                    {streamElapsedSec > 0 && (
+                    {stepElapsedSec > 0 && (
                       <span className="text-xs text-gray-500 tabular-nums">
-                        {streamElapsedSec}s
+                        {stepElapsedSec}s
                       </span>
                     )}
                     <ChevronRight className="w-3.5 h-3.5 text-gray-500" />
@@ -1616,8 +1641,8 @@ export function MainContent() {
                     steps={[]}
                     toolResultsMap={toolResultsMap}
                     isLive={!body}
-                    createdAt={streamStartedAt ?? undefined}
-                    elapsedSec={!body ? streamElapsedSec : 0}
+                    createdAt={stepStartedAt ?? undefined}
+                    elapsedSec={!body ? stepElapsedSec : 0}
                     liveThinking={thinking}
                     showInlineThinking={showInlineThinking}
                 compact={compactMode}
@@ -1629,7 +1654,7 @@ export function MainContent() {
                 {body && (
                   <>
                     {(!showInlineThinking || !thinking || hasLiveActivity) && (
-                      <MessageMeta speaker="Assistant" createdAt={streamStartedAt ?? undefined} />
+                      <MessageMeta speaker="Assistant" createdAt={stepStartedAt ?? undefined} />
                     )}
                     <div className="text-[14px] leading-relaxed text-gray-200 select-text">
                       <MarkdownRenderer content={body} />

@@ -82,23 +82,21 @@ impl AgentEngineInner {
 
     pub(super) fn parse_compact_command(prompt: &str) -> Option<Option<String>> {
         let trimmed = prompt.trim();
-        if trimmed == "/compact"
-            || trimmed.starts_with(
-                "Summarize our conversation so far into key decisions, current state, and next steps.",
-            )
-        {
+        if trimmed.starts_with(
+            "Summarize our conversation so far into key decisions, current state, and next steps.",
+        ) {
             return Some(None);
         }
-        if let Some(rest) = trimmed.strip_prefix("/compact") {
-            if rest.chars().next().is_some_and(|c| c.is_whitespace()) {
-                let followup = rest.trim();
-                if followup.is_empty() {
-                    return Some(None);
+        match parse_slash_command(trimmed) {
+            Some(cmd) if cmd.kind == SlashCommandKind::Compact => {
+                if cmd.rest.is_empty() {
+                    Some(None)
+                } else {
+                    Some(Some(cmd.rest))
                 }
-                return Some(Some(followup.to_string()));
             }
+            _ => None,
         }
-        None
     }
 
     pub(super) fn is_legacy_compacted_message(msg: &ConversationMessage) -> bool {

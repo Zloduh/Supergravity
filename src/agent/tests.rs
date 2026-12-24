@@ -1932,6 +1932,7 @@ async fn start_agent_task_rejects_concurrent_turn_on_same_conversation() {
         id: "task-running".to_string(),
         conversation_id: conv.id.clone(),
         prompt: "first".to_string(),
+        slash_command: None,
         status: AgentTaskStatus::Running,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
@@ -2316,6 +2317,7 @@ async fn cancel_agent_task_cancels_child_tokens_retires_approvals_and_acknowledg
             id: "task-parent".to_string(),
             conversation_id: conv.id.clone(),
             prompt: "run tools".to_string(),
+            slash_command: None,
             status: AgentTaskStatus::Running,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -2750,6 +2752,7 @@ async fn steer_agent_task_queues_message_and_wakes_watch_terminal() {
             id: "task-steer".to_string(),
             conversation_id: conv.id.clone(),
             prompt: "watch".to_string(),
+            slash_command: None,
             status: AgentTaskStatus::Running,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -3639,4 +3642,873 @@ async fn git_tools_report_status_and_errors_without_approval() {
     std::fs::write(tmp.path().join("a.txt"), "x").unwrap();
     let out = run_git_readonly(dir, &["status".into(), "--short".into()]).await;
     assert!(out.contains("a.txt"), "{out}");
+}
+
+// ---------------------------------------------------------------------------
+// Slash command parser & integration tests
+// ---------------------------------------------------------------------------
+
+async fn read_mock_http_json(sock: &mut tokio::net::TcpStream) -> serde_json::Value {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = sock.read(&mut tmp).await.unwrap();
+        assert!(n > 0, "mock client closed before sending headers");
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end]);
+    let content_length: usize = headers
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_length {
+        let n = sock.read(&mut tmp).await.unwrap();
+        assert!(n > 0, "mock client closed before sending full body");
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    serde_json::from_slice(&buf[header_end..header_end + content_length]).unwrap()
+}
+
+fn mock_chat_reply(content: &str, tool_calls: Option<serde_json::Value>) -> serde_json::Value {
+    let mut message = serde_json::json!({
+        "role": "assistant",
+        "content": content,
+    });
+    if let Some(tcs) = tool_calls {
+        message["tool_calls"] = tcs;
+    }
+    serde_json::json!({
+        "id": "cmpl-mock",
+        "object": "chat.completion",
+        "created": 123456,
+        "model": "mock-model",
+        "choices": [{
+            "index": 0,
+            "message": message,
+            "finish_reason": "stop"
+        }]
+    })
+}
+
+async fn setup_engine_with_mock_provider(
+    tmp: &tempfile::TempDir,
+    replies: Vec<serde_json::Value>,
+) -> (
+    Arc<AgentEngine>,
+    Arc<Mutex<Vec<serde_json::Value>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = captured.clone();
+
+    let server = tokio::spawn(async move {
+        for reply in replies {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let req_json = read_mock_http_json(&mut sock).await;
+            captured_srv.lock().await.push(req_json);
+            let body = reply.to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let cfg = crate::config::ConfigManager::new_with_path(tmp.path().join("config.toml"))
+        .await
+        .unwrap();
+    cfg.update(|config| {
+        config.agent.enable_streaming = false;
+        config.agent.non_workspace_file_access = "deny".to_string();
+        config.llm.providers = vec![crate::config::LLMProviderConfig {
+            id: "mock".to_string(),
+            name: "Mock".to_string(),
+            provider_type: crate::config::LLMProviderType::Custom,
+            base_url: format!("http://{}/v1", addr),
+            api_key: None,
+            models: vec!["mock-model".to_string()],
+            enabled: true,
+            headers: None,
+            model_vision: HashMap::new(),
+        }];
+        config.llm.active_provider = Some("mock".to_string());
+        config.llm.default_model = Some("mock-model".to_string());
+    })
+    .await
+    .unwrap();
+
+    let llm = crate::llm::LLMProviderManager::new_offline(cfg.clone())
+        .await
+        .unwrap();
+    let mcp = crate::mcp::MCPClientManager::new(cfg.clone()).await.unwrap();
+    let skills = crate::skills::SkillManager::new(cfg.clone()).await.unwrap();
+    let term = crate::terminal::TerminalManager::new(cfg.clone()).await.unwrap();
+    let engine = AgentEngine::new(cfg, llm, mcp, skills, term).await.unwrap();
+    (engine, captured, server)
+}
+
+async fn wait_for_task_done(engine: &AgentEngine, task_id: &str) -> AgentTask {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(task) = engine.inner.tasks.read().await.get(task_id).cloned() {
+            if matches!(
+                task.status,
+                AgentTaskStatus::Completed | AgentTaskStatus::Failed | AgentTaskStatus::Cancelled
+            ) {
+                return task;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for task {task_id}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+}
+
+fn tool_names_from_request(req: &serde_json::Value) -> Vec<String> {
+    req["tools"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn system_prompt_from_request(req: &serde_json::Value) -> String {
+    req["messages"][0]["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_string()
+}
+
+#[test]
+fn parse_slash_command_covers_all_commands_aliases_and_edges() {
+    let cases: &[(&str, Option<(&str, SlashCommandKind, &str)>)] = &[
+        ("/plan", Some(("plan", SlashCommandKind::Plan, ""))),
+        ("/plan add dark mode", Some(("plan", SlashCommandKind::Plan, "add dark mode"))),
+        ("  /PLAN   x  ", Some(("plan", SlashCommandKind::Plan, "x"))),
+        ("/plan\nadd dark mode", Some(("plan", SlashCommandKind::Plan, "add dark mode"))),
+        ("/plans foo", None),
+        ("/compact", Some(("compact", SlashCommandKind::Compact, ""))),
+        ("/COMPACT", Some(("compact", SlashCommandKind::Compact, ""))),
+        ("/compact continue now", Some(("compact", SlashCommandKind::Compact, "continue now"))),
+        ("/compaction", None),
+        ("/compact:now", None),
+        ("/goal ship it", Some(("goal", SlashCommandKind::Goal, "ship it"))),
+        ("/goals ship it", None),
+        ("/grill-me", Some(("grill-me", SlashCommandKind::GrillMe, ""))),
+        ("/GrIlL-mE api design", Some(("grill-me", SlashCommandKind::GrillMe, "api design"))),
+        ("/grill-me!", None),
+        ("/boost harden parser", Some(("boost", SlashCommandKind::Boost, "harden parser"))),
+        ("/teamwork refactor", Some(("teamwork", SlashCommandKind::Teamwork, "refactor"))),
+        ("/swarm refactor", Some(("teamwork", SlashCommandKind::Teamwork, "refactor"))),
+        ("/SWARM\npart a\npart b", Some(("teamwork", SlashCommandKind::Teamwork, "part a\npart b"))),
+        ("/teamwork2", None),
+        ("/learn\nline 1\nline 2", Some(("learn", SlashCommandKind::Learn, "line 1\nline 2"))),
+        ("/schedule remind me daily", Some(("schedule", SlashCommandKind::Schedule, "remind me daily"))),
+        ("/browser open localhost", Some(("browser", SlashCommandKind::Browser, "open localhost"))),
+        ("hello /plan", None),
+        ("/unknown foo", None),
+        ("", None),
+        ("   ", None),
+    ];
+
+    for (input, expected) in cases {
+        let actual = parse_slash_command(input);
+        match expected {
+            None => assert_eq!(actual, None, "input={input:?}"),
+            Some((name, kind, rest)) => {
+                let cmd = actual.unwrap_or_else(|| panic!("expected Some for {input:?}"));
+                assert_eq!(cmd.name, *name, "input={input:?}");
+                assert_eq!(cmd.kind, *kind, "input={input:?}");
+                assert_eq!(cmd.rest, *rest, "input={input:?}");
+            }
+        }
+    }
+
+    assert!(is_plan_md_path("plan.md"));
+    assert!(is_plan_md_path("/workspace/brain/plan.md"));
+    assert!(is_plan_md_path(r"C:\workspace\PLAN.MD"));
+    assert!(!is_plan_md_path("myplan.md"));
+    assert!(!is_plan_md_path("plan.txt"));
+
+    assert!(is_forced_plan_review_write(
+        parse_slash_command("/plan ship it").as_ref(),
+        "write_file",
+        &serde_json::json!({
+            "Path": "/ws/plan.md",
+            "ArtifactMetadata": { "Summary": "Draft", "UserFacing": true, "RequestFeedback": false }
+        }),
+    ));
+    assert!(is_forced_plan_review_write(
+        parse_slash_command("/plan ship it").as_ref(),
+        "write_file",
+        &serde_json::json!({ "path": r"C:\ws\PLAN.MD" }),
+    ));
+    assert!(!is_forced_plan_review_write(
+        parse_slash_command("/goal ship it").as_ref(),
+        "write_file",
+        &serde_json::json!({ "Path": "/ws/plan.md" }),
+    ));
+    assert!(!is_forced_plan_review_write(
+        parse_slash_command("/plan ship it").as_ref(),
+        "edit_file",
+        &serde_json::json!({ "Path": "/ws/plan.md" }),
+    ));
+
+    assert!(is_gated_file_write_success("Wrote /ws/.agents/rules/ts.md"));
+    assert!(is_gated_file_write_success("Appended to /ws/.agents/rules/ts.md"));
+    assert!(is_gated_file_write_success("Edited /ws/.agents/rules/ts.md"));
+    assert!(is_gated_file_write_success("Edited /ws/a.rs (2 edits applied)"));
+    assert!(is_gated_file_write_success("Wrote /ws/plan.md\nUser approved the plan (Proceed)."));
+    assert!(!is_gated_file_write_success(""));
+    assert!(!is_gated_file_write_success("Error: permission denied"));
+    assert!(!is_gated_file_write_success("File access outside project/workspace boundary denied"));
+    assert!(!is_gated_file_write_success("Access to ~/.ssh is blocked"));
+    assert!(!is_gated_file_write_success("Tool 'write_file' blocked by PreToolUse hook: denied"));
+    assert!(!is_gated_file_write_success("Tool 'write_file' timed out after 60 seconds."));
+    assert!(!is_gated_file_write_success("Blocked by custom policy"));
+
+    assert_eq!(AgentEngineInner::parse_compact_command("/COMPACT"), Some(None));
+    assert_eq!(
+        AgentEngineInner::parse_compact_command("/Compact\ncontinue with tests"),
+        Some(Some("continue with tests".to_string()))
+    );
+    assert_eq!(AgentEngineInner::parse_compact_command("/COMPACTION"), None);
+    assert_eq!(AgentEngineInner::parse_compact_command("/compact:now"), None);
+
+    let now = Utc::now();
+    let plain_conv = Conversation {
+        id: "c-plain".to_string(),
+        title: "Plain".to_string(),
+        messages: vec![ConversationMessage {
+            id: "m1".to_string(),
+            role: "user".to_string(),
+            content: "refactor module".to_string(),
+            images: vec![],
+            reasoning_content: None,
+            created_at: now,
+            tool_calls: None,
+            tool_call_id: None,
+            tool_name: None,
+        }],
+        archived_messages: vec![],
+        created_at: now,
+        updated_at: now,
+        system_prompt: None,
+        provider_id: None,
+        model: None,
+        workspace_path: None,
+        project_id: None,
+        worktree_mode: None,
+        worktree_paths: vec![],
+        files_changed: vec![],
+        subagents: vec![],
+        background_tasks: vec![],
+        acceptance_criteria: vec![],
+        compacted_summary: None,
+        referenced_conversation_ids: vec![],
+        reasoning_effort: None,
+    };
+    assert!(!resolve_builtin_packs(&plain_conv, false).orchestration);
+    for prompt in ["/teamwork x", "/swarm x", "/browser x", "/schedule x"] {
+        let cmd = parse_slash_command(prompt).unwrap();
+        assert!(
+            resolve_builtin_packs_for_slash(&plain_conv, false, Some(&cmd)).orchestration,
+            "{prompt} must force orchestration pack"
+        );
+    }
+    for prompt in ["/plan x", "/goal x", "/boost x", "/learn x", "/grill-me"] {
+        let cmd = parse_slash_command(prompt).unwrap();
+        assert!(
+            !resolve_builtin_packs_for_slash(&plain_conv, false, Some(&cmd)).orchestration,
+            "{prompt} should not force orchestration pack"
+        );
+    }
+}
+
+#[tokio::test]
+async fn slash_plan_forces_plan_review_without_artifact_metadata() {
+    let _lock = TEST_ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (_home_restore, _home) = isolate_home(&tmp).await;
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let plan_path = ws.join("plan.md");
+
+    let replies = vec![
+        mock_chat_reply(
+            "",
+            Some(serde_json::json!([{
+                "id": "call_plan_1",
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "arguments": serde_json::json!({
+                        "Path": plan_path.to_string_lossy(),
+                        "Content": "# Plan\n- [ ] Step 1\n"
+                    }).to_string()
+                }
+            }])),
+        ),
+        mock_chat_reply("Plan approved and ready.", None),
+    ];
+    let (engine, captured, server) = setup_engine_with_mock_provider(&tmp, replies).await;
+
+    let engine_approver = engine.clone();
+    let approver = tokio::spawn(async move {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let key = engine_approver
+                .inner
+                .pending_questions
+                .lock()
+                .await
+                .keys()
+                .find(|k| k.starts_with("plan_review:"))
+                .cloned();
+            if let Some(review_id) = key {
+                let tx = engine_approver
+                    .inner
+                    .pending_questions
+                    .lock()
+                    .await
+                    .remove(&review_id)
+                    .unwrap();
+                let _ = tx.send(serde_json::json!({ "approved": true, "feedback": "" }));
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    });
+
+    let task = engine
+        .start_agent_task(StartAgentTaskRequest {
+            conversation_id: None,
+            prompt: "/plan add dark mode".to_string(),
+            system_prompt: None,
+            provider_id: Some("mock".to_string()),
+            model: Some("mock-model".to_string()),
+            workspace_path: Some(ws.to_string_lossy().to_string()),
+            project_id: None,
+            worktree_mode: None,
+            images: vec![],
+            referenced_conversations: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        task.slash_command.as_ref().map(|c| c.kind),
+        Some(SlashCommandKind::Plan)
+    );
+
+    let done = wait_for_task_done(&engine, &task.id).await;
+    assert_eq!(done.status, AgentTaskStatus::Completed, "error={:?}", done.error);
+    assert!(approver.await.unwrap(), "expected forced plan_review gate to trigger");
+    server.await.unwrap();
+
+    let reqs = captured.lock().await;
+    assert_eq!(reqs.len(), 2);
+    assert!(system_prompt_from_request(&reqs[0]).contains("<slash_mode command=\"/plan\">"));
+    let tool_msg = reqs[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    assert!(
+        tool_msg["content"]
+            .as_str()
+            .unwrap()
+            .contains("User approved the plan (Proceed)"),
+        "tool output={tool_msg}"
+    );
+
+    // Bare plan.md must mirror to brain_dir even without ArtifactMetadata.
+    let mirror_conv_id = format!("conv-mirror-{}", Uuid::new_v4());
+    AgentEngineInner::mirror_artifact_to_brain(&mirror_conv_id, "plan.md", false, "# Bare").await;
+    let bare_mirror = AgentEngineInner::brain_dir(&mirror_conv_id).join("plan.md");
+    assert_eq!(std::fs::read_to_string(&bare_mirror).unwrap(), "# Bare");
+    let _ = std::fs::remove_dir_all(AgentEngineInner::brain_dir(&mirror_conv_id));
+}
+
+#[tokio::test]
+async fn slash_teamwork_swarm_and_browser_force_orchestration_pack() {
+    let _lock = TEST_ENV_LOCK.lock().await;
+    for (prompt, expected_tag) in [
+        ("/teamwork refactor", "<slash_mode command=\"/teamwork\">"),
+        ("/swarm refactor", "<slash_mode command=\"/teamwork\">"),
+        ("/browser open localhost", "<slash_mode command=\"/browser\">"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&tmp).await;
+        let (engine, captured, server) =
+            setup_engine_with_mock_provider(&tmp, vec![mock_chat_reply("ok", None)]).await;
+
+        let task = engine
+            .start_agent_task(StartAgentTaskRequest {
+                conversation_id: None,
+                prompt: prompt.to_string(),
+                system_prompt: None,
+                provider_id: Some("mock".to_string()),
+                model: Some("mock-model".to_string()),
+                workspace_path: Some(tmp.path().to_string_lossy().to_string()),
+                project_id: None,
+                worktree_mode: None,
+                images: vec![],
+                referenced_conversations: vec![],
+            })
+            .await
+            .unwrap();
+        let done = wait_for_task_done(&engine, &task.id).await;
+        assert_eq!(done.status, AgentTaskStatus::Completed, "error={:?}", done.error);
+        server.await.unwrap();
+
+        let reqs = captured.lock().await;
+        let tools = tool_names_from_request(&reqs[0]);
+        assert!(
+            tools.contains(&"invoke_subagent".to_string()),
+            "{prompt}: missing invoke_subagent in {tools:?}"
+        );
+        let sys = system_prompt_from_request(&reqs[0]);
+        assert!(sys.contains(expected_tag), "{prompt}: missing {expected_tag}");
+        if prompt.starts_with("/browser") {
+            assert!(
+                engine.inner.subagent_defs.read().await.contains_key("browser"),
+                "browser subagent definition must exist"
+            );
+            assert!(
+                sys.contains("Registered subagent 'browser'"),
+                "browser subagent definition should be surfaced in /browser system prompt"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn slash_schedule_nudges_only_when_no_task_created() {
+    let _lock = TEST_ENV_LOCK.lock().await;
+
+    // Case A: model skips calling schedule -> nudge appended.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&tmp).await;
+        let (engine, captured, server) =
+            setup_engine_with_mock_provider(&tmp, vec![mock_chat_reply("All set!", None)]).await;
+
+        let task = engine
+            .start_agent_task(StartAgentTaskRequest {
+                conversation_id: None,
+                prompt: "/schedule remind me daily".to_string(),
+                system_prompt: None,
+                provider_id: Some("mock".to_string()),
+                model: Some("mock-model".to_string()),
+                workspace_path: Some(tmp.path().to_string_lossy().to_string()),
+                project_id: None,
+                worktree_mode: None,
+                images: vec![],
+                referenced_conversations: vec![],
+            })
+            .await
+            .unwrap();
+        let done = wait_for_task_done(&engine, &task.id).await;
+        assert_eq!(done.status, AgentTaskStatus::Completed, "error={:?}", done.error);
+        server.await.unwrap();
+
+        let result = done.result.unwrap_or_default();
+        assert!(result.contains("did not call the schedule tool"), "result={result}");
+        let reqs = captured.lock().await;
+        assert!(tool_names_from_request(&reqs[0]).contains(&"schedule".to_string()));
+        assert!(system_prompt_from_request(&reqs[0]).contains("<slash_mode command=\"/schedule\">"));
+    }
+
+    // Case B: model creates a scheduled task -> no nudge.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&tmp).await;
+        let replies = vec![
+            mock_chat_reply(
+                "",
+                Some(serde_json::json!([{
+                    "id": "call_sched_1",
+                    "type": "function",
+                    "function": {
+                        "name": "schedule",
+                        "arguments": serde_json::json!({
+                            "Action": "create",
+                            "Name": "Daily Reminder",
+                            "Prompt": "check status",
+                            "CronExpression": "0 9 * * *"
+                        }).to_string()
+                    }
+                }])),
+            ),
+            mock_chat_reply("Scheduled daily reminder.", None),
+        ];
+        let (engine, _captured, server) = setup_engine_with_mock_provider(&tmp, replies).await;
+
+        let engine_approver = engine.clone();
+        let approver = tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let key = engine_approver
+                    .inner
+                    .pending_approvals
+                    .lock()
+                    .await
+                    .keys()
+                    .next()
+                    .cloned();
+                if let Some(ap_id) = key {
+                    let entry = engine_approver
+                        .inner
+                        .pending_approvals
+                        .lock()
+                        .await
+                        .remove(&ap_id)
+                        .unwrap();
+                    let _ = entry.tx.send(true);
+                    return true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        });
+
+        let task = engine
+            .start_agent_task(StartAgentTaskRequest {
+                conversation_id: None,
+                prompt: "/schedule remind me daily".to_string(),
+                system_prompt: None,
+                provider_id: Some("mock".to_string()),
+                model: Some("mock-model".to_string()),
+                workspace_path: Some(tmp.path().to_string_lossy().to_string()),
+                project_id: None,
+                worktree_mode: None,
+                images: vec![],
+                referenced_conversations: vec![],
+            })
+            .await
+            .unwrap();
+        let done = wait_for_task_done(&engine, &task.id).await;
+        assert_eq!(done.status, AgentTaskStatus::Completed);
+        assert!(approver.await.unwrap(), "expected schedule approval prompt");
+        server.await.unwrap();
+
+        let result = done.result.unwrap_or_default();
+        assert!(!result.contains("did not call the schedule tool"), "result={result}");
+        let created = engine
+            .inner
+            .config
+            .get()
+            .await
+            .workspace
+            .scheduled_tasks;
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].conversation_id.as_deref(), Some(task.conversation_id.as_str()));
+    }
+
+    // Case C: model calls schedule(Action="list") without creating a task -> nudge appended.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&tmp).await;
+        let replies = vec![
+            mock_chat_reply(
+                "",
+                Some(serde_json::json!([{
+                    "id": "call_sched_list",
+                    "type": "function",
+                    "function": {
+                        "name": "schedule",
+                        "arguments": serde_json::json!({ "Action": "list" }).to_string()
+                    }
+                }])),
+            ),
+            mock_chat_reply("Here are your existing schedules.", None),
+        ];
+        let (engine, _captured, server) = setup_engine_with_mock_provider(&tmp, replies).await;
+
+        let task = engine
+            .start_agent_task(StartAgentTaskRequest {
+                conversation_id: None,
+                prompt: "/schedule remind me daily".to_string(),
+                system_prompt: None,
+                provider_id: Some("mock".to_string()),
+                model: Some("mock-model".to_string()),
+                workspace_path: Some(tmp.path().to_string_lossy().to_string()),
+                project_id: None,
+                worktree_mode: None,
+                images: vec![],
+                referenced_conversations: vec![],
+            })
+            .await
+            .unwrap();
+        let done = wait_for_task_done(&engine, &task.id).await;
+        assert_eq!(done.status, AgentTaskStatus::Completed, "error={:?}", done.error);
+        server.await.unwrap();
+
+        let result = done.result.unwrap_or_default();
+        assert!(result.contains("did not call the schedule tool"), "result={result}");
+    }
+}
+
+#[tokio::test]
+async fn slash_learn_gates_boundary_and_nudges_without_write() {
+    let _lock = TEST_ENV_LOCK.lock().await;
+
+    // Case A: out-of-boundary write denied AND nudge appended.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&tmp).await;
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let outside = tmp.path().join("outside-rule.md");
+
+        let replies = vec![
+            mock_chat_reply(
+                "",
+                Some(serde_json::json!([{
+                    "id": "call_learn_deny",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": serde_json::json!({
+                            "Path": outside.to_string_lossy(),
+                            "Content": "always use TS\n"
+                        }).to_string()
+                    }
+                }])),
+            ),
+            mock_chat_reply("Attempted to save rule.", None),
+        ];
+        let (engine, captured, server) = setup_engine_with_mock_provider(&tmp, replies).await;
+
+        let task = engine
+            .start_agent_task(StartAgentTaskRequest {
+                conversation_id: None,
+                prompt: "/learn always use TS".to_string(),
+                system_prompt: None,
+                provider_id: Some("mock".to_string()),
+                model: Some("mock-model".to_string()),
+                workspace_path: Some(ws.to_string_lossy().to_string()),
+                project_id: None,
+                worktree_mode: None,
+                images: vec![],
+                referenced_conversations: vec![],
+            })
+            .await
+            .unwrap();
+        let done = wait_for_task_done(&engine, &task.id).await;
+        assert_eq!(done.status, AgentTaskStatus::Completed, "error={:?}", done.error);
+        server.await.unwrap();
+
+        assert!(!outside.exists(), "out-of-boundary write must be denied");
+        let reqs = captured.lock().await;
+        assert!(system_prompt_from_request(&reqs[0]).contains("MUST use write_file"));
+        let tool_msg = reqs[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .unwrap();
+        assert!(
+            tool_msg["content"]
+                .as_str()
+                .unwrap()
+                .contains("outside project/workspace boundary denied"),
+            "tool output={tool_msg}"
+        );
+        let result = done.result.unwrap_or_default();
+        assert!(result.contains("no gated file write"), "result={result}");
+    }
+
+    // Case B: in-workspace write_file succeeds with no nudge.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&tmp).await;
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let rule_path = ws.join(".agents").join("rules").join("ts.md");
+
+        let replies = vec![
+            mock_chat_reply(
+                "",
+                Some(serde_json::json!([{
+                    "id": "call_learn_ok",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": serde_json::json!({
+                            "Path": rule_path.to_string_lossy(),
+                            "Content": "always use TS\n"
+                        }).to_string()
+                    }
+                }])),
+            ),
+            mock_chat_reply("Saved TypeScript rule.", None),
+        ];
+        let (engine, _captured, server) = setup_engine_with_mock_provider(&tmp, replies).await;
+
+        let task = engine
+            .start_agent_task(StartAgentTaskRequest {
+                conversation_id: None,
+                prompt: "/learn always use TS".to_string(),
+                system_prompt: None,
+                provider_id: Some("mock".to_string()),
+                model: Some("mock-model".to_string()),
+                workspace_path: Some(ws.to_string_lossy().to_string()),
+                project_id: None,
+                worktree_mode: None,
+                images: vec![],
+                referenced_conversations: vec![],
+            })
+            .await
+            .unwrap();
+        let done = wait_for_task_done(&engine, &task.id).await;
+        assert_eq!(done.status, AgentTaskStatus::Completed, "error={:?}", done.error);
+        server.await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&rule_path).unwrap(), "always use TS\n");
+        let result = done.result.unwrap_or_default();
+        assert!(!result.contains("no gated file write"), "result={result}");
+    }
+}
+
+#[tokio::test]
+async fn slash_grill_me_goal_and_boost_wire_prompts_and_inventory() {
+    let _lock = TEST_ENV_LOCK.lock().await;
+    for (prompt, expected_sys_substr, expected_tool) in [
+        ("/grill-me", "Interactive Design Interview (/grill-me)", Some("ask_question")),
+        ("/goal ship dark mode", "Autonomous Goal Mode (/goal", None),
+        ("/boost harden edge cases", "Boost Mode (/boost", None),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&tmp).await;
+        let (engine, captured, server) =
+            setup_engine_with_mock_provider(&tmp, vec![mock_chat_reply("done", None)]).await;
+
+        let task = engine
+            .start_agent_task(StartAgentTaskRequest {
+                conversation_id: None,
+                prompt: prompt.to_string(),
+                system_prompt: None,
+                provider_id: Some("mock".to_string()),
+                model: Some("mock-model".to_string()),
+                workspace_path: Some(tmp.path().to_string_lossy().to_string()),
+                project_id: None,
+                worktree_mode: None,
+                images: vec![],
+                referenced_conversations: vec![],
+            })
+            .await
+            .unwrap();
+        let done = wait_for_task_done(&engine, &task.id).await;
+        assert_eq!(done.status, AgentTaskStatus::Completed, "error={:?}", done.error);
+        server.await.unwrap();
+
+        let reqs = captured.lock().await;
+        let sys = system_prompt_from_request(&reqs[0]);
+        assert!(sys.contains(expected_sys_substr), "{prompt}: missing {expected_sys_substr}");
+        if let Some(tool) = expected_tool {
+            let tools = tool_names_from_request(&reqs[0]);
+            assert!(tools.contains(&tool.to_string()), "{prompt}: missing {tool} in {tools:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn slash_compact_preserves_compact_and_stop_routing() {
+    let _lock = TEST_ENV_LOCK.lock().await;
+    for prompt in ["/compact", "/COMPACT"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&tmp).await;
+        let (engine, captured, _server) = setup_engine_with_mock_provider(&tmp, vec![]).await;
+
+        let task = engine
+            .start_agent_task(StartAgentTaskRequest {
+                conversation_id: None,
+                prompt: prompt.to_string(),
+                system_prompt: None,
+                provider_id: Some("mock".to_string()),
+                model: Some("mock-model".to_string()),
+                workspace_path: None,
+                project_id: None,
+                worktree_mode: None,
+                images: vec![],
+                referenced_conversations: vec![],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            task.slash_command.as_ref().map(|c| c.kind),
+            Some(SlashCommandKind::Compact),
+            "prompt={prompt}"
+        );
+        let done = wait_for_task_done(&engine, &task.id).await;
+        assert_eq!(done.status, AgentTaskStatus::Completed, "prompt={prompt}");
+        assert_eq!(done.result.as_deref(), Some("Conversation compacted."), "prompt={prompt}");
+        assert!(captured.lock().await.is_empty(), "prompt={prompt} should not call LLM");
+    }
+
+    // Uppercase /Compact with follow-up compacts and continues with the follow-up text.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_home_restore, _home) = isolate_home(&tmp).await;
+        let (engine, captured, server) =
+            setup_engine_with_mock_provider(&tmp, vec![mock_chat_reply("continued", None)]).await;
+
+        let task = engine
+            .start_agent_task(StartAgentTaskRequest {
+                conversation_id: None,
+                prompt: "/Compact continue work".to_string(),
+                system_prompt: None,
+                provider_id: Some("mock".to_string()),
+                model: Some("mock-model".to_string()),
+                workspace_path: None,
+                project_id: None,
+                worktree_mode: None,
+                images: vec![],
+                referenced_conversations: vec![],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            task.slash_command.as_ref().map(|c| c.kind),
+            Some(SlashCommandKind::Compact)
+        );
+        let done = wait_for_task_done(&engine, &task.id).await;
+        assert_eq!(done.status, AgentTaskStatus::Completed, "error={:?}", done.error);
+        server.await.unwrap();
+
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 1);
+        let user_msg = reqs[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "user")
+            .unwrap();
+        assert_eq!(user_msg["content"].as_str(), Some("continue work"));
+    }
 }

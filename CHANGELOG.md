@@ -5,6 +5,21 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.36] - 2026-12-23
+
+### Summary
+
+This release adds nine new slash commands for structured workflows (plan, learn, teamwork, grill-me, schedule, swarm, browser, goal, boost), fixes the subagent sidebar badge not updating when subagents spawn, and strengthens the plan review gate.
+
+### Added
+
+- **Slash commands:** `/plan` (implementation planning with review gate), `/learn` (knowledge capture with boundary checks), `/teamwork` (multi-agent orchestration), `/grill-me` (Socratic questioning mode), `/schedule` (task scheduling with nudges), `/swarm` (alias for teamwork), `/browser` (browser subagent mode), `/goal` (goal-driven execution), `/boost` (configuration hardening).
+- **Plan review gate:** When `/plan` is invoked, `plan.md` writes now require explicit user approval before code edits proceed. The Proceed widget fires without model cooperation.
+
+### Fixed
+
+- **Subagent sidebar badge:** The sidebar `Subagents (N)` count now updates immediately when a subagent spawns and again when it completes, so `/teamwork` shows (2) while subagents are running instead of staying at (0).
+
 ## [0.1.35] - 2026-12-23
 
 ### Summary

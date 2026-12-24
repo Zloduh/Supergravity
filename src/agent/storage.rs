@@ -6,7 +6,7 @@ use anyhow::Result;
 use ring::aead::{LessSafeKey, Nonce, AES_256_GCM};
 use zeroize::Zeroizing;
 
-use super::{AgentEngineInner, Conversation, ConversationMessage};
+use super::{is_plan_md_path, AgentEngineInner, Conversation, ConversationMessage};
 
 impl AgentEngineInner {
     pub(super) fn home_dir() -> PathBuf {
@@ -244,7 +244,7 @@ impl AgentEngineInner {
         content: &str,
     ) {
         let is_plan_or_artifact = has_artifact_meta
-            || path.ends_with("/plan.md")
+            || is_plan_md_path(path)
             || path.ends_with("/task.md")
             || path.ends_with("/walkthrough.md");
         if is_plan_or_artifact {

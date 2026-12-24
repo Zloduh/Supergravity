@@ -869,10 +869,11 @@ impl AgentEngineInner {
         enable_write: bool,
         enable_mcp: bool,
         conversation: &Conversation,
+        slash_command: Option<&SlashCommand>,
     ) -> (Vec<ToolDefinition>, usize, usize) {
         let mut tools = self.build_tool_definitions(enable_write, false).await;
         let has_terminal = self.conversation_has_terminal(&conversation.id).await;
-        let packs = resolve_builtin_packs(conversation, has_terminal);
+        let packs = resolve_builtin_packs_for_slash(conversation, has_terminal, slash_command);
         Self::filter_builtin_tools_for_packs(&mut tools, packs);
         if !enable_mcp {
             return (tools, 0, 0);

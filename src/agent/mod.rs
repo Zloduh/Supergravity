@@ -31,6 +31,7 @@ pub mod html_convert;
 mod compaction;
 mod loop_guard;
 mod policy;
+mod slash;
 mod storage;
 mod tool_defs;
 mod tools;
@@ -38,6 +39,8 @@ pub(crate) mod web;
 
 use loop_guard::LoopDetector;
 use policy::*;
+pub use slash::{parse_slash_command, SlashCommand, SlashCommandKind};
+use slash::{is_forced_plan_review_write, is_plan_md_path};
 use web::*;
 
 const EMPTY_RESPONSE_RETRY_LIMIT: u32 = 2;
@@ -187,6 +190,24 @@ fn resolve_builtin_packs(conv: &Conversation, has_terminal: bool) -> BuiltinTool
         terminal: has_terminal || used_terminal_tool || terminal_trigger,
         orchestration: !conv.subagents.is_empty() || used_orch_tool || orch_trigger,
     }
+}
+
+fn resolve_builtin_packs_for_slash(
+    conv: &Conversation,
+    has_terminal: bool,
+    slash_command: Option<&SlashCommand>,
+) -> BuiltinToolPacks {
+    let mut packs = resolve_builtin_packs(conv, has_terminal);
+    if slash_command.is_some_and(|cmd| cmd.kind.forces_orchestration_pack()) {
+        packs.orchestration = true;
+    }
+    packs
+}
+
+fn is_gated_file_write_success(result: &str) -> bool {
+    result.starts_with("Wrote ")
+        || result.starts_with("Appended to ")
+        || result.starts_with("Edited ")
 }
 
 fn is_terminal_observation_tool(name: &str) -> bool {
@@ -554,6 +575,8 @@ pub struct AgentTask {
     pub id: String,
     pub conversation_id: String,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slash_command: Option<SlashCommand>,
     pub status: AgentTaskStatus,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -1127,10 +1150,12 @@ impl AgentEngine {
             conv_id
         };
 
+        let slash_command = parse_slash_command(&request.prompt);
         let task = AgentTask {
             id: Uuid::new_v4().to_string(),
             conversation_id: conversation_id.clone(),
             prompt: request.prompt.clone(),
+            slash_command,
             status: AgentTaskStatus::Pending,
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -2955,7 +2980,17 @@ impl AgentEngineInner {
         )
     }
 
+    #[cfg(test)]
     async fn build_system_prompt(&self, conv: &Conversation, extra: Option<&str>) -> String {
+        self.build_system_prompt_with_slash(conv, extra, None).await
+    }
+
+    async fn build_system_prompt_with_slash(
+        &self,
+        conv: &Conversation,
+        extra: Option<&str>,
+        slash_command: Option<&SlashCommand>,
+    ) -> String {
         let query = latest_user_query(conv);
         let terminals = self.terminal_manager.list_terminals().await;
         let has_terminal = terminals.iter().any(|t| {
@@ -2971,7 +3006,7 @@ impl AgentEngineInner {
             Some(shell) => shell,
             None => self.terminal_manager.resolve_default_shell().await,
         };
-        let packs = resolve_builtin_packs(conv, has_terminal);
+        let packs = resolve_builtin_packs_for_slash(conv, has_terminal, slash_command);
         let extra_hints: Vec<&str> = if packs.terminal {
             vec!["terminal tui"]
         } else {
@@ -3112,6 +3147,27 @@ impl AgentEngineInner {
             .filter(|s| !s.trim().is_empty())
         {
             prompt.push_str(&Self::format_compacted_summary_block(summary));
+        }
+
+        if let Some(cmd) = slash_command {
+            if let Some(instruction) = cmd.kind.mode_instruction() {
+                prompt.push_str(&format!(
+                    "\n\n<slash_mode command=\"/{}\">\n{}\n",
+                    cmd.name, instruction
+                ));
+                if cmd.kind == SlashCommandKind::Browser {
+                    if let Some(browser_def) = self.subagent_defs.read().await.get("browser").cloned() {
+                        prompt.push_str(&format!(
+                            "Registered subagent '{}' (enable_write_tools={}, enable_mcp_tools={}): {}\n",
+                            browser_def.name,
+                            browser_def.enable_write_tools,
+                            browser_def.enable_mcp_tools,
+                            browser_def.description
+                        ));
+                    }
+                }
+                prompt.push_str("</slash_mode>");
+            }
         }
 
         // Place user-configured instructions last (highest attention weight right before
@@ -3679,6 +3735,14 @@ impl AgentEngineInner {
         out
     }
 
+    async fn task_slash_command(&self, task_id: &str) -> Option<SlashCommand> {
+        self.tasks
+            .read()
+            .await
+            .get(task_id)
+            .and_then(|t| t.slash_command.clone())
+    }
+
     async fn run_agent_loop(
         &self,
         task_id: String,
@@ -3755,13 +3819,39 @@ impl AgentEngineInner {
             self.emit_conversation(&conversation).await;
         }
 
+        let slash_command = self.task_slash_command(&task_id).await;
+        let slash_kind = slash_command.as_ref().map(|c| c.kind);
+        let initial_scheduled_ids: HashSet<String> = if slash_kind == Some(SlashCommandKind::Schedule) {
+            self.config
+                .get()
+                .await
+                .workspace
+                .scheduled_tasks
+                .into_iter()
+                .filter(|t| t.conversation_id.as_deref() == Some(conversation_id.as_str()))
+                .map(|t| t.id)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let mut gated_file_write_succeeded = false;
+
         let agent_config = self.config.get_agent_config().await;
         let llm_config = self.config.get_llm_config().await;
         let (mut tool_defs, mut attached_mcp, mut total_mcp) = self
-            .build_tool_definitions_for_request(enable_write, enable_mcp, &conversation)
+            .build_tool_definitions_for_request(
+                enable_write,
+                enable_mcp,
+                &conversation,
+                slash_command.as_ref(),
+            )
             .await;
         let mut sys_prompt = self
-            .build_system_prompt(&conversation, system_prompt_extra.as_deref())
+            .build_system_prompt_with_slash(
+                &conversation,
+                system_prompt_extra.as_deref(),
+                slash_command.as_ref(),
+            )
             .await;
         self.append_mcp_availability_prompt(&mut sys_prompt, enable_mcp, attached_mcp, total_mcp)
             .await;
@@ -3803,13 +3893,22 @@ impl AgentEngineInner {
                 )
                 .await;
             let (refreshed_tools, refreshed_attached, refreshed_total) = self
-                .build_tool_definitions_for_request(enable_write, enable_mcp, &conversation)
+                .build_tool_definitions_for_request(
+                    enable_write,
+                    enable_mcp,
+                    &conversation,
+                    slash_command.as_ref(),
+                )
                 .await;
             tool_defs = refreshed_tools;
             attached_mcp = refreshed_attached;
             total_mcp = refreshed_total;
             sys_prompt = self
-                .build_system_prompt(&conversation, system_prompt_extra.as_deref())
+                .build_system_prompt_with_slash(
+                    &conversation,
+                    system_prompt_extra.as_deref(),
+                    slash_command.as_ref(),
+                )
                 .await;
             self.append_mcp_availability_prompt(&mut sys_prompt, enable_mcp, attached_mcp, total_mcp)
                 .await;
@@ -3842,13 +3941,22 @@ impl AgentEngineInner {
 
                 // Re-match skills and MCP tools against the follow-up prompt.
                 let (refreshed_tools, refreshed_attached, refreshed_total) = self
-                    .build_tool_definitions_for_request(enable_write, enable_mcp, &conversation)
+                    .build_tool_definitions_for_request(
+                        enable_write,
+                        enable_mcp,
+                        &conversation,
+                        slash_command.as_ref(),
+                    )
                     .await;
                 tool_defs = refreshed_tools;
                 attached_mcp = refreshed_attached;
                 total_mcp = refreshed_total;
                 sys_prompt = self
-                    .build_system_prompt(&conversation, system_prompt_extra.as_deref())
+                    .build_system_prompt_with_slash(
+                        &conversation,
+                        system_prompt_extra.as_deref(),
+                        slash_command.as_ref(),
+                    )
                     .await;
                 self.append_mcp_availability_prompt(
                     &mut sys_prompt,
@@ -3926,13 +4034,22 @@ impl AgentEngineInner {
                 .await
             {
                 let (refreshed_tools, refreshed_attached, refreshed_total) = self
-                    .build_tool_definitions_for_request(enable_write, enable_mcp, &conversation)
+                    .build_tool_definitions_for_request(
+                        enable_write,
+                        enable_mcp,
+                        &conversation,
+                        slash_command.as_ref(),
+                    )
                     .await;
                 tool_defs = refreshed_tools;
                 attached_mcp = refreshed_attached;
                 total_mcp = refreshed_total;
                 sys_prompt = self
-                    .build_system_prompt(&conversation, system_prompt_extra.as_deref())
+                    .build_system_prompt_with_slash(
+                        &conversation,
+                        system_prompt_extra.as_deref(),
+                        slash_command.as_ref(),
+                    )
                     .await;
                 self.append_mcp_availability_prompt(
                     &mut sys_prompt,
@@ -4054,7 +4171,11 @@ impl AgentEngineInner {
                 // Refresh system prompt so the updated read-only checkpoint summary is
                 // immediately visible on this iteration and counted in telemetry.
                 sys_prompt = self
-                    .build_system_prompt(&conversation, system_prompt_extra.as_deref())
+                    .build_system_prompt_with_slash(
+                        &conversation,
+                        system_prompt_extra.as_deref(),
+                        slash_command.as_ref(),
+                    )
                     .await;
                 self.append_mcp_availability_prompt(
                     &mut sys_prompt,
@@ -4526,13 +4647,22 @@ impl AgentEngineInner {
                     .await
                 {
                     let (refreshed_tools, refreshed_attached, refreshed_total) = self
-                        .build_tool_definitions_for_request(enable_write, enable_mcp, &conversation)
+                        .build_tool_definitions_for_request(
+                            enable_write,
+                            enable_mcp,
+                            &conversation,
+                            slash_command.as_ref(),
+                        )
                         .await;
                     tool_defs = refreshed_tools;
                     attached_mcp = refreshed_attached;
                     total_mcp = refreshed_total;
                     sys_prompt = self
-                        .build_system_prompt(&conversation, system_prompt_extra.as_deref())
+                        .build_system_prompt_with_slash(
+                            &conversation,
+                            system_prompt_extra.as_deref(),
+                            slash_command.as_ref(),
+                        )
                         .await;
                     self.append_mcp_availability_prompt(
                         &mut sys_prompt,
@@ -4619,6 +4749,48 @@ impl AgentEngineInner {
                             continue;
                         }
                     }
+                }
+
+                let mut completion_nudges: Vec<&str> = Vec::new();
+                if slash_kind == Some(SlashCommandKind::Schedule) {
+                    let created_in_turn = self
+                        .config
+                        .get()
+                        .await
+                        .workspace
+                        .scheduled_tasks
+                        .iter()
+                        .any(|t| {
+                            t.conversation_id.as_deref() == Some(conversation_id.as_str())
+                                && !initial_scheduled_ids.contains(&t.id)
+                        });
+                    if !created_in_turn {
+                        completion_nudges.push(
+                            "[System Note: /schedule mode completed, but you did not call the schedule tool to create a scheduled task in this conversation. To register it, specify a cron expression or duration and confirm the approval prompt.]",
+                        );
+                    }
+                }
+                if slash_kind == Some(SlashCommandKind::Learn) && !gated_file_write_succeeded {
+                    completion_nudges.push(
+                        "[System Note: /learn mode completed, but no gated file write (write_file/edit_file) succeeded in this task. To persist a rule or skill within file-boundary policy, write it using write_file to .agents/rules/ or a SKILL.md path.]",
+                    );
+                }
+                if !completion_nudges.is_empty() {
+                    let suffix = completion_nudges.join("\n\n");
+                    if !full_content.is_empty() {
+                        full_content.push_str("\n\n");
+                    }
+                    full_content.push_str(&suffix);
+                    if let Some(m) = conversation.messages.iter_mut().find(|m| m.id == assistant_msg_id) {
+                        m.content = full_content.clone();
+                    }
+                    conversation.updated_at = Utc::now();
+                    self.conversations
+                        .write()
+                        .await
+                        .insert(conversation_id.clone(), conversation.clone());
+                    let _ = self.persist_conversation(&conversation).await;
+                    self.emit_conversation(&conversation).await;
                 }
 
                 self.run_session_end_hooks(&conversation_id, conversation.workspace_path.as_deref())
@@ -4728,12 +4900,17 @@ impl AgentEngineInner {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
-                        let is_interactive_write = tc.function.name == "write_file"
+                        let is_interactive_write = (tc.function.name == "write_file"
                             && args
                                 .get("ArtifactMetadata")
                                 .and_then(|m| m.get("RequestFeedback"))
                                 .and_then(|v| v.as_bool())
-                                == Some(true);
+                                == Some(true))
+                            || is_forced_plan_review_write(
+                                slash_command.as_ref(),
+                                &tc.function.name,
+                                &args,
+                            );
                         // Subagent tool flags gate dispatch here, not just the
                         // tool list: a model can still request a tool by name.
                         let tool_fut = async {
@@ -4820,6 +4997,9 @@ impl AgentEngineInner {
                         }
 
                         if tc.function.name == "write_file" || tc.function.name == "edit_file" {
+                            if is_gated_file_write_success(&out) {
+                                gated_file_write_succeeded = true;
+                            }
                             if target_path.ends_with("plan.md") || target_path.ends_with("task.md")
                             {
                                 edits_since_plan_update = 0;
@@ -4871,13 +5051,22 @@ impl AgentEngineInner {
             }
             if refresh_dynamic_surface {
                 let (refreshed_tools, refreshed_attached, refreshed_total) = self
-                    .build_tool_definitions_for_request(enable_write, enable_mcp, &conversation)
+                    .build_tool_definitions_for_request(
+                        enable_write,
+                        enable_mcp,
+                        &conversation,
+                        slash_command.as_ref(),
+                    )
                     .await;
                 tool_defs = refreshed_tools;
                 attached_mcp = refreshed_attached;
                 total_mcp = refreshed_total;
                 sys_prompt = self
-                    .build_system_prompt(&conversation, system_prompt_extra.as_deref())
+                    .build_system_prompt_with_slash(
+                        &conversation,
+                        system_prompt_extra.as_deref(),
+                        slash_command.as_ref(),
+                    )
                     .await;
                 self.append_mcp_availability_prompt(
                     &mut sys_prompt,
@@ -5081,6 +5270,9 @@ impl AgentEngineInner {
                 status: "running".to_string(),
             },
         );
+        // Immediately sync the parent conversation so the UI sidebar badge updates
+        // before the subagent starts running.
+        self.sync_conversation_telemetry(parent_conversation_id).await;
 
         let task_id = Uuid::new_v4().to_string();
         let child_token = self.task_cancel_token(parent_task_id).await.child_token();
@@ -5092,6 +5284,7 @@ impl AgentEngineInner {
             id: task_id.clone(),
             conversation_id: conv_id.clone(),
             prompt: prompt.to_string(),
+            slash_command: None,
             status: AgentTaskStatus::Pending,
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -5122,6 +5315,8 @@ impl AgentEngineInner {
         }
         // Prune completed subagents so the map does not grow unboundedly.
         self.subagents.write().await.retain(|_, v| v.status != "completed");
+        // Sync parent conversation so the badge count updates.
+        self.sync_conversation_telemetry(parent_conversation_id).await;
 
         match res {
             Ok(text) => format!("Subagent {} ({}) result:\n{}", conv_id, role, text),
@@ -5148,6 +5343,7 @@ impl AgentEngineInner {
             id: task_id.clone(),
             conversation_id: conversation_id.to_string(),
             prompt: message.to_string(),
+            slash_command: None,
             status: AgentTaskStatus::Pending,
             created_at: Utc::now(),
             updated_at: Utc::now(),

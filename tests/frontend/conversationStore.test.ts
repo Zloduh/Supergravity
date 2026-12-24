@@ -867,4 +867,92 @@ describe('conversationStore', () => {
       []
     );
   });
+
+  it('clears stream buffer on finalized mid-turn conversation update but preserves partial mid-stream updates', async () => {
+    const conv = {
+      id: 'conv-mid',
+      title: 'Mid-turn',
+      messages: [],
+      created_at: '2026-12-24T08:17:00Z',
+      updated_at: '2026-12-24T08:17:00Z',
+    };
+    useConversationStore.setState({
+      conversations: [conv],
+      activeConversationId: conv.id,
+      activeConversation: conv,
+      isStreaming: true,
+    });
+
+    const cleanup = await useConversationStore.getState().initListeners();
+
+    // Stream Round 4 prose
+    env.emitEvent('agent-stream-delta', {
+      conversation_id: conv.id,
+      message_id: 'msg-r4',
+      content_delta: 'This is very rich.',
+      reasoning_delta: 'Checking files.',
+    });
+    await delay(75);
+    assert.equal(useConversationStore.getState().streamingContent, 'This is very rich.');
+    assert.equal(useConversationStore.getState().streamingMessageId, 'msg-r4');
+
+    // Mid-stream steering emits partial assistant message (no tool_calls) + user steering message:
+    // stream buffer MUST be preserved so live tokens continue flowing.
+    env.emitEvent('agent-conversation-update', {
+      ...conv,
+      messages: [
+        {
+          id: 'msg-r4',
+          role: 'assistant',
+          content: 'This is very',
+          created_at: '2026-12-24T08:21:00Z',
+        },
+        {
+          id: 'msg-steer',
+          role: 'user',
+          content: 'Also check configs',
+          created_at: '2026-12-24T08:21:01Z',
+        },
+      ],
+    });
+    assert.equal(useConversationStore.getState().streamingContent, 'This is very rich.');
+    assert.equal(useConversationStore.getState().streamingReasoning, 'Checking files.');
+    assert.equal(useConversationStore.getState().streamingMessageId, 'msg-r4');
+
+    // Finalized Round 4 emits assistant message with tool_calls (and optional tool result):
+    // stream buffer MUST clear atomically with activeConversation update.
+    env.emitEvent('agent-conversation-update', {
+      ...conv,
+      messages: [
+        {
+          id: 'msg-r4',
+          role: 'assistant',
+          content: 'This is very rich.',
+          created_at: '2026-12-24T08:21:00Z',
+          tool_calls: [
+            {
+              id: 'tc-4',
+              type: 'function',
+              function: { name: 'read_file', arguments: '{"Path":"/tmp/progress.md"}' },
+            },
+          ],
+        },
+        {
+          id: 'msg-tool-4',
+          role: 'tool',
+          content: 'ok',
+          created_at: '2026-12-24T08:21:00Z',
+          tool_call_id: 'tc-4',
+          tool_name: 'read_file',
+        },
+      ],
+    });
+    const afterFinalized = useConversationStore.getState();
+    assert.equal(afterFinalized.streamingContent, '');
+    assert.equal(afterFinalized.streamingReasoning, '');
+    assert.equal(afterFinalized.streamingMessageId, null);
+    assert.equal(afterFinalized.activeConversation?.messages.length, 2);
+
+    cleanup();
+  });
 });

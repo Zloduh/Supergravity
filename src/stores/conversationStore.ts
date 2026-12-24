@@ -267,9 +267,30 @@ export const useConversationStore = create<ConversationState>((set, get) => {
         }
         set((state) => {
           const isActive = state.activeConversationId === conv.id;
+          let clearStream = false;
+          if (isActive && state.streamingMessageId) {
+            const persistedIdx = conv.messages.findIndex(
+              (m) => m.id === state.streamingMessageId
+            );
+            if (persistedIdx !== -1) {
+              const persisted = conv.messages[persistedIdx];
+              const hasTools = Boolean(persisted.tool_calls?.length);
+              const hasLaterStep = conv.messages
+                .slice(persistedIdx + 1)
+                .some((m) => m.role === 'tool' || m.role === 'assistant');
+              clearStream = hasTools || hasLaterStep;
+            }
+          }
           return {
             conversations: upsertConversation(state.conversations, conv),
             activeConversation: isActive ? conv : state.activeConversation,
+            ...(clearStream
+              ? {
+                  streamingContent: '',
+                  streamingReasoning: '',
+                  streamingMessageId: null,
+                }
+              : {}),
           };
         });
       });

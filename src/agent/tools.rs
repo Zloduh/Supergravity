@@ -127,11 +127,16 @@ impl AgentEngineInner {
                             &final_content,
                         )
                         .await;
-                        let req_feedback = args
-                            .get("ArtifactMetadata")
-                            .and_then(|m| m.get("RequestFeedback"))
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
+                        let forced_plan_review = matches!(
+                            self.task_slash_command(task_id).await.map(|c| c.kind),
+                            Some(SlashCommandKind::Plan)
+                        ) && is_plan_md_path(path);
+                        let req_feedback = forced_plan_review
+                            || args
+                                .get("ArtifactMetadata")
+                                .and_then(|m| m.get("RequestFeedback"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
                         let summary = args
                             .get("ArtifactMetadata")
                             .and_then(|m| m.get("Summary"))
