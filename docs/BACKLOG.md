@@ -57,4 +57,4 @@ observation is not a universal claim.
 - **Decision:** Approved plan (user clicked Proceed on `plan-slash-command-wiring.md`, 2026-12-24). Handoff to Antigravity CLI (`agy`) in terminal `52eb81de` for implementation; Supergravity side monitors progress and verifies afterward.
 - **Done when:** Backend parser + per-mode enforcement merged with unit/integration tests for all 9 commands (`cargo test --lib agent`, `npm test`, `tsc --noEmit` green); frontend rewrite chain removed; verified by simple task smoke tests (`/plan add dark mode` shows Proceed widget, `/teamwork split this` spawns subagent, `/learn` write is boundary-gated).
 - **Target:** Next release cycle.
-- **Status:** IN PROGRESS — plan approved; implementation delegated to Antigravity CLI.
+- **Status:** DONE — shipped in v0.1.36 (`dc68dad`): backend `parse_slash_command` (`src/agent/slash.rs`) + per-mode enforcement, 8 integration tests (`cargo test --lib slash` 8/8), user smoke-tested all commands in the debug build 2026-12-24. Follow-up fix: subagent sidebar badge sync on spawn/completion.

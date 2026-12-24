@@ -4,9 +4,17 @@ This is the engineering queue for verified fixes and features that are waiting
 for a release. The versioned `CHANGELOG.md` and published GitHub Release are the
 permanent records after publication.
 
-All items through v0.1.34 have been released.
+All items through v0.1.35 have been released. Items from v0.1.36 are listed below pending re-publish verification.
 
 ## Waiting for release
+
+### v0.1.36 version-sync miss: `tauri.conf.json` left at 0.1.35 (release process failure + misdiagnosis)
+- **What:** The v0.1.36 release commit (`dc68dad`) bumped `Cargo.toml` and `package.json` but missed `tauri.conf.json` (version location #2 in `docs/RELEASING.md`), so the built macOS bundle and updater signature metadata carried 0.1.35 while `latest.json` announced 0.1.36. In-app update failed with "update bundle ... is not signed for version 0.1.36". The failure was initially misreported as an expected transient Tauri glitch instead of being traced to our incomplete version bump. Fix: `56408e4` bumps `tauri.conf.json` to 0.1.36; the `v0.1.36` tag was moved to that commit and the release re-published after verifying bundle metadata.
+- **Why:** RELEASING.md explicitly lists all three version locations and warns "Do not rely on updating only one manifest"; the checklist also requires verifying the bundle/app version before publishing. Both steps were skipped, and the observed updater error was misattributed instead of investigated.
+- **Environment:** macOS, self-hosted runner `macbook-local-2`, release run #45 on tag `v0.1.36` (2026-12-24). User hit the updater error on the installed 0.1.35 app; root cause confirmed by mounting the published DMG and reading `CFBundleShortVersionString` = 0.1.35 from the 0.1.36 tag build.
+- **Decision:** Re-tag `v0.1.36` at `56408e4`, delete the mis-versioned release assets, re-run the release workflow, and verify published bundle metadata before declaring done. Release checklist must be followed literally.
+- **Done when (released):** Re-published v0.1.36 assets carry version 0.1.36 (DMG `CFBundleShortVersionString`, `latest.json` version, signed updater artifacts), and in-app update from 0.1.35 to 0.1.36 succeeds.
+- **Test evidence:** Local rebuild from `56408e4` produced `Supergravity.app` with `CFBundleShortVersionString` = 0.1.36 (verified via `defaults read`), launched successfully 2026-12-24.
 
 ### Fix mid-turn duplicate assistant message, out-of-order live timestamps, and cumulative turn timer on completed tools
 - **What:** Frontend-only fix. `onAgentConversationUpdate` (`src/stores/conversationStore.ts`) clears `streamingContent`/`streamingReasoning`/`streamingMessageId` atomically with the conversation update once the streaming message is finalized (has `tool_calls` or a later tool/assistant step follows), while preserving the buffer on mid-stream partial updates. `showPreview` in `MainContent.tsx` is suppressed when `streamingMessageId` is already in `activeConversation.messages`, and a `visibleMessages` overlay keeps the live buffer ahead of a lagging persisted snapshot. Live activity groups now use `steps[steps.length - 1]?.created_at` instead of the turn-start `streamStartedAt`; the elapsed counter is scoped per step/phase (`stepKey` resets on new step or tool result). `AssistantActivityGroup` only labels the latest tool call as running when its result is not yet in `toolResultsMap`, falling back to `Thinking` after completion.
