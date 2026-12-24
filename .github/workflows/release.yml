@@ -90,6 +90,7 @@ jobs:
           echo "TAURI_SIGNING_PRIVATE_KEY=$key_path" >> "$GITHUB_ENV"
 
       - name: Clean stale build bundles
+        shell: bash
         run: rm -rf target/release/bundle
 
       - name: Build Tauri bundles
@@ -98,6 +99,7 @@ jobs:
 
       - name: Clean stale build bundles
         if: matrix.artifact_name == 'macos-aarch64'
+        shell: bash
         run: rm -rf target/release/bundle
 
       - name: Build macOS updater bundle
