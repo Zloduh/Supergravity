@@ -26,9 +26,9 @@ nested object. Required status applies to the object containing that field.
 | `read_terminal` | — | `TerminalId`, `Since`, `WaitMs`, `Match`, `MaxChars` | `always` |
 | `wait_for_terminal_change` | — | `TerminalId`, `TimeoutMs`, `IncludeScreen`, `MaxChars` | `always` |
 | `terminal_selection` | — | `TerminalId` | `always` |
-| `get_terminal_screen` | — | `TerminalId`, `MaxChars`, `SinceFingerprint`, `IncludeRowNumbers`, `TrimTrailingSpaces` | `always` |
+| `get_terminal_screen` | — | `TerminalId`, `MaxChars`, `SinceFingerprint`, `IncludeRowNumbers`, `TrimTrailingSpaces`, `RowStart`, `RowEnd`, `ColStart`, `ColEnd` | `always` |
 | `highlight_terminal_region` | `RowStart`, `RowEnd` | `TerminalId`, `ColStart`, `ColEnd`, `Label`, `DurationMs` | `always` |
-| `capture_terminal_image` | — | `TerminalId`, `IncludeRuler` | `always` |
+| `capture_terminal_image` | — | `TerminalId`, `IncludeRuler`, `RowStart`, `RowEnd`, `ColStart`, `ColEnd` | `always` |
 | `watch_terminal` | — | `TerminalId`, `WaitFor`, `Pattern`, `TimeoutMs`, `IncludeScreen`, `MaxChars` | `always` |
 | `identify_terminal_app` | — | `TerminalId`, `MaxChars` | `always` |
 | `detect_terminal_mode` | — | `TerminalId`, `MaxChars` | `always` |
@@ -48,7 +48,7 @@ nested object. Required status applies to the object containing that field.
 | `edit_file` | `Path`, `Edits[].Target`, `Edits[].Replacement` | `Target`, `Replacement`, `Edits` | `enable_write` |
 | `run_command` | `CommandLine`, `WaitMsBeforeAsync`, `toolSummary` | `IsDaemon` | `enable_write` |
 | `manage_task` | `Action` | `TaskId`, `Input` | `enable_write` |
-| `write_terminal` | — | `TerminalId`, `Data`, `Keys`, `ExpectBuffer`, `WaitForChangeMs`, `IncludeScreen`, `MaxChars`, `SinceFingerprint`, `IncludeRowNumbers` | `enable_write` |
+| `write_terminal` | `WaitUntil.Pattern` | `TerminalId`, `Data`, `Keys`, `ExpectBuffer`, `WaitUntil`, `WaitUntil.TimeoutMs`, `WaitUntil.RowStart`, `WaitUntil.RowEnd`, `WaitUntil.ColStart`, `WaitUntil.ColEnd`, `WaitForChangeMs`, `IncludeScreen`, `MaxChars`, `SinceFingerprint`, `IncludeRowNumbers`, `RowStart`, `RowEnd`, `ColStart`, `ColEnd` | `enable_write` |
 | `terminal_selection_writeback` | `Replacement`, `Mode` | `TerminalId` | `enable_write` |
 | `open_terminal` | — | `Command`, `Cwd`, `TerminalId` | `enable_write` |
 | `open_browser` | `Url` | `PageId`, `NewTab` | `enable_write` |

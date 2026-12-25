@@ -5,6 +5,37 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.37] - 2026-12-25
+
+### Summary
+
+This release fixes broken block-element rendering in the embedded macOS terminal (so TUI logos and progress bars like Claude Code and `agy` render cleanly) and upgrades agent terminal perception and control with region slicing, cell-level diffs, adaptive low-latency sync, and local screen-triggered keystrokes.
+
+### Added
+
+- **Region-scoped terminal snapshots and image captures:** `get_terminal_screen`, `write_terminal`, and `capture_terminal_image` now accept optional `RowStart`, `RowEnd`, `ColStart`, and `ColEnd` bounds (echoed back in `region` when cropped), preventing 16K truncation on wide bordered terminals.
+- **Cell-level sparse diffs and true update cadence:** `SinceFingerprint` diffs now return compact `changed_cells` runs (`row`, `col`, `text`, and non-default foreground colors), alongside `estimated_tick_ms` (measured from actual terminal redraws) and `changes_since_last_read`.
+- **Local screen-triggered terminal input (`WaitUntil`):** `write_terminal` now accepts an optional `WaitUntil` trigger (`Pattern`, `TimeoutMs`, and optional region bounds) evaluated locally against the live rendered screen at fast-sync cadence before injecting keys, aborting cleanly on `Watch` mode, human input, buffer change, cancellation, or `trigger_timeout` without sending stale keys.
+- **Adaptive fast-sync debounce:** Active `wait_for_terminal_change` and `write_terminal` waiters automatically tighten terminal screen-change reporting from `150ms/200ms` to `30ms/50ms`, returning to idle cadence as soon as the wait finishes.
+
+### Fixed
+
+- **Mangled TUI block glyphs on macOS:** Switched the embedded xterm.js viewport from the DOM renderer to `xterm-addon-canvas` (`customGlyphs: true`), bundled JetBrains Mono NL (`woff2`, 4 styles) at the front of the terminal font stack, and explicitly awaited `document.fonts.load` before opening xterm so block elements (`U+2580–259F`) and box drawing render solidly instead of as thin dashes or gaps.
+- **Terminal screenshot glyph parity:** `capture_terminal_image` now draws Unicode block elements (`U+2580–259F`) geometrically and uses the same bundled `"JetBrains Mono NL"` font stack so captured PNGs match the live terminal viewport.
+
+### Changed
+
+- **Tighter observation masking for wide terminals:** `capture_terminal_image` and `extract_terminal_regions` now participate in terminal observation masking, and superseded giant un-diffed full-viewport snapshots (`>= 6000` chars) are capped at the 2 most recent verbatim frames while keeping the 5-frame window for compact diffs and incremental reads.
+
+### Upgrade and compatibility notes
+
+- None. Existing configurations, conversations, and terminal tools continue to work unchanged; all new tool parameters are optional.
+
+### Known issues
+
+- Windows-only behavior remains unverified on a real Windows host: `pwsh` banner readiness, ConPTY pseudo-terminals, and `cmd /C` quoting normalization remain pending.
+- PDF preview via native embed remains unverified on Windows WebView2.
+
 ## [0.1.36] - 2026-12-23
 
 ### Summary

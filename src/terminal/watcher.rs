@@ -93,6 +93,7 @@ impl TerminalManager {
         };
 
         let wait_duration = std::time::Duration::from_millis(timeout_ms.min(10_000));
+        let _fast_sync_guard = self.enter_fast_sync(&terminal_id);
         let mut receiver = match self
             .screen_changes
             .read()
@@ -648,6 +649,8 @@ impl TerminalManager {
                             since_fingerprint: None,
                             include_row_numbers: false,
                             trim_trailing_spaces: true,
+                            region: super::TerminalRegionBounds::default(),
+                            skip_cache: false,
                         },
                     )
                     .await,

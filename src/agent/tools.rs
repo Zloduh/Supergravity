@@ -3,6 +3,26 @@
 use super::*;
 use crate::skills::HookOutcome;
 
+fn parse_terminal_region_bounds(
+    obj: &serde_json::Value,
+) -> Result<crate::terminal::TerminalRegionBounds, String> {
+    let parse_opt_u16 = |key: &str| -> Result<Option<u16>, String> {
+        match obj.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .map(|n| Some(n.min(u16::MAX as u64) as u16))
+                .ok_or_else(|| format!("Error: {key} must be a non-negative integer.")),
+        }
+    };
+    Ok(crate::terminal::TerminalRegionBounds {
+        row_start: parse_opt_u16("RowStart")?,
+        row_end: parse_opt_u16("RowEnd")?,
+        col_start: parse_opt_u16("ColStart")?,
+        col_end: parse_opt_u16("ColEnd")?,
+    })
+}
+
 impl AgentEngineInner {
     pub(super) async fn execute_tool(
         &self,
@@ -423,6 +443,36 @@ impl AgentEngineInner {
                     Some(serde_json::Value::Bool(value)) => *value,
                     Some(_) => return "Error: IncludeRowNumbers must be a boolean.".to_string(),
                 };
+                let region = match parse_terminal_region_bounds(&args) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                let wait_until = match args.get("WaitUntil") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(obj @ serde_json::Value::Object(_)) => {
+                        let pattern = match obj.get("Pattern").and_then(|v| v.as_str()) {
+                            Some(p) if !p.is_empty() => p.to_string(),
+                            _ => return "Error: WaitUntil.Pattern must be a non-empty string.".to_string(),
+                        };
+                        let timeout_ms = match obj.get("TimeoutMs") {
+                            None | Some(serde_json::Value::Null) => 5_000,
+                            Some(v) => match v.as_u64() {
+                                Some(ms) => ms.clamp(50, 10_000),
+                                None => return "Error: WaitUntil.TimeoutMs must be an integer.".to_string(),
+                            },
+                        };
+                        let trigger_region = match parse_terminal_region_bounds(obj) {
+                            Ok(v) => v,
+                            Err(e) => return e,
+                        };
+                        Some(crate::terminal::TerminalWaitUntil {
+                            pattern,
+                            timeout_ms,
+                            region: trigger_region,
+                        })
+                    }
+                    Some(_) => return "Error: WaitUntil must be an object.".to_string(),
+                };
                 // Co-pilot mode requires explicit user confirmation before writing.
                 // Pin the resolved terminal ID so focus changes during the prompt
                 // cannot redirect approved keystrokes into a different terminal.
@@ -507,11 +557,13 @@ impl AgentEngineInner {
                             data,
                             keys: keys.as_deref(),
                             expect_buffer,
+                            wait_until,
                             wait_for_change_ms,
                             include_screen,
                             max_chars,
                             since_fingerprint,
                             include_row_numbers,
+                            region,
                             cancel_token: Some(cancel_token),
                         },
                     )
@@ -1108,6 +1160,10 @@ impl AgentEngineInner {
                     Some(serde_json::Value::Bool(value)) => *value,
                     Some(_) => return "Error: TrimTrailingSpaces must be a boolean.".to_string(),
                 };
+                let region = match parse_terminal_region_bounds(&args) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
                 let mut result = self
                     .terminal_manager
                     .request_terminal_screen_with_options(
@@ -1118,6 +1174,8 @@ impl AgentEngineInner {
                             since_fingerprint,
                             include_row_numbers,
                             trim_trailing_spaces,
+                            region,
+                            skip_cache: false,
                         },
                     )
                     .await;
@@ -1196,9 +1254,18 @@ impl AgentEngineInner {
                     Some(serde_json::Value::Bool(value)) => *value,
                     Some(_) => return "Error: IncludeRuler must be a boolean.".to_string(),
                 };
+                let region = match parse_terminal_region_bounds(&args) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
                 let image = self
                     .terminal_manager
-                    .request_terminal_image(conversation_id, terminal_id, include_ruler)
+                    .request_terminal_image_with_region(
+                        conversation_id,
+                        terminal_id,
+                        include_ruler,
+                        region,
+                    )
                     .await;
                 if image.status != crate::terminal::TerminalScreenStatus::Available {
                     return serde_json::json!({

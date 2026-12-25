@@ -1551,3 +1551,155 @@ fn windows_piped_command_configures_create_no_window_flag() {
     );
     assert_eq!(configure_piped_command_for_os(&mut cmd, false), None);
 }
+
+#[tokio::test]
+async fn fast_sync_guard_refcounts_concurrent_waiters_and_cleans_up_on_drop() {
+    let (manager, _tmp) = test_manager().await;
+    assert_eq!(manager.active_fast_sync_waiters("term-fast"), 0);
+    {
+        let g1 = manager.enter_fast_sync("term-fast");
+        assert_eq!(manager.active_fast_sync_waiters("term-fast"), 1);
+        {
+            let g2 = manager.enter_fast_sync("term-fast");
+            assert_eq!(manager.active_fast_sync_waiters("term-fast"), 2);
+            drop(g2);
+        }
+        assert_eq!(manager.active_fast_sync_waiters("term-fast"), 1);
+        drop(g1);
+    }
+    assert_eq!(manager.active_fast_sync_waiters("term-fast"), 0);
+}
+
+#[tokio::test]
+async fn write_terminal_wait_until_returns_trigger_timeout_without_writing_keys() {
+    let (manager, _tmp) = test_manager().await;
+    let terminal = manager
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/bin/cat".to_string()),
+            args: Some(vec![]),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+    manager
+        .assign_terminal_to_conversation(&terminal.id, "conv-trigger")
+        .await
+        .unwrap();
+
+    // Without a frontend handle, probe returns Unavailable; WaitUntil must time
+    // out cleanly without sending any bytes and release fast-sync cleanly.
+    let result = manager
+        .write_terminal_with_options(
+            "conv-trigger",
+            Some(&terminal.id),
+            TerminalWriteOptions {
+                data: Some("should-not-write"),
+                wait_until: Some(TerminalWaitUntil {
+                    pattern: "READY".to_string(),
+                    timeout_ms: 80,
+                    region: TerminalRegionBounds {
+                        row_start: Some(0),
+                        row_end: Some(5),
+                        col_start: Some(0),
+                        col_end: Some(40),
+                    },
+                }),
+                ..TerminalWriteOptions::default()
+            },
+        )
+        .await;
+
+    assert_eq!(result.status, TerminalWriteStatus::TriggerTimeout);
+    assert_eq!(result.bytes_written, 0);
+    assert_eq!(result.trigger_matched, Some(false));
+    assert!(result.trigger_waited_ms.is_some());
+    assert_eq!(manager.active_fast_sync_waiters(&terminal.id), 0);
+
+    manager.kill_terminal(&terminal.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn write_terminal_wait_until_aborts_immediately_on_cancel() {
+    let (manager, _tmp) = test_manager().await;
+    let terminal = manager
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/bin/cat".to_string()),
+            args: Some(vec![]),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+    manager
+        .assign_terminal_to_conversation(&terminal.id, "conv-trigger-cancel")
+        .await
+        .unwrap();
+
+    let token = tokio_util::sync::CancellationToken::new();
+    let task = {
+        let manager = manager.clone();
+        let tid = terminal.id.clone();
+        let token = token.clone();
+        tokio::spawn(async move {
+            manager
+                .write_terminal_with_options(
+                    "conv-trigger-cancel",
+                    Some(&tid),
+                    TerminalWriteOptions {
+                        data: Some("never"),
+                        wait_until: Some(TerminalWaitUntil {
+                            pattern: "NEVER_APPEARS".to_string(),
+                            timeout_ms: 5_000,
+                            region: TerminalRegionBounds::default(),
+                        }),
+                        cancel_token: Some(token),
+                        ..TerminalWriteOptions::default()
+                    },
+                )
+                .await
+        })
+    };
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    token.cancel();
+
+    let res = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("WaitUntil should abort promptly on cancel")
+        .unwrap();
+    assert_eq!(res.status, TerminalWriteStatus::Cancelled);
+    assert_eq!(res.bytes_written, 0);
+    assert_eq!(res.trigger_matched, Some(false));
+    assert_eq!(manager.active_fast_sync_waiters(&terminal.id), 0);
+
+    manager.kill_terminal(&terminal.id).await.unwrap();
+}
+
+#[test]
+fn wait_until_pattern_matching_supports_regex_and_literal_fallback() {
+    let re = regex::Regex::new(r"[▶◀▲▼]|\[y/N\]").unwrap();
+    assert!(matches_wait_until_pattern("   ░█▶   ", r"[▶◀▲▼]|\[y/N\]", Some(&re)));
+    assert!(matches_wait_until_pattern("Proceed? [y/N]", r"[▶◀▲▼]|\[y/N\]", Some(&re)));
+    assert!(!matches_wait_until_pattern("   empty   ", r"[▶◀▲▼]|\[y/N\]", Some(&re)));
+
+    // Invalid regex falls back to literal substring matching without panicking.
+    let invalid_pattern = "[unclosed-bracket";
+    let compiled = regex::RegexBuilder::new(invalid_pattern)
+        .size_limit(256 * 1024)
+        .build()
+        .ok();
+    assert!(compiled.is_none());
+    assert!(matches_wait_until_pattern(
+        "prefix [unclosed-bracket suffix",
+        invalid_pattern,
+        compiled.as_ref()
+    ));
+    assert!(!matches_wait_until_pattern(
+        "no match here",
+        invalid_pattern,
+        compiled.as_ref()
+    ));
+}

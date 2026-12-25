@@ -10,7 +10,7 @@ use super::{
     unavailable_image, unavailable_screen, unavailable_selection,
     unavailable_terminal_state_with_resolution, PendingTerminalStateRequest,
     TerminalDraftWritebackMode, TerminalDraftWritebackPayload, TerminalDraftWritebackResult,
-    TerminalDraftWritebackStatus, TerminalImageSnapshot, TerminalManager,
+    TerminalDraftWritebackStatus, TerminalImageSnapshot, TerminalManager, TerminalRegionBounds,
     TerminalScreenChangeEvent, TerminalScreenOptions, TerminalScreenSnapshot,
     TerminalScreenStatus, TerminalSelectionSnapshot, TerminalStateRequestEvent,
     TerminalStateRequestType, TerminalStateResponse, TerminalTargetResolution,
@@ -56,6 +56,8 @@ impl TerminalManager {
                 options.include_row_numbers,
                 options.trim_trailing_spaces,
                 false,
+                options.region,
+                options.skip_cache,
             )
             .await
         {
@@ -80,6 +82,22 @@ impl TerminalManager {
         terminal_id: Option<&str>,
         include_ruler: bool,
     ) -> TerminalImageSnapshot {
+        self.request_terminal_image_with_region(
+            conversation_id,
+            terminal_id,
+            include_ruler,
+            TerminalRegionBounds::default(),
+        )
+        .await
+    }
+
+    pub async fn request_terminal_image_with_region(
+        &self,
+        conversation_id: &str,
+        terminal_id: Option<&str>,
+        include_ruler: bool,
+        region: TerminalRegionBounds,
+    ) -> TerminalImageSnapshot {
         match self
             .request_terminal_state_full(
                 conversation_id,
@@ -91,6 +109,8 @@ impl TerminalManager {
                 false,
                 false,
                 include_ruler,
+                region,
+                false,
             )
             .await
         {
@@ -279,6 +299,8 @@ impl TerminalManager {
             false,
             false,
             false,
+            TerminalRegionBounds::default(),
+            false,
         )
         .await
     }
@@ -295,6 +317,8 @@ impl TerminalManager {
         include_row_numbers: bool,
         trim_trailing_spaces: bool,
         include_ruler: bool,
+        region: TerminalRegionBounds,
+        skip_cache: bool,
     ) -> TerminalStateResponse {
         let target = self
             .resolve_terminal_target(conversation_id, terminal_id)
@@ -381,6 +405,11 @@ impl TerminalManager {
             include_row_numbers,
             trim_trailing_spaces,
             include_ruler,
+            row_start: region.row_start,
+            row_end: region.row_end,
+            col_start: region.col_start,
+            col_end: region.col_end,
+            skip_cache,
         };
         if let Err(error) = handle.emit("terminal-state-request", event) {
             self.pending_terminal_state_requests
@@ -518,6 +547,11 @@ impl TerminalManager {
                     let mut t = false;
                     h.text = truncate_chars(&h.text, 512, &mut t);
                     h.style = truncate_chars(&h.style, 16, &mut t);
+                }
+                snapshot.changed_cells.truncate(128);
+                for cell in &mut snapshot.changed_cells {
+                    let mut t = false;
+                    cell.text = truncate_chars(&cell.text, 256, &mut t);
                 }
             }
             TerminalStateResponse::Selection { selection } => {

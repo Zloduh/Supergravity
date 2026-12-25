@@ -3,6 +3,7 @@ import type { ChatCompletionChunk } from './llm';
 import type {
   TerminalAgentInputEvent,
   TerminalCoopModeEvent,
+  TerminalFastSyncEvent,
   TerminalHighlightEvent,
   TerminalStateRequestEvent,
   TerminalStatus,
@@ -68,6 +69,7 @@ export interface TauriEventMap {
   'terminal-agent-input': TerminalAgentInputEvent;
   'terminal-highlight': TerminalHighlightEvent;
   'terminal-watch-state': TerminalWatchStateEvent;
+  'terminal-fast-sync': TerminalFastSyncEvent;
   'fs-change': FsChangeEvent;
   'global-shortcut': GlobalShortcutPayload;
   'llm-stream-chunk': ChatCompletionChunk;

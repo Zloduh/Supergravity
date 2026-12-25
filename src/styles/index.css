@@ -2,6 +2,69 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Bundled terminal fonts (JetBrains Mono, OFL — see OFL-JetBrainsMono.txt).
+   Terminal UIs (Claude Code and friends) draw logos/spinners from block
+   elements U+2580–259F; without a bundled font the fallback chain can land
+   on a face missing those glyphs, rendering them as dashes/boxes.
+   The NL (no-ligature) faces come first in the terminal font stack so
+   ligature substitutions cannot corrupt terminal glyph runs. */
+@font-face {
+  font-family: 'JetBrains Mono NL';
+  font-style: normal;
+  font-weight: 400;
+  font-display: block;
+  src: url('./fonts/JetBrainsMonoNL-Regular.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'JetBrains Mono NL';
+  font-style: italic;
+  font-weight: 400;
+  font-display: block;
+  src: url('./fonts/JetBrainsMonoNL-Italic.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'JetBrains Mono NL';
+  font-style: normal;
+  font-weight: 700;
+  font-display: block;
+  src: url('./fonts/JetBrainsMonoNL-Bold.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'JetBrains Mono NL';
+  font-style: italic;
+  font-weight: 700;
+  font-display: block;
+  src: url('./fonts/JetBrainsMonoNL-BoldItalic.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 400;
+  font-display: block;
+  src: url('./fonts/JetBrainsMono-Regular.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: italic;
+  font-weight: 400;
+  font-display: block;
+  src: url('./fonts/JetBrainsMono-Italic.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 700;
+  font-display: block;
+  src: url('./fonts/JetBrainsMono-Bold.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: italic;
+  font-weight: 700;
+  font-display: block;
+  src: url('./fonts/JetBrainsMono-BoldItalic.woff2') format('woff2');
+}
+
 @layer base {
   :root {
     --ag-bg-primary: #0b0f17;

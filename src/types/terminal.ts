@@ -100,6 +100,11 @@ export interface TerminalStateRequestEvent {
   include_row_numbers?: boolean;
   trim_trailing_spaces?: boolean;
   include_ruler?: boolean;
+  row_start?: number | null;
+  row_end?: number | null;
+  col_start?: number | null;
+  col_end?: number | null;
+  skip_cache?: boolean;
 }
 
 export interface TerminalSelectionSnapshot {
@@ -142,6 +147,25 @@ export interface TerminalChangedRow {
   text: string;
 }
 
+export interface TerminalChangedCell {
+  row: number;
+  col: number;
+  text: string;
+  fg?: number | null;
+}
+
+export interface TerminalScreenRegion {
+  row_start: number;
+  row_end: number;
+  col_start: number;
+  col_end: number;
+}
+
+export interface TerminalFastSyncEvent {
+  terminal_id: string;
+  fast: boolean;
+}
+
 export interface TerminalHighlightedRow {
   row: number;
   text: string;
@@ -168,8 +192,12 @@ export interface TerminalScreenSnapshot {
   fingerprint?: string;
   diff_applied?: boolean;
   changed_rows?: TerminalChangedRow[];
+  changed_cells?: TerminalChangedCell[];
   highlighted_rows?: TerminalHighlightedRow[];
   elapsed_ms?: number | null;
+  estimated_tick_ms?: number | null;
+  changes_since_last_read?: number | null;
+  region?: TerminalScreenRegion | null;
   human_idle_ms?: number | null;
   shell_state?: TerminalShellState;
   truncated: boolean;

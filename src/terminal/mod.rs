@@ -144,6 +144,7 @@ pub struct TerminalReadResult {
 #[serde(rename_all = "snake_case")]
 pub enum TerminalWriteStatus {
     Written,
+    TriggerTimeout,
     BufferMismatch,
     ReadOnly,
     HumanTookControl,
@@ -153,16 +154,33 @@ pub enum TerminalWriteStatus {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TerminalRegionBounds {
+    pub row_start: Option<u16>,
+    pub row_end: Option<u16>,
+    pub col_start: Option<u16>,
+    pub col_end: Option<u16>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TerminalWaitUntil {
+    pub pattern: String,
+    pub timeout_ms: u64,
+    pub region: TerminalRegionBounds,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TerminalWriteOptions<'a> {
     pub data: Option<&'a str>,
     pub keys: Option<&'a [String]>,
     pub expect_buffer: Option<&'a str>,
+    pub wait_until: Option<TerminalWaitUntil>,
     pub wait_for_change_ms: Option<u64>,
     pub include_screen: bool,
     pub max_chars: usize,
     pub since_fingerprint: Option<&'a str>,
     pub include_row_numbers: bool,
+    pub region: TerminalRegionBounds,
     pub cancel_token: Option<tokio_util::sync::CancellationToken>,
 }
 
@@ -178,6 +196,10 @@ pub struct TerminalWriteResult {
     pub active_buffer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_idle_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_matched: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_waited_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_changed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,12 +223,31 @@ pub struct TerminalScreenOptions<'a> {
     pub since_fingerprint: Option<&'a str>,
     pub include_row_numbers: bool,
     pub trim_trailing_spaces: bool,
+    pub region: TerminalRegionBounds,
+    pub skip_cache: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TerminalChangedRow {
     pub row: u16,
     pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalChangedCell {
+    pub row: u16,
+    pub col: u16,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalScreenRegion {
+    pub row_start: u16,
+    pub row_end: u16,
+    pub col_start: u16,
+    pub col_end: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -343,6 +384,16 @@ pub struct TerminalStateRequestEvent {
     pub trim_trailing_spaces: bool,
     #[serde(default)]
     pub include_ruler: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_start: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_end: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col_start: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col_end: Option<u16>,
+    #[serde(default)]
+    pub skip_cache: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -428,9 +479,17 @@ pub struct TerminalScreenSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_rows: Vec<TerminalChangedRow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_cells: Vec<TerminalChangedCell>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub highlighted_rows: Vec<TerminalHighlightedRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_tick_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes_since_last_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<TerminalScreenRegion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_idle_ms: Option<u64>,
     #[serde(default)]
@@ -721,6 +780,17 @@ fn empty_read_result(
     }
 }
 
+fn matches_wait_until_pattern(
+    viewport_text: &str,
+    pattern: &str,
+    compiled_re: Option<&regex::Regex>,
+) -> bool {
+    match compiled_re {
+        Some(re) => re.is_match(viewport_text),
+        None => viewport_text.contains(pattern),
+    }
+}
+
 fn unavailable_screen(terminal_id: &str, reason: &str) -> TerminalScreenSnapshot {
     TerminalScreenSnapshot {
         status: TerminalScreenStatus::Unavailable,
@@ -742,8 +812,12 @@ fn unavailable_screen(terminal_id: &str, reason: &str) -> TerminalScreenSnapshot
         fingerprint: String::new(),
         diff_applied: false,
         changed_rows: Vec::new(),
+        changed_cells: Vec::new(),
         highlighted_rows: Vec::new(),
         elapsed_ms: None,
+        estimated_tick_ms: None,
+        changes_since_last_read: None,
+        region: None,
         human_idle_ms: None,
         shell_state: TerminalShellState::default(),
         truncated: false,
@@ -1021,7 +1095,49 @@ pub struct TerminalManager {
     closed_terminal_ids: Arc<RwLock<HashSet<String>>>,
     closed_terminal_order: Arc<Mutex<VecDeque<String>>>,
     pending_terminal_state_requests: Arc<Mutex<HashMap<String, PendingTerminalStateRequest>>>,
+    fast_sync_waiters: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
+}
+
+pub(super) struct FastSyncGuard {
+    terminal_id: String,
+    waiters: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
+}
+
+impl Drop for FastSyncGuard {
+    fn drop(&mut self) {
+        let became_idle = {
+            if let Ok(mut map) = self.waiters.lock() {
+                if let Some(count) = map.get_mut(&self.terminal_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        map.remove(&self.terminal_id);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if became_idle {
+            if let Ok(guard) = self.app_handle.try_read() {
+                if let Some(handle) = guard.as_ref() {
+                    let _ = handle.emit(
+                        "terminal-fast-sync",
+                        serde_json::json!({
+                            "terminal_id": self.terminal_id,
+                            "fast": false,
+                        }),
+                    );
+                }
+            }
+        }
+    }
 }
 
 impl TerminalManager {
@@ -1045,8 +1161,48 @@ impl TerminalManager {
             closed_terminal_ids: Arc::new(RwLock::new(HashSet::new())),
             closed_terminal_order: Arc::new(Mutex::new(VecDeque::new())),
             pending_terminal_state_requests: Arc::new(Mutex::new(HashMap::new())),
+            fast_sync_waiters: Arc::new(std::sync::Mutex::new(HashMap::new())),
             app_handle: Arc::new(RwLock::new(None)),
         }))
+    }
+
+    pub(super) fn enter_fast_sync(&self, terminal_id: &str) -> FastSyncGuard {
+        let became_fast = {
+            if let Ok(mut map) = self.fast_sync_waiters.lock() {
+                let entry = map.entry(terminal_id.to_string()).or_insert(0);
+                *entry = entry.saturating_add(1);
+                *entry == 1
+            } else {
+                false
+            }
+        };
+        if became_fast {
+            if let Ok(guard) = self.app_handle.try_read() {
+                if let Some(handle) = guard.as_ref() {
+                    let _ = handle.emit(
+                        "terminal-fast-sync",
+                        serde_json::json!({
+                            "terminal_id": terminal_id,
+                            "fast": true,
+                        }),
+                    );
+                }
+            }
+        }
+        FastSyncGuard {
+            terminal_id: terminal_id.to_string(),
+            waiters: self.fast_sync_waiters.clone(),
+            app_handle: self.app_handle.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_fast_sync_waiters(&self, terminal_id: &str) -> usize {
+        self.fast_sync_waiters
+            .lock()
+            .ok()
+            .and_then(|map| map.get(terminal_id).copied())
+            .unwrap_or(0)
     }
 
     pub fn set_app_handle(&self, handle: tauri::AppHandle) {
@@ -1528,6 +1684,8 @@ impl TerminalManager {
             reason,
             active_buffer,
             human_idle_ms,
+            trigger_matched: None,
+            trigger_waited_ms: None,
             screen_changed: None,
             fingerprint: None,
             screen: None,
@@ -1757,6 +1915,248 @@ impl TerminalManager {
         let wait_ms = options.wait_for_change_ms.map(|ms| ms.min(10_000));
         let mut screen_change_rx = None;
         let mut total_bytes_written: usize = 0;
+        let mut trigger_matched: Option<bool> = None;
+        let mut trigger_waited_ms: Option<u64> = None;
+
+        // Optional local screen-only reflex trigger: watch the live rendered
+        // xterm screen (within optional region bounds) at fast-sync cadence and
+        // inject keys on the exact frame the pattern appears.
+        if let Some(trigger) = options.wait_until.as_ref() {
+            if trigger.pattern.is_empty() {
+                return make_err(
+                    Some(terminal_id),
+                    TerminalWriteStatus::Error,
+                    target.resolution,
+                    target.candidates,
+                    Some("WaitUntil.Pattern must be non-empty".to_string()),
+                    Some(actual_buffer),
+                    idle_ms,
+                );
+            }
+            let compiled_re = regex::RegexBuilder::new(&trigger.pattern)
+                .size_limit(256 * 1024)
+                .build()
+                .ok();
+            let _trigger_fast_guard = self.enter_fast_sync(&terminal_id);
+            let mut trigger_rx = self
+                .screen_changes
+                .read()
+                .await
+                .get(&terminal_id)
+                .map(|sender| sender.subscribe());
+            let started = std::time::Instant::now();
+            let timeout = std::time::Duration::from_millis(trigger.timeout_ms.clamp(50, 10_000));
+            let deadline = started + timeout;
+
+            loop {
+                if options
+                    .cancel_token
+                    .as_ref()
+                    .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+                {
+                    let buf = self
+                        .get_terminal_modes(&terminal_id)
+                        .await
+                        .active_buffer_name()
+                        .to_string();
+                    let idle = self.human_idle_ms(&terminal_id).await;
+                    return TerminalWriteResult {
+                        terminal_id: Some(terminal_id),
+                        status: TerminalWriteStatus::Cancelled,
+                        resolution: target.resolution,
+                        candidates: target.candidates,
+                        bytes_written: 0,
+                        reason: Some("WaitUntil trigger cancelled by user".to_string()),
+                        active_buffer: Some(buf),
+                        human_idle_ms: idle,
+                        trigger_matched: Some(false),
+                        trigger_waited_ms: Some(started.elapsed().as_millis() as u64),
+                        screen_changed: None,
+                        fingerprint: None,
+                        screen: None,
+                    };
+                }
+                let cur_mode = self
+                    .terminals
+                    .read()
+                    .await
+                    .get(&terminal_id)
+                    .map(|t| t.coop_mode)
+                    .unwrap_or(TerminalCoopMode::Drive);
+                if cur_mode == TerminalCoopMode::Watch {
+                    let buf = self
+                        .get_terminal_modes(&terminal_id)
+                        .await
+                        .active_buffer_name()
+                        .to_string();
+                    let idle = self.human_idle_ms(&terminal_id).await;
+                    return TerminalWriteResult {
+                        terminal_id: Some(terminal_id),
+                        status: TerminalWriteStatus::ReadOnly,
+                        resolution: target.resolution,
+                        candidates: target.candidates,
+                        bytes_written: 0,
+                        reason: Some(
+                            "Aborted WaitUntil trigger: terminal switched to Watch (read-only) mode."
+                                .to_string(),
+                        ),
+                        active_buffer: Some(buf),
+                        human_idle_ms: idle,
+                        trigger_matched: Some(false),
+                        trigger_waited_ms: Some(started.elapsed().as_millis() as u64),
+                        screen_changed: None,
+                        fingerprint: None,
+                        screen: None,
+                    };
+                }
+                if let Some(idle) = self
+                    .human_idle_ms(&terminal_id)
+                    .await
+                    .filter(|ms| *ms < HUMAN_PREEMPT_COOLDOWN_MS)
+                {
+                    let buf = self
+                        .get_terminal_modes(&terminal_id)
+                        .await
+                        .active_buffer_name()
+                        .to_string();
+                    return TerminalWriteResult {
+                        terminal_id: Some(terminal_id),
+                        status: TerminalWriteStatus::HumanTookControl,
+                        resolution: target.resolution,
+                        candidates: target.candidates,
+                        bytes_written: 0,
+                        reason: Some(format!(
+                            "Aborted WaitUntil trigger: human typed {idle} ms ago."
+                        )),
+                        active_buffer: Some(buf),
+                        human_idle_ms: Some(idle),
+                        trigger_matched: Some(false),
+                        trigger_waited_ms: Some(started.elapsed().as_millis() as u64),
+                        screen_changed: None,
+                        fingerprint: None,
+                        screen: None,
+                    };
+                }
+                if let Some(expected_buffer) = options.expect_buffer {
+                    let live_buffer = self
+                        .get_terminal_modes(&terminal_id)
+                        .await
+                        .active_buffer_name()
+                        .to_string();
+                    if expected_buffer != live_buffer {
+                        let idle = self.human_idle_ms(&terminal_id).await;
+                        return TerminalWriteResult {
+                            terminal_id: Some(terminal_id),
+                            status: TerminalWriteStatus::BufferMismatch,
+                            resolution: target.resolution,
+                            candidates: target.candidates,
+                            bytes_written: 0,
+                            reason: Some(format!(
+                                "Aborted WaitUntil trigger: expected {expected_buffer} buffer, but terminal is in {live_buffer} buffer"
+                            )),
+                            active_buffer: Some(live_buffer),
+                            human_idle_ms: idle,
+                            trigger_matched: Some(false),
+                            trigger_waited_ms: Some(started.elapsed().as_millis() as u64),
+                            screen_changed: None,
+                            fingerprint: None,
+                            screen: None,
+                        };
+                    }
+                }
+
+                let probe = self
+                    .request_terminal_screen_with_options(
+                        conversation_id,
+                        Some(&terminal_id),
+                        TerminalScreenOptions {
+                            max_chars: 16_000,
+                            since_fingerprint: None,
+                            include_row_numbers: false,
+                            trim_trailing_spaces: true,
+                            region: trigger.region,
+                            skip_cache: true,
+                        },
+                    )
+                    .await;
+                if probe.status == TerminalScreenStatus::Available
+                    && matches_wait_until_pattern(
+                        &probe.viewport_text,
+                        &trigger.pattern,
+                        compiled_re.as_ref(),
+                    )
+                {
+                    trigger_matched = Some(true);
+                    trigger_waited_ms = Some(started.elapsed().as_millis() as u64);
+                    break;
+                }
+
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    let buf = self
+                        .get_terminal_modes(&terminal_id)
+                        .await
+                        .active_buffer_name()
+                        .to_string();
+                    let idle = self.human_idle_ms(&terminal_id).await;
+                    return TerminalWriteResult {
+                        terminal_id: Some(terminal_id),
+                        status: TerminalWriteStatus::TriggerTimeout,
+                        resolution: target.resolution,
+                        candidates: target.candidates,
+                        bytes_written: 0,
+                        reason: Some(format!(
+                            "WaitUntil pattern {:?} did not match rendered screen within {} ms (no keys sent)",
+                            trigger.pattern,
+                            timeout.as_millis()
+                        )),
+                        active_buffer: Some(buf),
+                        human_idle_ms: idle,
+                        trigger_matched: Some(false),
+                        trigger_waited_ms: Some(started.elapsed().as_millis() as u64),
+                        screen_changed: Some(false),
+                        fingerprint: if probe.fingerprint.is_empty() {
+                            None
+                        } else {
+                            Some(probe.fingerprint.clone())
+                        },
+                        screen: if options.include_screen {
+                            Some(probe)
+                        } else {
+                            None
+                        },
+                    };
+                }
+
+                let wait_slice = deadline
+                    .saturating_duration_since(now)
+                    .min(std::time::Duration::from_millis(250));
+                if let Some(rx) = trigger_rx.as_mut() {
+                    let recv_fut = tokio::time::timeout(wait_slice, rx.recv());
+                    if let Some(token) = options.cancel_token.as_ref() {
+                        tokio::select! {
+                            biased;
+                            _ = token.cancelled() => continue,
+                            _ = recv_fut => {}
+                        }
+                    } else {
+                        let _ = recv_fut.await;
+                    }
+                } else if let Some(token) = options.cancel_token.as_ref() {
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => continue,
+                        _ = tokio::time::sleep(wait_slice) => {}
+                    }
+                } else {
+                    tokio::time::sleep(wait_slice).await;
+                }
+            }
+        }
+
+        let _wait_change_fast_guard = wait_ms
+            .filter(|ms| *ms > 0)
+            .map(|_| self.enter_fast_sync(&terminal_id));
 
         for (idx, chunk) in plan.into_iter().enumerate() {
             match chunk {
@@ -1776,6 +2176,8 @@ impl TerminalManager {
                                     reason: Some("Paced terminal key sequence cancelled by user".to_string()),
                                     active_buffer: Some(buf),
                                     human_idle_ms: idle,
+                                    trigger_matched,
+                                    trigger_waited_ms,
                                     screen_changed: None,
                                     fingerprint: None,
                                     screen: None,
@@ -1811,6 +2213,8 @@ impl TerminalManager {
                                 reason: Some("Paced terminal key sequence cancelled by user".to_string()),
                                 active_buffer: Some(buf),
                                 human_idle_ms: idle,
+                                trigger_matched,
+                                trigger_waited_ms,
                                 screen_changed: None,
                                 fingerprint: None,
                                 screen: None,
@@ -1838,6 +2242,8 @@ impl TerminalManager {
                                 ),
                                 active_buffer: Some(buf),
                                 human_idle_ms: idle,
+                                trigger_matched,
+                                trigger_waited_ms,
                                 screen_changed: None,
                                 fingerprint: None,
                                 screen: None,
@@ -1857,6 +2263,8 @@ impl TerminalManager {
                                 )),
                                 active_buffer: Some(buf),
                                 human_idle_ms: Some(idle),
+                                trigger_matched,
+                                trigger_waited_ms,
                                 screen_changed: None,
                                 fingerprint: None,
                                 screen: None,
@@ -1881,6 +2289,8 @@ impl TerminalManager {
                                 )),
                                 active_buffer: Some(live_buffer),
                                 human_idle_ms: idle,
+                                trigger_matched,
+                                trigger_waited_ms,
                                 screen_changed: None,
                                 fingerprint: None,
                                 screen: None,
@@ -1904,6 +2314,8 @@ impl TerminalManager {
                                     reason: Some(reason),
                                     active_buffer: Some(live_buffer),
                                     human_idle_ms: idle,
+                                    trigger_matched,
+                                    trigger_waited_ms,
                                     screen_changed: None,
                                     fingerprint: None,
                                     screen: None,
@@ -1954,6 +2366,8 @@ impl TerminalManager {
                             reason: Some(error.to_string()),
                             active_buffer: Some(live_buffer),
                             human_idle_ms: idle,
+                            trigger_matched,
+                            trigger_waited_ms,
                             screen_changed: None,
                             fingerprint: None,
                             screen: None,
@@ -2048,6 +2462,8 @@ impl TerminalManager {
                         since_fingerprint: options.since_fingerprint,
                         include_row_numbers: options.include_row_numbers,
                         trim_trailing_spaces: true,
+                        region: options.region,
+                        skip_cache: false,
                     },
                 )
                 .await,
@@ -2071,6 +2487,8 @@ impl TerminalManager {
             reason: None,
             active_buffer: Some(latest_buffer),
             human_idle_ms: idle_ms,
+            trigger_matched,
+            trigger_waited_ms,
             screen_changed,
             fingerprint,
             screen,

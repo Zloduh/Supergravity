@@ -142,15 +142,19 @@ impl AgentEngineInner {
             ),
             Self::tool_def(
                 "get_terminal_screen",
-                "Get a bounded snapshot of the live xterm.js screen for a terminal owned by this conversation, including active buffer, terminal modes (DECCKM, bracketed paste, mouse), human_idle_ms, OSC 133 shell_state, and a screen fingerprint. Pass SinceFingerprint to receive compact changed_rows diffs when cached, IncludeRowNumbers=true for 0-based indexed lines, or TrimTrailingSpaces=true to strip trailing spaces. Without TerminalId, resolves the UI-focused terminal and reports the resolution; if several candidates exist without focus, returns them instead of guessing.",
+                "Get a bounded snapshot of the live xterm.js screen for a terminal owned by this conversation, including active buffer, terminal modes (DECCKM, bracketed paste, mouse), human_idle_ms, estimated_tick_ms, OSC 133 shell_state, and a screen fingerprint. Pass SinceFingerprint to receive compact changed_rows and changed_cells diffs when cached, RowStart/RowEnd/ColStart/ColEnd to slice a specific region (preventing truncation on wide terminals), IncludeRowNumbers=true for 0-based indexed lines, or TrimTrailingSpaces=true to strip trailing spaces. Without TerminalId, resolves the UI-focused terminal and reports the resolution; if several candidates exist without focus, returns them instead of guessing.",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
                         "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the last terminal opened by this conversation." },
                         "MaxChars": { "type": "integer", "minimum": 1, "maximum": 40000, "default": 16000 },
-                        "SinceFingerprint": { "type": "string", "description": "Optional fingerprint from a prior snapshot; when cached, returns compact changed_rows diffs instead of repeating unchanged rows." },
+                        "SinceFingerprint": { "type": "string", "description": "Optional fingerprint from a prior snapshot; when cached, returns compact changed_rows and changed_cells diffs instead of repeating unchanged rows." },
                         "IncludeRowNumbers": { "type": "boolean", "default": false, "description": "When true, prefixes each row with a 0-based row index (e.g. 00: ...) and trims trailing spaces." },
-                        "TrimTrailingSpaces": { "type": "boolean", "default": false, "description": "When true, trims trailing spaces on each line." }
+                        "TrimTrailingSpaces": { "type": "boolean", "default": false, "description": "When true, trims trailing spaces on each line." },
+                        "RowStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting row index (inclusive) to slice." },
+                        "RowEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending row index (inclusive) to slice." },
+                        "ColStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting column index (inclusive) to slice." },
+                        "ColEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending column index (inclusive) to slice." }
                     }
                 }),
             ),
@@ -173,12 +177,16 @@ impl AgentEngineInner {
             ),
             Self::tool_def(
                 "capture_terminal_image",
-                "Render the live xterm viewport (preserving ANSI/256/RGB colors, inverse video, cursor, and optional row/column rulers) to a PNG file in the conversation's brain directory. Cross-platform on macOS, Windows, and Linux.",
+                "Render the live xterm viewport (preserving ANSI/256/RGB colors, geometric block glyphs, inverse video, cursor, and optional row/column rulers) to a PNG file in the conversation's brain directory. Optionally pass RowStart/RowEnd/ColStart/ColEnd to crop to a specific region. Cross-platform on macOS, Windows, and Linux.",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
                         "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the UI-focused terminal for this conversation." },
-                        "IncludeRuler": { "type": "boolean", "default": true, "description": "When true, draws 0-based row and column rulers along the edges of the rendered terminal image." }
+                        "IncludeRuler": { "type": "boolean", "default": true, "description": "When true, draws 0-based row and column rulers along the edges of the rendered terminal image." },
+                        "RowStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting row index (inclusive) to crop." },
+                        "RowEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending row index (inclusive) to crop." },
+                        "ColStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting column index (inclusive) to crop." },
+                        "ColEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending column index (inclusive) to crop." }
                     }
                 }),
             ),
@@ -457,6 +465,19 @@ impl AgentEngineInner {
                                 "enum": ["alternate", "normal"],
                                 "description": "Optional safety guard: refuse the write with status buffer_mismatch if the terminal is not in the expected buffer."
                             },
+                            "WaitUntil": {
+                                "type": "object",
+                                "description": "Optional local screen-only reflex trigger: watch the live rendered screen at fast-sync cadence until Pattern matches (optionally within RowStart/RowEnd/ColStart/ColEnd), then immediately inject Data/Keys; returns trigger_timeout without writing if TimeoutMs elapses.",
+                                "properties": {
+                                    "Pattern": { "type": "string", "description": "Regex or literal substring that must appear on the rendered screen before injecting keys." },
+                                    "TimeoutMs": { "type": "integer", "minimum": 50, "maximum": 10000, "default": 5000, "description": "Maximum milliseconds to wait for Pattern (50–10000)." },
+                                    "RowStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting row index (inclusive) for matching." },
+                                    "RowEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending row index (inclusive) for matching." },
+                                    "ColStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting column index (inclusive) for matching." },
+                                    "ColEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending column index (inclusive) for matching." }
+                                },
+                                "required": ["Pattern"]
+                            },
                             "WaitForChangeMs": {
                                 "type": "integer",
                                 "minimum": 0,
@@ -477,13 +498,17 @@ impl AgentEngineInner {
                             },
                             "SinceFingerprint": {
                                 "type": "string",
-                                "description": "Optional fingerprint from a prior snapshot; when IncludeScreen is true and the terminal size has not changed, returns compact changed_rows diffs instead of repeating unchanged rows."
+                                "description": "Optional fingerprint from a prior snapshot; when IncludeScreen is true and the terminal size has not changed, returns compact changed_rows and changed_cells diffs instead of repeating unchanged rows."
                             },
                             "IncludeRowNumbers": {
                                 "type": "boolean",
                                 "default": false,
                                 "description": "When true with IncludeScreen, prefixes each row with a 0-based row index (e.g. 00: ...) and trims trailing spaces."
-                            }
+                            },
+                            "RowStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting row index (inclusive) when IncludeScreen is true." },
+                            "RowEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending row index (inclusive) when IncludeScreen is true." },
+                            "ColStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting column index (inclusive) when IncludeScreen is true." },
+                            "ColEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending column index (inclusive) when IncludeScreen is true." }
                         }
                     }),
                 ),

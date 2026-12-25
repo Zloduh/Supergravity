@@ -6,6 +6,7 @@ import type {
   TerminalAgentInputEvent,
   TerminalCoopMode,
   TerminalCoopModeEvent,
+  TerminalFastSyncEvent,
   TerminalHighlightEvent,
   TerminalOutputEvent,
   TerminalResizeResult,
@@ -123,4 +124,10 @@ export function onTerminalWatchState(
   handler: (payload: TerminalWatchStateEvent) => void
 ): Promise<UnlistenFn> {
   return safeListen<TerminalWatchStateEvent>('terminal-watch-state', handler);
+}
+
+export function onTerminalFastSync(
+  handler: (payload: TerminalFastSyncEvent) => void
+): Promise<UnlistenFn> {
+  return safeListen<TerminalFastSyncEvent>('terminal-fast-sync', handler);
 }

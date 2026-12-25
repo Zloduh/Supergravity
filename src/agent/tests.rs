@@ -2714,6 +2714,100 @@ fn masked_contents_for_llm_keeps_recent_five_and_masks_older_terminal_frames() {
     }
 }
 
+#[test]
+fn masked_contents_for_llm_caps_giant_full_screens_at_two_and_masks_capture_image() {
+    let huge_full_screen = |fp: &str| {
+        serde_json::json!({
+            "status": "available",
+            "rows": 70,
+            "cols": 237,
+            "active_buffer": "alternate",
+            "fingerprint": fp,
+            "diff_applied": false,
+            "viewport_text": "x".repeat(7_000),
+        })
+        .to_string()
+    };
+    let mut msgs = Vec::new();
+    for i in 0..4 {
+        msgs.push(ConversationMessage {
+            id: format!("huge-{i}"),
+            role: "tool".to_string(),
+            content: huge_full_screen(&format!("fp-{i}")),
+            images: vec![],
+            reasoning_content: None,
+            created_at: chrono::Utc::now(),
+            tool_calls: None,
+            tool_call_id: Some(format!("tc-huge-{i}")),
+            tool_name: Some("get_terminal_screen".to_string()),
+        });
+    }
+    // Prepend an older verbose capture_terminal_image output (> 360 chars)
+    msgs.insert(
+        0,
+        ConversationMessage {
+            id: "old-img".to_string(),
+            role: "tool".to_string(),
+            content: serde_json::json!({
+                "status": "available",
+                "terminal_id": "t1",
+                "path": format!("/tmp/{}.png", "a".repeat(400)),
+                "rows": 70,
+                "cols": 237
+            })
+            .to_string(),
+            images: vec![],
+            reasoning_content: None,
+            created_at: chrono::Utc::now(),
+            tool_calls: None,
+            tool_call_id: Some("tc-img".to_string()),
+            tool_name: Some("capture_terminal_image".to_string()),
+        },
+    );
+    // Add one extra recent compact diff so the older image falls outside M=5
+    msgs.push(ConversationMessage {
+        id: "recent-diff".to_string(),
+        role: "tool".to_string(),
+        content: serde_json::json!({
+            "status": "available",
+            "diff_applied": true,
+            "changed_cells": [{"row": 4, "col": 10, "text": "@"}],
+            "fingerprint": "fp-diff"
+        })
+        .to_string(),
+        images: vec![],
+        reasoning_content: None,
+        created_at: chrono::Utc::now(),
+        tool_calls: None,
+        tool_call_id: Some("tc-diff".to_string()),
+        tool_name: Some("get_terminal_screen".to_string()),
+    });
+
+    let masked = masked_contents_for_llm(&msgs, TERMINAL_OBSERVATION_WINDOW);
+    assert!(
+        masked[0].starts_with("[older terminal observation masked: tool=capture_terminal_image"),
+        "older capture_terminal_image should be masked, got: {}",
+        masked[0]
+    );
+    // Among the 4 huge full screens (indices 1..=4), only the 2 most recent (3, 4) stay verbatim.
+    for idx in 1..=2 {
+        assert!(
+            masked[idx].starts_with("[older terminal observation masked:"),
+            "superseded giant full screen {} should be masked, got: {}",
+            idx,
+            masked[idx]
+        );
+    }
+    for idx in 3..=4 {
+        assert!(
+            masked[idx].len() > 7_000,
+            "recent giant full screen {} should stay verbatim",
+            idx
+        );
+    }
+    assert!(masked[5].contains("changed_cells"));
+}
+
 #[tokio::test]
 async fn steer_agent_task_queues_message_and_wakes_watch_terminal() {
     let _lock = TEST_ENV_LOCK.lock().await;

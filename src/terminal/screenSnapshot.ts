@@ -1,4 +1,5 @@
 import type {
+  TerminalChangedCell,
   TerminalChangedRow,
   TerminalHighlightedRow,
   TerminalImageSnapshot,
@@ -123,8 +124,12 @@ function unavailable(
     fingerprint: '',
     diff_applied: false,
     changed_rows: [],
+    changed_cells: [],
     highlighted_rows: [],
     elapsed_ms: null,
+    estimated_tick_ms: null,
+    changes_since_last_read: null,
+    region: null,
     truncated: false,
     reason,
   };
@@ -178,7 +183,158 @@ export interface CachedScreenFrame {
   rows: number;
   cols: number;
   lines: string[];
+  regionKey?: string;
   capturedAtMs?: number;
+  changeSeq?: number;
+}
+
+export interface TerminalScreenCadence {
+  changeTimestamps: readonly number[];
+  changeSeq: number;
+}
+
+export interface ScreenRegionBounds {
+  rowStart: number;
+  rowEnd: number;
+  colStart: number;
+  colEnd: number;
+  isCropped: boolean;
+  regionKey: string;
+}
+
+export function resolveScreenRegion(
+  totalRows: number,
+  totalCols: number,
+  request: Pick<TerminalStateRequestEvent, 'row_start' | 'row_end' | 'col_start' | 'col_end'>
+): ScreenRegionBounds {
+  const maxRow = Math.max(0, totalRows - 1);
+  const maxCol = Math.max(0, totalCols - 1);
+  const hasRowStart = request.row_start !== null && request.row_start !== undefined;
+  const hasRowEnd = request.row_end !== null && request.row_end !== undefined;
+  const hasColStart = request.col_start !== null && request.col_start !== undefined;
+  const hasColEnd = request.col_end !== null && request.col_end !== undefined;
+
+  const rowStart = hasRowStart
+    ? Math.max(0, Math.min(maxRow, Math.floor(request.row_start!)))
+    : 0;
+  const rowEnd = hasRowEnd
+    ? Math.max(rowStart, Math.min(maxRow, Math.floor(request.row_end!)))
+    : maxRow;
+  const colStart = hasColStart
+    ? Math.max(0, Math.min(maxCol, Math.floor(request.col_start!)))
+    : 0;
+  const colEnd = hasColEnd
+    ? Math.max(colStart, Math.min(maxCol, Math.floor(request.col_end!)))
+    : maxCol;
+  const isCropped =
+    rowStart > 0 || rowEnd < maxRow || colStart > 0 || colEnd < maxCol;
+  return {
+    rowStart,
+    rowEnd,
+    colStart,
+    colEnd,
+    isCropped,
+    regionKey: `${rowStart}:${rowEnd}:${colStart}:${colEnd}`,
+  };
+}
+
+function sliceLineColumns(text: string, colStart: number, colEnd: number, isCropped: boolean): string {
+  if (!isCropped) return text;
+  const chars = Array.from(text);
+  if (colStart >= chars.length) return '';
+  return chars.slice(colStart, colEnd + 1).join('');
+}
+
+const MAX_CHANGED_CELL_RUNS = 128;
+
+function computeChangedCellsForRow(
+  rowIndex: number,
+  colStart: number,
+  priorLine: string,
+  curLine: string,
+  lineObj: TerminalScreenLine | undefined,
+  out: TerminalChangedCell[]
+): boolean {
+  const prevChars = Array.from(priorLine);
+  const curChars = Array.from(curLine);
+  const maxLen = Math.max(prevChars.length, curChars.length);
+  let runStart = -1;
+  let runText = '';
+  let runFg: number | null = null;
+
+  const flushRun = () => {
+    if (runStart < 0) return true;
+    if (out.length >= MAX_CHANGED_CELL_RUNS) {
+      return false;
+    }
+    const entry: TerminalChangedCell = {
+      row: rowIndex,
+      col: colStart + runStart,
+      text: runText,
+    };
+    if (runFg !== null) {
+      entry.fg = runFg;
+    }
+    out.push(entry);
+    runStart = -1;
+    runText = '';
+    runFg = null;
+    return true;
+  };
+
+  for (let c = 0; c < maxLen; c += 1) {
+    const prevCh = prevChars[c] ?? ' ';
+    const curCh = curChars[c] ?? ' ';
+    if (prevCh === curCh) {
+      if (!flushRun()) return false;
+      continue;
+    }
+    const cell = lineObj?.getCell?.(colStart + c);
+    const fg = cell && !cell.isFgDefault() ? cell.getFgColor() : null;
+    if (runStart >= 0 && fg === runFg) {
+      runText += curCh;
+    } else {
+      if (!flushRun()) return false;
+      runStart = c;
+      runText = curCh;
+      runFg = fg;
+    }
+  }
+  return flushRun();
+}
+
+function medianPositiveDeltaMs(timestamps: readonly number[]): number | null {
+  const deltas: number[] = [];
+  for (let i = 1; i < timestamps.length; i += 1) {
+    const dt = timestamps[i] - timestamps[i - 1];
+    if (dt > 0 && dt <= 2_000) {
+      deltas.push(dt);
+    }
+  }
+  if (deltas.length === 0) return null;
+  deltas.sort((a, b) => a - b);
+  return Math.round(deltas[Math.floor(deltas.length / 2)]);
+}
+
+function estimateTickCadenceMs(
+  previousFramesByFingerprint: Map<string, CachedScreenFrame> | undefined,
+  nowMs: number,
+  cadence?: TerminalScreenCadence
+): number | null {
+  if (cadence && cadence.changeTimestamps.length >= 2) {
+    return medianPositiveDeltaMs(cadence.changeTimestamps);
+  }
+  if (!previousFramesByFingerprint || previousFramesByFingerprint.size === 0) {
+    return null;
+  }
+  const timestamps: number[] = [];
+  for (const frame of previousFramesByFingerprint.values()) {
+    if (typeof frame.capturedAtMs === 'number') {
+      timestamps.push(frame.capturedAtMs);
+    }
+  }
+  timestamps.push(nowMs);
+  return medianPositiveDeltaMs(timestamps);
 }
 
 interface RowHighlightScan {
@@ -242,7 +398,8 @@ export function buildTerminalScreenSnapshot(
   request: TerminalStateRequestEvent,
   source: TerminalScreenSource | null,
   outputTruncated: boolean,
-  previousFramesByFingerprint?: Map<string, CachedScreenFrame>
+  previousFramesByFingerprint?: Map<string, CachedScreenFrame>,
+  cadence?: TerminalScreenCadence
 ): TerminalScreenSnapshot {
   if (!source) {
     return unavailable(request, 'The live xterm instance is not available');
@@ -255,23 +412,32 @@ export function buildTerminalScreenSnapshot(
   }
 
   const buffer = source.buffer.active;
+  const region = resolveScreenRegion(source.rows, source.cols, request);
   const rawLines: string[] = [];
+  const rowObjects: Array<TerminalScreenLine | undefined> = [];
   const colorLines: string[] = [];
   const rowScans: RowHighlightScan[] = [];
-  for (let row = 0; row < source.rows; row += 1) {
+  for (let row = region.rowStart; row <= region.rowEnd && row < source.rows; row += 1) {
     const line = buffer.getLine(buffer.viewportY + row);
-    const text = line?.translateToString(false) ?? '';
+    rowObjects.push(line);
+    const fullText = line?.translateToString(false) ?? '';
+    const text = sliceLineColumns(
+      fullText,
+      region.colStart,
+      region.colEnd,
+      region.colStart > 0 || region.colEnd < Math.max(0, source.cols - 1)
+    );
     rawLines.push(text);
     const trimmed = text.replace(/\s+$/, '');
     if (line?.getCell) {
       const fgSet = new Set<number>();
       let inverseCells = 0;
       const bgCounts = new Map<string, number>();
-      const scanCols = Math.max(text.length, source.cols);
-      for (let col = 0; col < scanCols; col += 1) {
+      const scanEnd = Math.min(Math.max(fullText.length, source.cols) - 1, region.colEnd);
+      for (let col = region.colStart; col <= scanEnd; col += 1) {
         const cell = line.getCell(col);
         if (!cell) continue;
-        if (col < text.length && !cell.isFgDefault()) {
+        if (col < fullText.length && !cell.isFgDefault()) {
           fgSet.add(cell.getFgColor());
         }
         if (cell.isInverse?.()) {
@@ -305,11 +471,14 @@ export function buildTerminalScreenSnapshot(
   }
 
   const nowMs = Date.now();
-  const fingerprint = computeScreenFingerprintFromLines(
+  const baseFingerprint = computeScreenFingerprintFromLines(
     rawLines,
     buffer.cursorX,
     buffer.cursorY
   );
+  const fingerprint = region.isCropped
+    ? `${baseFingerprint}@${region.regionKey}`
+    : baseFingerprint;
   const sinceFp = request.since_fingerprint ?? null;
   const priorFrame =
     sinceFp && previousFramesByFingerprint
@@ -319,13 +488,24 @@ export function buildTerminalScreenSnapshot(
     priorFrame?.capturedAtMs !== undefined
       ? Math.max(0, nowMs - priorFrame.capturedAtMs)
       : null;
+  const estimatedTickMs = estimateTickCadenceMs(
+    previousFramesByFingerprint,
+    nowMs,
+    cadence
+  );
+  const changesSinceLastRead =
+    cadence && priorFrame?.changeSeq !== undefined
+      ? Math.max(0, cadence.changeSeq - priorFrame.changeSeq)
+      : null;
 
-  if (previousFramesByFingerprint) {
+  if (previousFramesByFingerprint && !request.skip_cache) {
     previousFramesByFingerprint.set(fingerprint, {
       rows: source.rows,
       cols: source.cols,
       lines: rawLines,
+      regionKey: region.regionKey,
       capturedAtMs: nowMs,
+      changeSeq: cadence?.changeSeq,
     });
     while (previousFramesByFingerprint.size > 16) {
       const oldest = previousFramesByFingerprint.keys().next().value;
@@ -342,21 +522,41 @@ export function buildTerminalScreenSnapshot(
 
   let diffApplied = false;
   const changedRows: TerminalChangedRow[] = [];
+  let changedCells: TerminalChangedCell[] = [];
   let formattedText: string;
 
+  const priorRegionMatches =
+    !priorFrame?.regionKey || priorFrame.regionKey === region.regionKey;
   if (
     priorFrame &&
+    priorRegionMatches &&
     priorFrame.rows === source.rows &&
     priorFrame.cols === source.cols &&
     priorFrame.lines.length === rawLines.length
   ) {
     diffApplied = true;
-    for (let row = 0; row < rawLines.length; row += 1) {
-      if (rawLines[row] !== priorFrame.lines[row]) {
+    let cellsOverflowed = false;
+    for (let i = 0; i < rawLines.length; i += 1) {
+      if (rawLines[i] !== priorFrame.lines[i]) {
+        const realRow = region.rowStart + i;
         changedRows.push({
-          row,
-          text: rawLines[row].replace(/\s+$/, ''),
+          row: realRow,
+          text: rawLines[i].replace(/\s+$/, ''),
         });
+        if (!cellsOverflowed) {
+          const ok = computeChangedCellsForRow(
+            realRow,
+            region.colStart,
+            priorFrame.lines[i],
+            rawLines[i],
+            rowObjects[i],
+            changedCells
+          );
+          if (!ok) {
+            cellsOverflowed = true;
+            changedCells = [];
+          }
+        }
       }
     }
     formattedText = changedRows
@@ -364,7 +564,7 @@ export function buildTerminalScreenSnapshot(
       .join('\n');
   } else if (includeRowNumbers) {
     formattedText = rawLines
-      .map((line, row) => formatIndexedLine(row, line))
+      .map((line, i) => formatIndexedLine(region.rowStart + i, line))
       .join('\n');
   } else if (trimTrailing) {
     formattedText = rawLines.map((line) => line.replace(/\s+$/, '')).join('\n');
@@ -376,9 +576,10 @@ export function buildTerminalScreenSnapshot(
   const maxChars = Math.max(1, Math.min(request.max_chars, 40_000));
   const truncated = chars.length > maxChars;
   const selection = source.getSelection();
+  const cursorOffset = buffer.cursorY - region.rowStart;
   const rawCursorLine =
-    buffer.cursorY >= 0 && buffer.cursorY < rawLines.length
-      ? rawLines[buffer.cursorY].replace(/\s+$/, '')
+    cursorOffset >= 0 && cursorOffset < rawLines.length
+      ? rawLines[cursorOffset].replace(/\s+$/, '')
       : '';
   const highlightedRows = detectHighlightedRows(rowScans);
 
@@ -408,8 +609,19 @@ export function buildTerminalScreenSnapshot(
     fingerprint,
     diff_applied: diffApplied,
     changed_rows: changedRows,
+    changed_cells: changedCells,
     highlighted_rows: highlightedRows,
     elapsed_ms: elapsedMs,
+    estimated_tick_ms: estimatedTickMs,
+    changes_since_last_read: changesSinceLastRead,
+    region: region.isCropped
+      ? {
+          row_start: region.rowStart,
+          row_end: region.rowEnd,
+          col_start: region.colStart,
+          col_end: region.colEnd,
+        }
+      : null,
     truncated,
     reason: null,
   };

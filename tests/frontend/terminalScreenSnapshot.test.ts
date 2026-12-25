@@ -12,6 +12,7 @@ const {
   ansi256ToHex,
   resolveCellColorHex,
   computeTerminalCanvasMetrics,
+  drawBlockElementGlyph,
 } = await import('../../src/terminal/screenImage.ts');
 
 describe('terminal screen snapshots', () => {
@@ -538,5 +539,295 @@ describe('compact diff, indexed rows, and canvas image helpers', () => {
     assert.equal(snap2.diff_applied, true);
     assert.equal(typeof snap2.elapsed_ms, 'number');
     assert.deepEqual(snap2.viewport_colors, []);
+  });
+
+  it('slices region bounds (row/col) on wide terminals and emits changed_cells with fg colors and tick cadence', () => {
+    const cache = new Map();
+    const makeWideSource = (snakeCol: number) => ({
+      rows: 10,
+      cols: 237,
+      buffer: {
+        active: {
+          viewportY: 0,
+          cursorX: snakeCol,
+          cursorY: 4,
+          type: 'alternate',
+          getLine(idx: number) {
+            const arr = Array(237).fill(' ');
+            arr[0] = '│';
+            arr[236] = '│';
+            if (idx === 4) {
+              arr[snakeCol] = '@';
+              arr[20] = '●';
+            }
+            const text = arr.join('');
+            return {
+              translateToString: () => text,
+              getCell(col: number) {
+                const ch = arr[col] ?? ' ';
+                const isHead = idx === 4 && col === snakeCol;
+                return {
+                  getChars: () => ch,
+                  getFgColor: () => (isHead ? 2 : 7),
+                  isFgDefault: () => !isHead,
+                };
+              },
+            };
+          },
+        },
+      },
+      getSelection: () => '',
+    });
+
+    const first = buildTerminalScreenSnapshot(
+      {
+        request_id: 'r-reg-1',
+        conversation_id: 'c1',
+        terminal_id: 't1',
+        request_type: 'screen',
+        max_chars: 4000,
+        include_row_numbers: true,
+        row_start: 3,
+        row_end: 5,
+        col_start: 10,
+        col_end: 25,
+      },
+      makeWideSource(14),
+      false,
+      cache,
+      { changeTimestamps: [1000, 1800, 2600], changeSeq: 10 }
+    );
+    assert.equal(first.truncated, false);
+    assert.equal(first.diff_applied, false);
+    assert.equal(first.viewport_text, '03: \n04:     @     ●\n05: ');
+    assert.deepEqual(first.region, {
+      row_start: 3,
+      row_end: 5,
+      col_start: 10,
+      col_end: 25,
+    });
+    assert.equal(first.estimated_tick_ms, 800);
+    assert.equal(first.changes_since_last_read, null);
+
+    // Real cadence timestamps (800ms) win over poll interval (e.g. 2500ms).
+    const cached = cache.get(first.fingerprint!);
+    cached.capturedAtMs = Date.now() - 2500;
+
+    const second = buildTerminalScreenSnapshot(
+      {
+        request_id: 'r-reg-2',
+        conversation_id: 'c1',
+        terminal_id: 't1',
+        request_type: 'screen',
+        max_chars: 4000,
+        since_fingerprint: first.fingerprint,
+        row_start: 3,
+        row_end: 5,
+        col_start: 10,
+        col_end: 25,
+      },
+      makeWideSource(15),
+      false,
+      cache,
+      { changeTimestamps: [1000, 1800, 2600, 3400, 4200], changeSeq: 13 }
+    );
+    assert.equal(second.diff_applied, true);
+    assert.deepEqual(second.changed_rows, [{ row: 4, text: '     @    ●' }]);
+    assert.deepEqual(second.changed_cells, [
+      { row: 4, col: 14, text: ' ' },
+      { row: 4, col: 15, text: '@', fg: 2 },
+    ]);
+    assert.equal(second.estimated_tick_ms, 800);
+    assert.equal(second.changes_since_last_read, 3);
+    assert.deepEqual(second.region, {
+      row_start: 3,
+      row_end: 5,
+      col_start: 10,
+      col_end: 25,
+    });
+  });
+
+  it('tightens screen-change scheduler debounce when fast mode is enabled', () => {
+    let nowMs = 0;
+    let nextId = 1;
+    const timers = new Map<number, { at: number; cb: () => void }>();
+    const setTimer = (cb: () => void, delayMs: number) => {
+      const id = nextId++;
+      timers.set(id, { at: nowMs + delayMs, cb });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    };
+    const clearTimer = (handle: ReturnType<typeof setTimeout>) => {
+      timers.delete(handle as unknown as number);
+    };
+    const advanceTo = (targetMs: number) => {
+      while (true) {
+        let earliestId: number | null = null;
+        let earliestAt = Infinity;
+        for (const [id, entry] of timers.entries()) {
+          if (entry.at <= targetMs && entry.at < earliestAt) {
+            earliestAt = entry.at;
+            earliestId = id;
+          }
+        }
+        if (earliestId === null) break;
+        const entry = timers.get(earliestId)!;
+        timers.delete(earliestId);
+        nowMs = entry.at;
+        entry.cb();
+      }
+      nowMs = targetMs;
+    };
+
+    const flushes: number[] = [];
+    const scheduler = createScreenChangeScheduler(() => flushes.push(nowMs), {
+      debounceMs: 150,
+      maxWaitMs: 200,
+      fastDebounceMs: 30,
+      fastMaxWaitMs: 50,
+      now: () => nowMs,
+      setTimer,
+      clearTimer,
+    });
+
+    assert.equal(scheduler.isFastMode(), false);
+    scheduler.schedule();
+    // Turning fast mode on while a 150ms timer is pending re-arms to 30ms immediately.
+    advanceTo(10);
+    scheduler.setFastMode(true);
+    assert.equal(scheduler.isFastMode(), true);
+    advanceTo(50);
+    assert.deepEqual(flushes, [40]);
+
+    // Continuous ticks in fast mode flush at fastMaxWaitMs (50ms).
+    scheduler.schedule();
+    advanceTo(70);
+    scheduler.schedule();
+    advanceTo(90);
+    scheduler.schedule();
+    advanceTo(110);
+    assert.deepEqual(flushes, [40, 100]);
+  });
+
+  it('draws all 32 Unicode block elements U+2580-259F geometrically and passes through non-blocks', () => {
+    const rects: Array<{ x: number; y: number; w: number; h: number; alpha: number }> = [];
+    const fakeCtx = {
+      fillStyle: '',
+      globalAlpha: 1,
+      _stack: [] as number[],
+      save() {
+        this._stack.push(this.globalAlpha);
+      },
+      restore() {
+        this.globalAlpha = this._stack.pop() ?? 1;
+      },
+      fillRect(x: number, y: number, w: number, h: number) {
+        rects.push({ x, y, w, h, alpha: this.globalAlpha });
+      },
+    };
+
+    for (let cp = 0x2580; cp <= 0x259f; cp += 1) {
+      const before = rects.length;
+      const drawn = drawBlockElementGlyph(
+        fakeCtx as unknown as CanvasRenderingContext2D,
+        String.fromCharCode(cp),
+        10,
+        20,
+        8,
+        16,
+        '#f97316'
+      );
+      assert.equal(drawn, true, `expected U+${cp.toString(16)} to draw geometrically`);
+      assert.ok(rects.length > before, `expected fillRect for U+${cp.toString(16)}`);
+    }
+
+    assert.equal(
+      drawBlockElementGlyph(
+        fakeCtx as unknown as CanvasRenderingContext2D,
+        'A',
+        10,
+        20,
+        8,
+        16,
+        '#ffffff'
+      ),
+      false
+    );
+  });
+
+  it('skip_cache preserves prior SinceFingerprint entries and distinct cropped regions do not collide', () => {
+    const cache = new Map();
+    const blankSource = {
+      rows: 10,
+      cols: 20,
+      buffer: {
+        active: {
+          viewportY: 0,
+          cursorX: 0,
+          cursorY: 0,
+          type: 'alternate',
+          getLine: () => ({ translateToString: () => ' '.repeat(20) }),
+        },
+      },
+      getSelection: () => '',
+    };
+
+    const topSlice = buildTerminalScreenSnapshot(
+      {
+        request_id: 'r-top',
+        conversation_id: 'c1',
+        terminal_id: 't1',
+        request_type: 'screen',
+        max_chars: 4000,
+        row_start: 0,
+        row_end: 2,
+        col_start: 0,
+        col_end: 5,
+      },
+      blankSource,
+      false,
+      cache
+    );
+    const botSlice = buildTerminalScreenSnapshot(
+      {
+        request_id: 'r-bot',
+        conversation_id: 'c1',
+        terminal_id: 't1',
+        request_type: 'screen',
+        max_chars: 4000,
+        row_start: 5,
+        row_end: 7,
+        col_start: 0,
+        col_end: 5,
+      },
+      blankSource,
+      false,
+      cache
+    );
+    assert.notEqual(topSlice.fingerprint, botSlice.fingerprint);
+    assert.equal(cache.size, 2);
+
+    // 25 internal WaitUntil probes with skip_cache=true must not evict cached entries.
+    for (let i = 0; i < 25; i += 1) {
+      buildTerminalScreenSnapshot(
+        {
+          request_id: `probe-${i}`,
+          conversation_id: 'c1',
+          terminal_id: 't1',
+          request_type: 'screen',
+          max_chars: 4000,
+          row_start: i % 8,
+          row_end: (i % 8) + 1,
+          col_start: 0,
+          col_end: 5,
+          skip_cache: true,
+        },
+        blankSource,
+        false,
+        cache
+      );
+    }
+    assert.equal(cache.size, 2);
+    assert.ok(cache.has(topSlice.fingerprint!));
+    assert.ok(cache.has(botSlice.fingerprint!));
   });
 });

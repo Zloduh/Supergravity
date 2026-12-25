@@ -2,7 +2,11 @@ import type {
   TerminalImageSnapshot,
   TerminalStateRequestEvent,
 } from '../types';
-import type { TerminalScreenCell, TerminalScreenSource } from './screenSnapshot';
+import {
+  resolveScreenRegion,
+  type TerminalScreenCell,
+  type TerminalScreenSource,
+} from './screenSnapshot';
 
 const DEFAULT_BG = '#0b0f17';
 const DEFAULT_FG = '#e5e7eb';
@@ -148,10 +152,90 @@ function readCellColors(cell: TerminalScreenCell | undefined) {
   };
 }
 
+// Bitmask for Unicode quadrant block elements U+2596–U+259F:
+// bit 0 = UL, bit 1 = UR, bit 2 = LL, bit 3 = LR.
+const QUADRANT_MASKS: readonly number[] = [
+  0b0100, // 0x2596 ▖ LL
+  0b1000, // 0x2597 ▗ LR
+  0b0001, // 0x2598 ▘ UL
+  0b1101, // 0x2599 ▙ UL+LL+LR
+  0b1001, // 0x259A ▚ UL+LR
+  0b0111, // 0x259B ▛ UL+UR+LL
+  0b1011, // 0x259C ▜ UL+UR+LR
+  0b0010, // 0x259D ▝ UR
+  0b0110, // 0x259E ▞ UR+LL
+  0b1110, // 0x259F ▟ UR+LL+LR
+];
+
+/**
+ * Draw Unicode Block Elements (U+2580–U+259F) geometrically with exact
+ * cell-filling rectangles, matching xterm-addon-canvas `customGlyphs: true`.
+ * Returns true if the glyph was drawn geometrically.
+ */
+export function drawBlockElementGlyph(
+  ctx: Pick<CanvasRenderingContext2D, 'save' | 'restore' | 'fillRect' | 'fillStyle' | 'globalAlpha'>,
+  ch: string,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  fg: string
+): boolean {
+  if (ch.length !== 1) return false;
+  const cp = ch.charCodeAt(0);
+  if (cp < 0x2580 || cp > 0x259f) return false;
+
+  ctx.fillStyle = fg;
+  if (cp === 0x2580) {
+    // ▀ upper half
+    ctx.fillRect(x, y, w, h * 0.5);
+  } else if (cp >= 0x2581 && cp <= 0x2587) {
+    // ▁..▇ lower 1/8..7/8
+    const frac = (cp - 0x2580) / 8;
+    const bh = h * frac;
+    ctx.fillRect(x, y + h - bh, w, bh);
+  } else if (cp === 0x2588) {
+    // █ full block
+    ctx.fillRect(x, y, w, h);
+  } else if (cp >= 0x2589 && cp <= 0x258f) {
+    // ▉..▏ left 7/8..1/8
+    const frac = (8 - (cp - 0x2588)) / 8;
+    ctx.fillRect(x, y, w * frac, h);
+  } else if (cp === 0x2590) {
+    // ▐ right half
+    ctx.fillRect(x + w * 0.5, y, w * 0.5, h);
+  } else if (cp >= 0x2591 && cp <= 0x2593) {
+    // ░▒▓ shades (25%, 50%, 75%)
+    const alpha = (cp - 0x2590) * 0.25;
+    ctx.save();
+    ctx.globalAlpha *= alpha;
+    ctx.fillRect(x, y, w, h);
+    ctx.restore();
+  } else if (cp === 0x2594) {
+    // ▔ upper 1/8
+    ctx.fillRect(x, y, w, h / 8);
+  } else if (cp === 0x2595) {
+    // ▕ right 1/8
+    const bw = w / 8;
+    ctx.fillRect(x + w - bw, y, bw, h);
+  } else {
+    // 0x2596..0x259F quadrant blocks
+    const mask = QUADRANT_MASKS[cp - 0x2596];
+    const hw = w * 0.5;
+    const hh = h * 0.5;
+    if (mask & 0b0001) ctx.fillRect(x, y, hw, hh);
+    if (mask & 0b0010) ctx.fillRect(x + hw, y, hw, hh);
+    if (mask & 0b0100) ctx.fillRect(x, y + hh, hw, hh);
+    if (mask & 0b1000) ctx.fillRect(x + hw, y + hh, hw, hh);
+  }
+  return true;
+}
+
 /**
  * Cross-platform visual "eyes" capture: renders the live xterm buffer directly
- * onto an offscreen 2D canvas (preserving ANSI/256/RGB colors, inverse, bold,
- * cursor, and optional 0-based row/column rulers) and encodes a PNG base64.
+ * onto an offscreen 2D canvas (preserving ANSI/256/RGB colors, geometric block
+ * glyphs, inverse, bold, cursor, optional region cropping, and 0-based
+ * row/column rulers) and encodes a PNG base64.
  * Works on macOS, Windows, and Linux with zero OS screenshot permissions.
  */
 export function renderTerminalScreenToImage(
@@ -187,7 +271,10 @@ export function renderTerminalScreenToImage(
   }
 
   const includeRuler = Boolean(request.include_ruler);
-  const metrics = computeTerminalCanvasMetrics(source.cols, source.rows, includeRuler);
+  const region = resolveScreenRegion(source.rows, source.cols, request);
+  const cropRows = Math.max(1, region.rowEnd - region.rowStart + 1);
+  const cropCols = Math.max(1, region.colEnd - region.colStart + 1);
+  const metrics = computeTerminalCanvasMetrics(cropCols, cropRows, includeRuler);
   const canvas = document.createElement('canvas');
   canvas.width = metrics.width;
   canvas.height = metrics.height;
@@ -207,59 +294,65 @@ export function renderTerminalScreenToImage(
     ctx.fillStyle = RULER_BG;
     ctx.fillRect(0, 0, metrics.width, originY - 2);
     ctx.fillRect(0, 0, originX - 2, metrics.height);
-    ctx.font = `10px JetBrains Mono, ui-monospace, SFMono-Regular, monospace`;
+    ctx.font = `10px "JetBrains Mono NL", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace`;
     ctx.fillStyle = RULER_FG;
-    for (let col = 0; col < source.cols; col += 10) {
-      ctx.fillText(String(col), originX + col * metrics.cellWidth, metrics.padY);
+    for (let c = 0; c < cropCols; c += 10) {
+      ctx.fillText(String(region.colStart + c), originX + c * metrics.cellWidth, metrics.padY);
     }
-    for (let row = 0; row < source.rows; row += 1) {
-      const label = String(row).padStart(2, ' ');
-      ctx.fillText(label, metrics.padX, originY + row * metrics.cellHeight + 3);
+    for (let r = 0; r < cropRows; r += 1) {
+      const label = String(region.rowStart + r).padStart(2, ' ');
+      ctx.fillText(label, metrics.padX, originY + r * metrics.cellHeight + 3);
     }
   }
 
   const buffer = source.buffer.active;
-  for (let row = 0; row < source.rows; row += 1) {
+  for (let r = 0; r < cropRows; r += 1) {
+    const row = region.rowStart + r;
     const line = buffer.getLine(buffer.viewportY + row);
     const fallbackText = line?.translateToString(false) ?? '';
-    const y = originY + row * metrics.cellHeight;
-    for (let col = 0; col < source.cols; col += 1) {
+    const y = originY + r * metrics.cellHeight;
+    for (let c = 0; c < cropCols; c += 1) {
+      const col = region.colStart + c;
       const cell = line?.getCell?.(col);
       const ch = cell?.getChars ? cell.getChars() : fallbackText[col] ?? '';
       const width = cell?.getWidth ? cell.getWidth() : 1;
       if (width === 0) continue;
 
       const style = readCellColors(cell);
-      const x = originX + col * metrics.cellWidth;
+      const x = originX + c * metrics.cellWidth;
+      const drawW = metrics.cellWidth * Math.max(1, width);
       if (style.bg !== DEFAULT_BG) {
         ctx.fillStyle = style.bg;
-        ctx.fillRect(x, y, metrics.cellWidth * Math.max(1, width), metrics.cellHeight);
+        ctx.fillRect(x, y, drawW, metrics.cellHeight);
       }
       if (ch && ch !== ' ') {
         ctx.save();
         if (style.dim) ctx.globalAlpha = 0.65;
-        ctx.font = `${style.bold ? 'bold ' : ''}${metrics.fontSize}px JetBrains Mono, ui-monospace, SFMono-Regular, monospace`;
-        ctx.fillStyle = style.fg;
-        ctx.fillText(ch, x, y + 2);
+        if (!drawBlockElementGlyph(ctx, ch, x, y, drawW, metrics.cellHeight, style.fg)) {
+          ctx.font = `${style.bold ? 'bold ' : ''}${metrics.fontSize}px "JetBrains Mono NL", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace`;
+          ctx.fillStyle = style.fg;
+          ctx.fillText(ch, x, y + 2);
+        }
         if (style.underline) {
-          ctx.fillRect(x, y + metrics.cellHeight - 2, metrics.cellWidth * Math.max(1, width), 1);
+          ctx.fillStyle = style.fg;
+          ctx.fillRect(x, y + metrics.cellHeight - 2, drawW, 1);
         }
         ctx.restore();
       }
     }
   }
 
-  // Draw live cursor block
+  // Draw live cursor block if inside the captured region
   if (
-    buffer.cursorX >= 0 &&
-    buffer.cursorX < source.cols &&
-    buffer.cursorY >= 0 &&
-    buffer.cursorY < source.rows
+    buffer.cursorX >= region.colStart &&
+    buffer.cursorX <= region.colEnd &&
+    buffer.cursorY >= region.rowStart &&
+    buffer.cursorY <= region.rowEnd
   ) {
     ctx.fillStyle = CURSOR_COLOR;
     ctx.fillRect(
-      originX + buffer.cursorX * metrics.cellWidth,
-      originY + buffer.cursorY * metrics.cellHeight,
+      originX + (buffer.cursorX - region.colStart) * metrics.cellWidth,
+      originY + (buffer.cursorY - region.rowStart) * metrics.cellHeight,
       metrics.cellWidth,
       metrics.cellHeight
     );
@@ -278,8 +371,8 @@ export function renderTerminalScreenToImage(
     captured_at: new Date().toISOString(),
     width: metrics.width,
     height: metrics.height,
-    rows: source.rows,
-    cols: source.cols,
+    rows: cropRows,
+    cols: cropCols,
     active_buffer: buffer.type,
     mime_type: 'image/png',
     data_base64: dataBase64,

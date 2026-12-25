@@ -64,6 +64,10 @@ const RUN_COMMAND_MAX_OUTPUT_CHARS: usize = 30_000;
 /// context before older superseded frames are masked to a 1-line stub
 /// (matching SWE-agent's M = 5 / Lindenbauer et al. observation-masking sweet spot).
 const TERMINAL_OBSERVATION_WINDOW: usize = 5;
+/// Stricter verbatim cap for giant un-diffed full-viewport snapshots (>= 6000 chars)
+/// so wide-terminal TUI loops do not carry ~80K chars of superseded full screens.
+const TERMINAL_LARGE_FULL_SCREEN_WINDOW: usize = 2;
+const TERMINAL_LARGE_FULL_SCREEN_MIN_CHARS: usize = 6_000;
 const TERMINAL_OBSERVATION_MASK_MIN_CHARS: usize = 360;
 
 /// Number of most-recent verbose `SKILL.md` bodies kept verbatim in LLM
@@ -218,7 +222,25 @@ fn is_terminal_observation_tool(name: &str) -> bool {
             | "wait_for_terminal_change"
             | "watch_terminal"
             | "read_terminal"
+            | "capture_terminal_image"
+            | "extract_terminal_regions"
     )
+}
+
+fn is_large_full_screen_observation(content: &str) -> bool {
+    if content.len() < TERMINAL_LARGE_FULL_SCREEN_MIN_CHARS {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(content)
+        .ok()
+        .is_some_and(|v| {
+            let screen = v.get("screen").unwrap_or(&v);
+            let diff_applied = screen
+                .get("diff_applied")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            !diff_applied && screen.get("viewport_text").is_some()
+        })
 }
 
 fn is_browser_observation_tool(name: &str) -> bool {
@@ -392,6 +414,7 @@ fn masked_contents_for_llm<'a>(
     let mut keep_skill_indices = std::collections::HashSet::new();
     let mut skill_labels: HashMap<usize, String> = HashMap::new();
     let mut seen_terminal = 0usize;
+    let mut seen_large_full_screens = 0usize;
     let mut seen_browser = 0usize;
     let mut seen_skills = 0usize;
 
@@ -401,7 +424,14 @@ fn masked_contents_for_llm<'a>(
         }
         let tool_name = m.tool_name.as_deref();
         if tool_name.is_some_and(is_terminal_observation_tool) {
-            if seen_terminal < keep_recent {
+            if is_large_full_screen_observation(&m.content) {
+                let large_cap = keep_recent.min(TERMINAL_LARGE_FULL_SCREEN_WINDOW);
+                if seen_terminal < keep_recent && seen_large_full_screens < large_cap {
+                    keep_terminal_indices.insert(idx);
+                }
+                seen_large_full_screens += 1;
+                seen_terminal += 1;
+            } else if seen_terminal < keep_recent {
                 keep_terminal_indices.insert(idx);
                 seen_terminal += 1;
             }
@@ -3039,14 +3069,14 @@ impl AgentEngineInner {
             prompt.push_str(
                 "\nInteractive terminals:\n\
                 When terminal output is needed, use read_terminal to consume the PTY output incrementally. \
-                When the current TUI screen is needed, use get_terminal_screen to inspect the live xterm active buffer, terminal modes, human_idle_ms, and OSC 133 shell_state (pass SinceFingerprint for compact row diffs or IncludeRowNumbers=true for indexed rows). \
-                When visual layout, color emphasis, or charts matter, call capture_terminal_image to render the live xterm viewport to a PNG image file. \
+                When the current TUI screen is needed, use get_terminal_screen to inspect the live xterm active buffer, terminal modes, human_idle_ms, estimated_tick_ms, and OSC 133 shell_state (pass SinceFingerprint for compact changed_rows + changed_cells diffs, RowStart/RowEnd/ColStart/ColEnd to slice wide viewports without truncation, or IncludeRowNumbers=true for indexed rows). \
+                When visual layout, color emphasis, or charts matter, call capture_terminal_image (optionally cropped with RowStart/RowEnd/ColStart/ColEnd) to render the live xterm viewport to a PNG image file. \
                 To point the user at specific lines or columns during co-op debugging (even in Watch read-only mode), call highlight_terminal_region. \
                 To react to the screen changing instead of polling it, call wait_for_terminal_change (set IncludeScreen=true to receive the updated screen in the same call). \
-                To wait at zero token cost for a long command to finish (OSC 133 exit code) or a persistent output/screen pattern to appear, call watch_terminal (do NOT use watch_terminal in tight interactive loops or for transient sub-second counters — use write_terminal with paced Wait:<ms> steps inside Keys and WaitForChangeMs + IncludeScreen=true instead). \
+                To wait at zero token cost for a long command to finish (OSC 133 exit code) or a persistent output/screen pattern to appear, call watch_terminal (do NOT use watch_terminal in tight interactive loops or for transient sub-second counters — use write_terminal with WaitUntil local screen triggers, paced Wait:<ms> steps inside Keys, and WaitForChangeMs + IncludeScreen=true + SinceFingerprint instead). \
                 When asked about text the user highlighted, use terminal_selection to retrieve the current selection for the intended terminal. \
                 If asked to revise that excerpt, terminal_selection_writeback stages the result in the unsent composer only; it never types into a PTY or sends the message. \
-                Use write_terminal to send input to a TUI: prefer Keys (e.g. [\"Up\", \"Enter\", \"Ctrl+c\"]) over raw arrow escape codes so DECCKM/application-cursor mode is handled automatically, pass ExpectBuffer=\"alternate\" when driving a full-screen TUI so keys cannot leak into a shell if the TUI exits, and set WaitForChangeMs + IncludeScreen=true to send input and observe the updated screen in one call. Respect terminal Co-op modes (Watch blocks writes, Co-pilot asks user approval, Drive yields with human_took_control if the user types). Keep open_terminal for opening terminals or launching shell commands. \
+                Use write_terminal to send input to a TUI: prefer Keys (e.g. [\"Up\", \"Enter\", \"Ctrl+c\"]) over raw arrow escape codes so DECCKM/application-cursor mode is handled automatically, pass ExpectBuffer=\"alternate\" when driving a full-screen TUI so keys cannot leak into a shell if the TUI exits, pass WaitUntil={Pattern, TimeoutMs, RowStart/RowEnd/ColStart/ColEnd} when you want a local frame-rate reflex to fire Keys the instant a screen condition appears, and set WaitForChangeMs + IncludeScreen=true (+ SinceFingerprint / region bounds) to act and observe in one call. For tight live-clock TUI control (games, fast dashboards), consider delegating the reactive loop to a fast subagent (System 1) reading compact diffs/regions while keeping high-level strategy on the main agent (System 2). Respect terminal Co-op modes (Watch blocks writes, Co-pilot asks user approval, Drive yields with human_took_control if the user types). Keep open_terminal for opening terminals or launching shell commands. \
                 These tools read terminal state internally; do not substitute screenshots or source-file/log searches for live terminal output.\n",
             );
         } else {

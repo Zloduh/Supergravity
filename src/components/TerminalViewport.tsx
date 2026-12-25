@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Terminal as XTermApi } from 'xterm';
+import type { CanvasAddon as CanvasAddonApi } from 'xterm-addon-canvas';
 import type { FitAddon as FitAddonApi } from 'xterm-addon-fit';
 import {
   useTerminalStore,
@@ -9,6 +10,7 @@ import {
 import { useAppStore } from '../stores/appStore';
 import { useConversationStore } from '../stores/conversationStore';
 import {
+  onTerminalFastSync,
   onTerminalStateRequest,
   respondTerminalState,
   reportTerminalScreenChange,
@@ -51,6 +53,7 @@ interface ViewportEntry {
   >;
   term: XTermApi | null;
   fitAddon: FitAddonApi | null;
+  canvasAddon: CanvasAddonApi | null;
   outputUnsubscribe: (() => void) | null;
   clearUnsubscribe: (() => void) | null;
   dataSubscription: { dispose: () => void } | null;
@@ -67,7 +70,10 @@ interface ViewportEntry {
   resizeInFlight: boolean;
   ready: Promise<void>;
   screenChangeScheduler: ScreenChangeScheduler | null;
+  fastSyncActive: boolean;
   lastScreenFingerprint: string | null;
+  screenChangeTimestamps: number[];
+  screenChangeSeq: number;
   screenLinesCache: Map<string, CachedScreenFrame>;
 }
 
@@ -75,6 +81,7 @@ const entries = new Map<string, ViewportEntry>();
 let selectedSurface: TerminalSurface | null = null;
 let selectedTerminalId: string | null = null;
 const MAX_FIT_RETRIES = 30;
+const FONT_LOAD_TIMEOUT_MS = 1500;
 
 function computeScreenFingerprint(term: XTermApi): string {
   const buffer = term.buffer.active;
@@ -153,12 +160,18 @@ function flushScreenChangeReport(entry: ViewportEntry) {
   if (!conversationId) return;
   // Only mark the fingerprint as seen once the change was actually reported,
   // so an unowned change is not suppressed for the next owner.
+  const nowMs = Date.now();
   entry.lastScreenFingerprint = fingerprint;
+  entry.screenChangeSeq += 1;
+  entry.screenChangeTimestamps.push(nowMs);
+  if (entry.screenChangeTimestamps.length > 16) {
+    entry.screenChangeTimestamps.shift();
+  }
   void reportTerminalScreenChange({
     terminal_id: entry.terminalId,
     conversation_id: conversationId,
     fingerprint,
-    changed_at_ms: Date.now(),
+    changed_at_ms: nowMs,
   }).catch(() => {
     // The bridge is best-effort; a failed report simply means the agent
     // falls back to read_terminal or a screen poll.
@@ -175,6 +188,7 @@ function scheduleScreenChangeReport(entry: ViewportEntry) {
         maxWaitMs: SCREEN_CHANGE_MAX_WAIT_MS,
       }
     );
+    entry.screenChangeScheduler.setFastMode(entry.fastSyncActive);
   }
   entry.screenChangeScheduler.schedule();
 }
@@ -328,6 +342,13 @@ function attachSelectedHost(entry: ViewportEntry) {
     if (!entry.opened) {
       term.open(host);
       entry.opened = true;
+      if (entry.canvasAddon) {
+        try {
+          term.loadAddon(entry.canvasAddon);
+        } catch {
+          entry.canvasAddon = null;
+        }
+      }
     } else if (term.element?.parentElement !== host && term.element) {
       host.appendChild(term.element);
     }
@@ -347,6 +368,7 @@ function createEntry(terminalId: string): ViewportEntry {
     hosts: new Map(),
     term: null,
     fitAddon: null,
+    canvasAddon: null,
     outputUnsubscribe: null,
     clearUnsubscribe: null,
     dataSubscription: null,
@@ -363,23 +385,31 @@ function createEntry(terminalId: string): ViewportEntry {
     resizeInFlight: false,
     ready: Promise.resolve(),
     screenChangeScheduler: null,
+    fastSyncActive: false,
     lastScreenFingerprint: null,
+    screenChangeTimestamps: [],
+    screenChangeSeq: 0,
     screenLinesCache: new Map(),
   };
   entries.set(terminalId, entry);
 
   entry.ready = (async () => {
-    const [{ Terminal: XTerm }, { FitAddon }, { WebLinksAddon }] = await Promise.all([
+    const [{ Terminal: XTerm }, { FitAddon }, { WebLinksAddon }, { CanvasAddon }] = await Promise.all([
       import('xterm'),
       import('xterm-addon-fit'),
       import('xterm-addon-web-links'),
+      import('xterm-addon-canvas'),
     ]);
     if (entry.disposed) return;
 
     const term = new XTerm({
       cursorBlink: true,
       fontSize: 13,
-      fontFamily: 'JetBrains Mono, Fira Code, ui-monospace, SFMono-Regular, monospace',
+      fontFamily: '"JetBrains Mono NL", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+      // Draw block/shade/box glyphs with xterm's built-in vector renderer
+      // instead of relying on font glyph coverage, so TUI logos and
+      // progress bars render identically regardless of installed fonts.
+      customGlyphs: true,
       scrollback: useAppStore.getState().config.terminal.scrollback ?? 5000,
       convertEol: false,
       theme: {
@@ -399,6 +429,7 @@ function createEntry(terminalId: string): ViewportEntry {
     term.loadAddon(webLinksAddon);
     entry.term = term;
     entry.fitAddon = fitAddon;
+    entry.canvasAddon = new CanvasAddon();
 
     entry.dataSubscription = term.onData((data: string) => {
       void useTerminalStore.getState().writeToTerminal(terminalId, data);
@@ -436,6 +467,7 @@ function createEntry(terminalId: string): ViewportEntry {
       entry.initiallyTruncated = false;
       cancelScreenChangeTimer(entry);
       entry.lastScreenFingerprint = null;
+      entry.screenChangeTimestamps = [];
       entry.screenLinesCache.clear();
       for (const host of entry.hosts.values()) {
         host.onTruncation(false);
@@ -450,7 +482,19 @@ function createEntry(terminalId: string): ViewportEntry {
       host.onTruncation(entry.initiallyTruncated);
     }
     if (!entry.fontsReady) {
-      void document.fonts.ready.then(() => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const fontLoad =
+        typeof document.fonts.load === 'function'
+          ? Promise.all([
+              document.fonts.load('400 13px "JetBrains Mono NL"'),
+              document.fonts.load('700 13px "JetBrains Mono NL"'),
+            ]).catch(() => undefined)
+          : document.fonts.ready.catch(() => undefined);
+      const timedOut = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, FONT_LOAD_TIMEOUT_MS);
+      });
+      void Promise.race([fontLoad, timedOut]).finally(() => {
+        if (timer !== null) clearTimeout(timer);
         if (entry.disposed) return;
         entry.fontsReady = true;
         attachSelectedHost(entry);
@@ -477,12 +521,14 @@ function disposeEntry(entry: ViewportEntry) {
   entry.resizeObserver?.disconnect();
   cancelScheduledFit(entry);
   cancelScreenChangeTimer(entry);
+  entry.screenChangeTimestamps = [];
   entry.screenLinesCache.clear();
   entry.outputUnsubscribe?.();
   entry.clearUnsubscribe?.();
   entry.dataSubscription?.dispose();
   entry.selectionSubscription?.dispose();
   useTerminalStore.getState().setTerminalSelection(entry.terminalId, '');
+  entry.canvasAddon = null;
   entry.term?.dispose();
   entry.hosts.clear();
 }
@@ -594,6 +640,7 @@ export function TerminalViewportManager() {
 
     let disposed = false;
     let unlisten: (() => void) | null = null;
+    let unlistenFastSync: (() => void) | null = null;
     const reportError = (error: unknown) => {
       useTerminalStore.setState({
         error: `Terminal state bridge failed: ${formatTauriError(error)}`,
@@ -644,10 +691,24 @@ export function TerminalViewportManager() {
                 request,
                 entry.term,
                 entry.initiallyTruncated,
-                entry.screenLinesCache
+                entry.screenLinesCache,
+                {
+                  changeTimestamps: entry.screenChangeTimestamps,
+                  changeSeq: entry.screenChangeSeq,
+                }
               ),
             };
           } else if (request.request_type === 'image') {
+            // Ensure the bundled terminal font is loaded before canvas drawing
+            // so captured PNGs use the same glyphs as the live viewport.
+            if (typeof document !== 'undefined' && document.fonts) {
+              await Promise.all([
+                document.fonts.load('13px "JetBrains Mono NL"'),
+                document.fonts.load('bold 13px "JetBrains Mono NL"'),
+                document.fonts.load('13px "JetBrains Mono"'),
+                document.fonts.load('bold 13px "JetBrains Mono"'),
+              ]).catch(() => undefined);
+            }
             response = {
               kind: 'image',
               image: renderTerminalScreenToImage(
@@ -754,9 +815,26 @@ export function TerminalViewportManager() {
       reportError
     );
 
+    void onTerminalFastSync((event) => {
+      const entry = entries.get(event.terminal_id);
+      if (!entry || entry.disposed) return;
+      entry.fastSyncActive = Boolean(event.fast);
+      entry.screenChangeScheduler?.setFastMode(entry.fastSyncActive);
+    }).then(
+      (stopListening) => {
+        if (disposed) {
+          stopListening();
+        } else {
+          unlistenFastSync = stopListening;
+        }
+      },
+      reportError
+    );
+
     return () => {
       disposed = true;
       unlisten?.();
+      unlistenFastSync?.();
     };
   }, []);
 
