@@ -25,6 +25,15 @@ mod tests {
         assert_eq!(resolve_policy_value(Some(""), "deny"), "deny");
         assert_eq!(resolve_policy_value(None, "ASK"), "ask");
     }
+
+    #[test]
+    fn dotdot_through_missing_dirs_cannot_escape_root() {
+        let ws = tempfile::TempDir::new().unwrap();
+        let root = ws.path().to_string_lossy().to_string();
+        let escape = format!("{root}/nope/../../etc/passwd");
+        assert!(!super::path_is_within_root(&escape, &root));
+        assert!(super::path_is_within_root(&format!("{root}/a/b/../c.txt"), &root));
+    }
 }
 
 pub(super) fn path_is_within_scope(path: &str, scope: &str) -> bool {
@@ -52,27 +61,18 @@ pub(super) fn normalize_path(path: &str) -> PathBuf {
         }
     };
     let mut result = base;
-    let mut stack: Vec<&std::ffi::OsStr> = Vec::new();
     for component in p.components().skip(ancestor.components().count()) {
         match component {
-            std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                if let Some(last) = stack.last() {
-                    if *last != std::path::Component::ParentDir.as_os_str() {
-                        stack.pop();
-                    } else {
-                        stack.push(component.as_os_str());
-                    }
+                if result.file_name().is_some() {
+                    result.pop();
                 } else {
-                    stack.push(component.as_os_str());
+                    result.push("..");
                 }
             }
-            std::path::Component::Normal(c) => stack.push(c),
+            std::path::Component::Normal(c) => result.push(c),
             _ => {}
         }
-    }
-    for c in &stack {
-        result.push(c);
     }
     result
 }

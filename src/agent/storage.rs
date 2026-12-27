@@ -1,5 +1,6 @@
 //! Encrypted conversation persistence, brain-directory layout, and artifact mirroring.
 
+use ring::rand::{SecureRandom, SystemRandom};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -79,7 +80,7 @@ impl AgentEngineInner {
             return Some(key);
         }
         let mut key = [0u8; 32];
-        if getrandom::fill(&mut key).is_ok() {
+        if SystemRandom::new().fill(&mut key).is_ok() {
             let key_path = Self::brain_key_path();
             let _ = crate::fs::write_atomic_sync(&key_path, &key, true);
             return Some(Zeroizing::new(key.to_vec()));
@@ -94,7 +95,7 @@ impl AgentEngineInner {
 
     pub(super) fn encrypt_aead(key: &LessSafeKey, plaintext: &[u8]) -> Option<Vec<u8>> {
         let mut nonce_bytes = [0u8; 12];
-        if getrandom::fill(&mut nonce_bytes).is_err() {
+        if SystemRandom::new().fill(&mut nonce_bytes).is_err() {
             return None;
         }
         let nonce = Nonce::try_assume_unique_for_key(&nonce_bytes).ok()?;
@@ -145,7 +146,10 @@ impl AgentEngineInner {
         let meta_path = dir.join("metadata.json");
         let meta_bytes = Self::ensure_brain_key()
             .and_then(|key| Self::encrypt_aead(&Self::aes_key(&key), meta_json.as_bytes()))
-            .unwrap_or_else(|| meta_json.into_bytes());
+            .unwrap_or_else(|| {
+                tracing::warn!(conversation = %conv.id, "brain key unavailable; saving metadata unencrypted");
+                meta_json.into_bytes()
+            });
         Self::atomic_write(&meta_path, &meta_bytes).await?;
 
         let transcript_path = dir.join("transcript.jsonl");
@@ -162,7 +166,10 @@ impl AgentEngineInner {
         }
         let transcript_bytes = Self::load_brain_key()
             .and_then(|key| Self::encrypt_aead(&Self::aes_key(&key), lines.as_bytes()))
-            .unwrap_or_else(|| lines.into_bytes());
+            .unwrap_or_else(|| {
+                tracing::warn!(conversation = %conv.id, "brain key unavailable; saving transcript unencrypted");
+                lines.into_bytes()
+            });
         Self::atomic_write(&transcript_path, &transcript_bytes).await?;
         Ok(())
     }

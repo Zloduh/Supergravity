@@ -194,3 +194,34 @@ async fn janitor_respects_max_brain_dir_mb() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn restore_artifact_rejects_sidecar_escaping_through_missing_dirs() {
+    with_engine(|agent, home, conv_id| async move {
+        write_brain_file(&home, &conv_id, "_trash/123_evil.md", "pwned");
+        write_brain_file(
+            &home,
+            &conv_id,
+            "_trash/123_evil.trashinfo",
+            r#"{"original_path":"x/y/../../../../../escaped.md"}"#,
+        );
+        let trash = brain_dir(&home, &conv_id).join("_trash/123_evil.md");
+        let res = agent.restore_artifact(&conv_id, &trash.to_string_lossy()).await;
+        assert!(res.is_err(), "escape must be rejected: {res:?}");
+        assert!(!home.join("escaped.md").exists());
+        assert!(trash.exists());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn restore_artifact_rejects_source_outside_trash() {
+    with_engine(|agent, home, conv_id| async move {
+        let outside = home.join("outside.md");
+        std::fs::write(&outside, "keep").unwrap();
+        let res = agent.restore_artifact(&conv_id, &outside.to_string_lossy()).await;
+        assert!(res.is_err());
+        assert!(outside.exists());
+    })
+    .await;
+}

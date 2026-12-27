@@ -1983,36 +1983,18 @@ impl AgentEngine {
         } else {
             String::new()
         };
+        let brain_dir = AgentEngineInner::brain_dir(conversation_id);
+        if !path_is_within_root(trash_path, &brain_dir.join("_trash").to_string_lossy()) {
+            return Err(anyhow::anyhow!("Not a trashed artifact of this conversation: {}", trash_path));
+        }
         let dest = if !original_path.is_empty() {
-            let brain_dir = AgentEngineInner::brain_dir(conversation_id);
-            let canonical_brain = match brain_dir.canonicalize() {
-                Ok(c) => c,
-                Err(_) => brain_dir.clone(),
-            };
-            let candidate = PathBuf::from(original_path.clone());
+            let candidate = PathBuf::from(&original_path);
             let resolved = if candidate.is_absolute() {
-                // Absolute paths are allowed only when they resolve inside the
-                // brain directory; anything else is a redirect attack.
                 candidate
             } else {
                 brain_dir.join(&candidate)
             };
-            let canonical_dest = match resolved.canonicalize() {
-                Ok(c) => c,
-                Err(_) => {
-                    // File may not exist yet (e.g. restoring from trash).
-                    // Canonicalize the parent directory instead.
-                    match resolved
-                        .parent()
-                        .and_then(|p| p.canonicalize().ok())
-                    {
-                        Some(canonical_parent) => canonical_parent
-                            .join(resolved.file_name().unwrap_or_default()),
-                        None => resolved.clone(),
-                    }
-                }
-            };
-            if !canonical_dest.starts_with(&canonical_brain) {
+            if !path_is_within_root(&resolved.to_string_lossy(), &brain_dir.to_string_lossy()) {
                 return Err(anyhow::anyhow!(
                     "Restore target escapes the conversation brain directory: {}",
                     original_path
@@ -2020,7 +2002,7 @@ impl AgentEngine {
             }
             resolved
         } else {
-            AgentEngineInner::brain_dir(conversation_id).join(
+            brain_dir.join(
                 src.file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
@@ -2835,13 +2817,11 @@ impl AgentEngineInner {
             Some(c) => self.resolve_conversation_project(c).await,
             None => None,
         };
-        let policy = proj_opt
-            .as_ref()
-            .and_then(|p| p.settings.file_access_policy.as_deref())
-            .filter(|s| !s.is_empty() && *s != "inherit")
-            .unwrap_or(agent_cfg.non_workspace_file_access.as_str())
-            .to_lowercase();
-        if policy == "allow" || policy.is_empty() {
+        let policy = resolve_policy_value(
+            proj_opt.as_ref().and_then(|p| p.settings.file_access_policy.as_deref()),
+            &agent_cfg.non_workspace_file_access,
+        );
+        if policy == "allow" {
             return Ok(());
         }
         if AgentEngineInner::is_valid_conversation_id(conversation_id) {
@@ -2859,14 +2839,12 @@ impl AgentEngineInner {
                 allowed_roots.push(ws.to_string());
             }
         }
-        if let Some(conv) = self.conversations.read().await.get(conversation_id).cloned() {
-            allowed_roots.extend(conv.worktree_paths.clone());
-            if let Some(proj) = self.resolve_conversation_project(&conv).await {
-                for f in proj.folders {
-                    allowed_roots.push(f.path);
-                }
-                allowed_roots.extend(proj.settings.allowed_paths);
-            }
+        if let Some(conv) = conv_opt {
+            allowed_roots.extend(conv.worktree_paths);
+        }
+        if let Some(proj) = proj_opt {
+            allowed_roots.extend(proj.folders.into_iter().map(|f| f.path));
+            allowed_roots.extend(proj.settings.allowed_paths);
         }
         // No configured boundary means no allow: without roots, nothing is inside the workspace.
         if !allowed_roots.is_empty()

@@ -98,8 +98,6 @@ base64 = "0.22"
 # Hex
 hex = "0.4"
 
-# Random bytes for encryption nonces and key generation
-getrandom = "0.3"
 
 # Notify for file watching
 notify = { version = "6.1", features = ["mio"] }
