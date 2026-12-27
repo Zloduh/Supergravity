@@ -5,6 +5,31 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.38] - 2026-12-27
+
+### Summary
+
+Security update that closes two ways a misled agent could write files outside the folders it is allowed to touch.
+
+### Fixed
+
+- **File access boundary bypass:** Paths that used `..` after a folder that did not exist yet (for example `workspace/missing/../../etc/passwd`) were treated as inside the workspace. Agent file tools now resolve these paths correctly and deny them.
+- **Restore from Trash could write anywhere:** A crafted trash record could make **Restore** move a file to any location your user account can write, such as your shell startup file. Restore now accepts only files in the conversation's trash and only restores them inside that conversation's folder.
+
+### Changed
+
+- **Empty file-access setting now denies:** If the non-workspace file access setting is empty, access outside your project folders is denied instead of allowed. `allow`, `ask`, and `deny` behave as before.
+- **Unencrypted save warning:** If the conversation encryption key cannot be used, Supergravity still saves the conversation but now logs a warning instead of silently writing it unencrypted.
+
+### Upgrade and compatibility notes
+
+- None for normal setups. If you rely on an empty non-workspace file access value to allow access everywhere, set it to `allow` explicitly.
+
+### Known issues
+
+- Windows-only behavior remains unverified on a real Windows host: `pwsh` banner readiness, ConPTY pseudo-terminals, and `cmd /C` quoting normalization remain pending.
+- PDF preview via native embed remains unverified on Windows WebView2.
+
 ## [0.1.37] - 2026-12-25
 
 ### Summary
