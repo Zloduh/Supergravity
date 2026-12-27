@@ -1339,6 +1339,10 @@ impl TerminalManager {
 
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
+        // GUI launches (Finder/Dock) inherit no locale; without UTF-8 the shell mangles block glyphs.
+        if ["LANG", "LC_ALL", "LC_CTYPE"].iter().all(|k| std::env::var_os(k).is_none()) {
+            command.env("LANG", "en_US.UTF-8");
+        }
         for (k, v) in env_vars {
             command.env(k, v);
         }

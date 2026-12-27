@@ -131,3 +131,7 @@ export function onTerminalFastSync(
 ): Promise<UnlistenFn> {
   return safeListen<TerminalFastSyncEvent>('terminal-fast-sync', handler);
 }
+
+export function logFrontend(level: 'info' | 'error', message: string): Promise<void> {
+  return safeInvoke<void>('log_frontend', { level, message });
+}

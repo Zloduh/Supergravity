@@ -302,6 +302,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::set_terminal_coop_mode,
             commands::terminal::resize_terminal,
             commands::terminal::kill_terminal,
+            commands::terminal::log_frontend,
             commands::terminal::list_terminals,
             commands::terminal::focus_terminal_for_conversation,
             commands::terminal::clear_ui_focused_terminal,

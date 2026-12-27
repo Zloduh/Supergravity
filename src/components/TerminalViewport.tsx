@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Terminal as XTermApi } from 'xterm';
 import type { CanvasAddon as CanvasAddonApi } from 'xterm-addon-canvas';
+import { logFrontend } from '../ipc/terminal';
+import { detectRenderer, loadCanvasRenderer, type RendererReporter } from '../terminal/rendererDiagnostics';
 import type { FitAddon as FitAddonApi } from 'xterm-addon-fit';
 import {
   useTerminalStore,
@@ -219,6 +221,13 @@ function cancelScheduledFit(entry: ViewportEntry) {
   entry.animationFrame = null;
 }
 
+const reportRenderer: RendererReporter = (level, message) => {
+  const line = `[terminal] ${message}`;
+  if (level === 'error') console.error(line);
+  else console.info(line);
+  void logFrontend(level, line).catch(() => {});
+};
+
 function notifyFallback(entry: ViewportEntry) {
   for (const host of entry.hosts.values()) {
     host.onFallback();
@@ -342,13 +351,11 @@ function attachSelectedHost(entry: ViewportEntry) {
     if (!entry.opened) {
       term.open(host);
       entry.opened = true;
-      if (entry.canvasAddon) {
-        try {
-          term.loadAddon(entry.canvasAddon);
-        } catch {
-          entry.canvasAddon = null;
-        }
+      const canvasAddon = entry.canvasAddon;
+      if (canvasAddon && !loadCanvasRenderer(() => term.loadAddon(canvasAddon), reportRenderer)) {
+        entry.canvasAddon = null;
       }
+      reportRenderer('info', `terminal ${entry.terminalId} renderer: ${detectRenderer(term.element)}`);
     } else if (term.element?.parentElement !== host && term.element) {
       host.appendChild(term.element);
     }

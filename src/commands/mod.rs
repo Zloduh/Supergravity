@@ -136,6 +136,14 @@ pub mod terminal {
     use super::*;
 
     #[tauri::command(rename_all = "snake_case")]
+    pub fn log_frontend(level: String, message: String) {
+        match level.as_str() {
+            "error" => tracing::error!(target: "frontend", "{message}"),
+            _ => tracing::info!(target: "frontend", "{message}"),
+        }
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
     pub async fn spawn_terminal(
         state: State<'_, AppState>,
         request: crate::terminal::SpawnTerminalRequest,
