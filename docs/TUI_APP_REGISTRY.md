@@ -4,36 +4,41 @@ A registry of known terminal user interface (TUI) applications that the
 agent can consult to know which app it is looking at and what its screen
 means.
 
-The registry is product knowledge, not user settings: it is a compiled-in
-static table, not a runtime config file. Detection is a pure function of a
-screen snapshot plus the registry. Unknown apps are reported as unknown,
-never guessed.
-
-First-pass coverage: vim, k9s, htop, lazygit. Later entries build on this:
-input-mode detection (entry 2) reads `modes`, screen-region parsing
-(entry 3) reads `regions`, the co-presence loop (entry 6) reads everything.
+Built-in defaults (`vim`, `k9s`, `btop`) are compiled in, and custom apps can
+be persisted at runtime via `tui_registry_add` / `tui_registry_remove` into
+`tui_registry.json` next to `config.toml`. Detection is a pure function of a
+screen snapshot (text + optional foreground colors) plus the registry. Unknown
+apps are reported as unknown, never guessed.
 
 ## Schema
 
 Each app definition carries:
 
 - `name` — the app's canonical name as it appears in screens and docs.
-- `detection` — ordered patterns matched against screen lines. Each pattern
-  has a `pattern` (regex) and a `weight`. The first app whose patterns match
-  wins; the matched line is returned as evidence.
-- `modes` — named modes with a detection pattern each (used by entry 2).
-- `keybindings` — semantic action names mapped to raw keystroke sequences
-  (used by entries 5 and 6).
-- `regions` — named screen regions with row/column bounds (populated by
-  entry 3; empty in the first pass).
+- `detection` — patterns matched against screen lines. Each pattern has a
+  `pattern` (regex), a `weight`, and optional `colors` (ANSI foreground color
+  indices). Weights are summed per app and the **highest total weight** wins;
+  matched lines are returned as evidence.
+- `modes` — named modes with a detection regex each. Non-`normal` modes are
+  evaluated in declared order (put the most specific modes first, e.g.
+  `game_over` before `paused` / `running`); `normal` is checked last as the
+  catch-all.
+- `keybindings` — semantic action names mapped to raw keystroke sequences.
+- `regions` — named screen regions with 0-based inclusive `row_start`,
+  `row_end`, optional `col_start` / `col_end`, and optional `anchor`:
+  - `top` (default) — fixed 0-based rows from the top of the viewport.
+  - `bottom` — anchored to the bottom of the viewport using 24-row reference
+    offsets (e.g. row `23` maps to the last row of any terminal height).
+  - `scale` — proportionally scaled by `actual_rows / 24` (for full-height
+    dashboards such as `btop`).
 
 ## Detection
 
-`detect_app(snapshot)` scans the snapshot's `viewport_text` line by line
-against every app's patterns. It returns:
+`detect_app_with_colors(registry, viewport_text, viewport_colors)` scans the
+snapshot line by line against every app's patterns and picks the app with the
+highest total matched weight. It returns:
 
-- `Some(app, evidence)` when at least one pattern matches, with the matched
-  line and pattern as evidence.
+- `Some(app)` with `confidence` and evidence when at least one pattern matches.
 - `None` when nothing matches, listing the apps that were scanned.
 
 Detection never guesses. A screen that matches no registered app is
@@ -41,12 +46,16 @@ reported as an unknown app, not as the closest known one.
 
 ## Agent surface
 
-The `identify_terminal_app` tool fetches a live screen snapshot for a
-terminal and runs detection, returning the app definition (modes,
-keybindings) or an honest "unknown" with the scanned app list.
+- `identify_terminal_app` — detects the active TUI app and returns its modes
+  and keybindings (or an honest unknown listing scanned apps).
+- `detect_terminal_mode` — detects the active input mode of the matched app.
+- `extract_terminal_regions` — extracts each registered region honoring its
+  `anchor` (`top`, `bottom`, or `scale`).
+- `tui_registry_list`, `tui_registry_add`, `tui_registry_remove` — inspect and
+  manage persisted `tui_registry.json` entries.
 
 ## Tests
 
-Rust unit tests feed synthetic screen text for each registered app and mode
-and assert detection, plus a negative test asserting an unregistered screen
-returns `None`.
+Rust unit tests in `src/terminal/app_registry.rs` verify detection, color-gated
+patterns, mode precedence, and `top`/`bottom`/`scale` region extraction across
+varying terminal heights.

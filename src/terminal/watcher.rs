@@ -64,6 +64,31 @@ impl TerminalManager {
         max_chars: usize,
         cancel_token: Option<CancellationToken>,
     ) -> TerminalScreenChangeWaitResult {
+        self.wait_for_terminal_change_with_screen_options(
+            conversation_id,
+            terminal_id,
+            timeout_ms,
+            include_screen,
+            max_chars,
+            None,
+            super::TerminalRegionBounds::default(),
+            cancel_token,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn wait_for_terminal_change_with_screen_options(
+        &self,
+        conversation_id: &str,
+        terminal_id: Option<&str>,
+        timeout_ms: u64,
+        include_screen: bool,
+        max_chars: usize,
+        since_fingerprint: Option<&str>,
+        region: super::TerminalRegionBounds,
+        cancel_token: Option<CancellationToken>,
+    ) -> TerminalScreenChangeWaitResult {
         let target = self
             .resolve_terminal_target(conversation_id, terminal_id)
             .await;
@@ -184,8 +209,20 @@ impl TerminalManager {
                 max_chars.min(40_000)
             };
             result.screen = Some(
-                self.request_terminal_screen(conversation_id, Some(&terminal_id), bounded)
-                    .await,
+                self.request_terminal_screen_with_options(
+                    conversation_id,
+                    Some(&terminal_id),
+                    super::TerminalScreenOptions {
+                        max_chars: bounded,
+                        since_fingerprint,
+                        include_row_numbers: false,
+                        trim_trailing_spaces: true,
+                        region,
+                        skip_cache: false,
+                        find_pattern: None,
+                    },
+                )
+                .await,
             );
         }
 
@@ -651,6 +688,7 @@ impl TerminalManager {
                             trim_trailing_spaces: true,
                             region: super::TerminalRegionBounds::default(),
                             skip_cache: false,
+                            find_pattern: None,
                         },
                     )
                     .await,

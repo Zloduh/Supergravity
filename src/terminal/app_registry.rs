@@ -49,6 +49,20 @@ pub struct KeybindingDef {
     pub keys: String,
 }
 
+/// How a region's 0-based row bounds map onto terminals taller or shorter than
+/// the 24-row reference height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionAnchor {
+    /// Fixed 0-based row indices from the top of the screen (default).
+    #[default]
+    Top,
+    /// Anchored to the bottom of the screen (offset from row 23 in a 24-row reference).
+    Bottom,
+    /// Proportionally scaled by `actual_rows / 24` (for full-height dashboards like btop).
+    Scale,
+}
+
 /// A named screen region with row/column bounds. Bounds are 0-based and
 /// inclusive on both ends.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,8 +70,16 @@ pub struct RegionDef {
     pub name: String,
     pub row_start: u16,
     pub row_end: u16,
+    #[serde(default)]
     pub col_start: u16,
+    #[serde(default = "default_col_end")]
     pub col_end: u16,
+    #[serde(default)]
+    pub anchor: RegionAnchor,
+}
+
+fn default_col_end() -> u16 {
+    u16::MAX
 }
 
 /// The extracted text of one screen region.
@@ -199,8 +221,26 @@ fn md(name: &str, detect: &str) -> ModeDef {
 fn kb(action: &str, keys: &str) -> KeybindingDef {
     KeybindingDef { action: action.to_string(), keys: keys.to_string() }
 }
+#[cfg(test)]
 fn rd(name: &str, row_start: u16, row_end: u16) -> RegionDef {
-    RegionDef { name: name.to_string(), row_start, row_end, col_start: 0, col_end: u16::MAX }
+    RegionDef {
+        name: name.to_string(),
+        row_start,
+        row_end,
+        col_start: 0,
+        col_end: u16::MAX,
+        anchor: RegionAnchor::Top,
+    }
+}
+fn rd_anchored(name: &str, row_start: u16, row_end: u16, anchor: RegionAnchor) -> RegionDef {
+    RegionDef {
+        name: name.to_string(),
+        row_start,
+        row_end,
+        col_start: 0,
+        col_end: u16::MAX,
+        anchor,
+    }
 }
 
 fn default_apps() -> Vec<AppDef> {
@@ -223,8 +263,8 @@ fn default_apps() -> Vec<AppDef> {
                 md("normal", r"^"),
             ],
             regions: vec![
-                rd("status_line", 23, 23),
-                rd("command_line", 23, 23),
+                rd_anchored("status_line", 23, 23, RegionAnchor::Bottom),
+                rd_anchored("command_line", 23, 23, RegionAnchor::Bottom),
             ],
             keybindings: vec![
                 kb("undo", "u"),
@@ -273,9 +313,9 @@ fn default_apps() -> Vec<AppDef> {
                 kb("shell", "s"),
             ],
             regions: vec![
-                rd("breadcrumb", 0, 0),
-                rd("resource_table", 1, 21),
-                rd("command_bar", 22, 23),
+                rd_anchored("breadcrumb", 0, 0, RegionAnchor::Top),
+                rd_anchored("resource_table", 1, 21, RegionAnchor::Scale),
+                rd_anchored("command_bar", 22, 23, RegionAnchor::Bottom),
             ],
         },
         AppDef {
@@ -296,7 +336,7 @@ fn default_apps() -> Vec<AppDef> {
                 dp(r"CPU\s*:", 2),
                 dp(r"Mem\s*:", 2),
                 dp(r"Net\s*:", 2),
-                dp(r"F10\s*quit|q\s*quit", 1),
+                dp(r"F10\s*quit", 1),
             ],
             modes: vec![
                 md("normal", r"^$"),
@@ -311,9 +351,9 @@ fn default_apps() -> Vec<AppDef> {
                 kb("trees", "F6"),
             ],
             regions: vec![
-                rd("header", 0, 4),
-                rd("main_view", 5, 21),
-                rd("function_bar", 22, 23),
+                rd_anchored("header", 0, 4, RegionAnchor::Scale),
+                rd_anchored("main_view", 5, 21, RegionAnchor::Scale),
+                rd_anchored("function_bar", 22, 23, RegionAnchor::Bottom),
             ],
         },
     ]
@@ -514,11 +554,32 @@ pub fn extract_regions_with_colors(
     let row_count = lines.len();
     let mut regions = Vec::new();
     for region in &app.regions {
-        let scale = row_count as u32;
-        let row_start = ((region.row_start as u32 * scale) / 24) as usize;
-        let row_end = ((((region.row_end as u32 + 1) * scale) / 24)
-            .saturating_sub(1)
-            .min(row_count.saturating_sub(1) as u32)) as usize;
+        if row_count == 0 {
+            continue;
+        }
+        let max_row = row_count.saturating_sub(1);
+        let (row_start, row_end) = match region.anchor {
+            RegionAnchor::Top => (
+                region.row_start as usize,
+                (region.row_end as usize).min(max_row),
+            ),
+            RegionAnchor::Bottom => {
+                // Map 24-row reference bottom offsets (row 23 => last row).
+                let start_from_bottom = 23usize.saturating_sub(region.row_start as usize);
+                let end_from_bottom = 23usize.saturating_sub(region.row_end as usize);
+                let rs = max_row.saturating_sub(start_from_bottom);
+                let re = max_row.saturating_sub(end_from_bottom);
+                (rs, re.min(max_row))
+            }
+            RegionAnchor::Scale => {
+                let scale = row_count as u32;
+                let rs = ((region.row_start as u32 * scale) / 24) as usize;
+                let re = ((((region.row_end as u32 + 1) * scale) / 24)
+                    .saturating_sub(1)
+                    .min(max_row as u32)) as usize;
+                (rs, re)
+            }
+        };
         if row_start >= row_count || row_start > row_end {
             continue;
         }
@@ -902,5 +963,65 @@ MEM:     n/a
         let reg: Registry = serde_json::from_str(json).unwrap();
         assert!(reg.apps[0].detection[0].colors.is_empty());
         assert_eq!(detect_app(&reg, "LEGACY\n").app.as_ref().map(|a| a.name.as_str()), Some("legacy"));
+    }
+
+    #[test]
+    fn region_anchors_respect_top_bottom_and_scale_on_tall_terminals() {
+        let reg = Registry {
+            apps: vec![AppDef {
+                name: "snake".to_string(),
+                detection: vec![dp(r"^SNAKE│", 10)],
+                modes: vec![md("normal", r"^")],
+                keybindings: vec![kb("quit", "q")],
+                regions: vec![
+                    RegionDef {
+                        name: "board".to_string(),
+                        row_start: 2,
+                        row_end: 5,
+                        col_start: 0,
+                        col_end: 32,
+                        anchor: RegionAnchor::Top,
+                    },
+                    RegionDef {
+                        name: "footer".to_string(),
+                        row_start: 23,
+                        row_end: 23,
+                        col_start: 0,
+                        col_end: u16::MAX,
+                        anchor: RegionAnchor::Bottom,
+                    },
+                    RegionDef {
+                        name: "scaled".to_string(),
+                        row_start: 12,
+                        row_end: 23,
+                        col_start: 0,
+                        col_end: u16::MAX,
+                        anchor: RegionAnchor::Scale,
+                    },
+                ],
+            }],
+        };
+
+        let mut lines: Vec<String> = (0..68).map(|i| format!("row-{i:02}")).collect();
+        lines[0] = "SNAKE│score=0".to_string();
+        lines[2] = "BOARD-TOP".to_string();
+        lines[5] = "BOARD-BOT".to_string();
+        lines[67] = "FOOTER-LAST".to_string();
+        let screen = lines.join("\n");
+
+        let extracted = extract_regions(&reg, &screen, 68, 237);
+        assert_eq!(extracted.app.as_deref(), Some("snake"));
+        let board = extracted.regions.iter().find(|r| r.region == "board").unwrap();
+        assert!(board.text.starts_with("BOARD-TOP"), "top-anchored board must stay at row 2: {}", board.text);
+        assert!(board.text.ends_with("BOARD-BOT"), "top-anchored board must end at row 5: {}", board.text);
+
+        let footer = extracted.regions.iter().find(|r| r.region == "footer").unwrap();
+        assert_eq!(footer.text, "FOOTER-LAST");
+
+        let scaled = extracted.regions.iter().find(|r| r.region == "scaled").unwrap();
+        assert!(scaled.text.starts_with("row-34"), "scale anchor starts halfway down 68 rows: {}", scaled.text);
+
+        // Generic "q quit" legend alone must not false-positive as btop (F4).
+        assert!(detect_app(&defaults(), "arrows move | q quit\n").app.is_none());
     }
 }

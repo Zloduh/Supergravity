@@ -379,6 +379,36 @@ impl AgentEngineInner {
                 out
             }
             "write_terminal" => {
+                const WRITE_TERMINAL_ALLOWED_KEYS: &[&str] = &[
+                    "TerminalId",
+                    "Data",
+                    "Keys",
+                    "ExpectBuffer",
+                    "WaitUntil",
+                    "WaitForChangeMs",
+                    "IncludeScreen",
+                    "MaxChars",
+                    "SinceFingerprint",
+                    "IncludeRowNumbers",
+                    "RowStart",
+                    "RowEnd",
+                    "ColStart",
+                    "ColEnd",
+                ];
+                if let Some(obj) = args.as_object() {
+                    let unknown: Vec<&str> = obj
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|k| !WRITE_TERMINAL_ALLOWED_KEYS.contains(k))
+                        .collect();
+                    if !unknown.is_empty() {
+                        return format!(
+                            "Error: unknown write_terminal parameter(s): {}. No input was sent. Allowed parameters: {}.",
+                            unknown.join(", "),
+                            WRITE_TERMINAL_ALLOWED_KEYS.join(", ")
+                        );
+                    }
+                }
                 let terminal_id = match args.get("TerminalId") {
                     None => None,
                     Some(serde_json::Value::String(value)) => Some(value.as_str()),
@@ -447,7 +477,22 @@ impl AgentEngineInner {
                     Ok(v) => v,
                     Err(e) => return e,
                 };
-                let wait_until = match args.get("WaitUntil") {
+                let parsed_wait_until_storage: Option<serde_json::Value> = match args.get("WaitUntil") {
+                    Some(serde_json::Value::String(raw)) => {
+                        match serde_json::from_str::<serde_json::Value>(raw.trim()) {
+                            Ok(v @ serde_json::Value::Object(_)) => Some(v),
+                            _ => {
+                                return "Error: WaitUntil must be an object (or a JSON-encoded object string)."
+                                    .to_string()
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                let wait_until_val = parsed_wait_until_storage
+                    .as_ref()
+                    .or_else(|| args.get("WaitUntil"));
+                let wait_until = match wait_until_val {
                     None | Some(serde_json::Value::Null) => None,
                     Some(obj @ serde_json::Value::Object(_)) => {
                         let pattern = match obj.get("Pattern").and_then(|v| v.as_str()) {
@@ -471,7 +516,10 @@ impl AgentEngineInner {
                             region: trigger_region,
                         })
                     }
-                    Some(_) => return "Error: WaitUntil must be an object.".to_string(),
+                    Some(_) => {
+                        return "Error: WaitUntil must be an object (or a JSON-encoded object string)."
+                            .to_string()
+                    }
                 };
                 // Co-pilot mode requires explicit user confirmation before writing.
                 // Pin the resolved terminal ID so focus changes during the prompt
@@ -1063,15 +1111,26 @@ impl AgentEngineInner {
                         _ => return "Error: MaxChars must be a positive integer.".to_string(),
                     },
                 };
+                let since_fingerprint = match args.get("SinceFingerprint") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return "Error: SinceFingerprint must be a string.".to_string(),
+                };
+                let region = match parse_terminal_region_bounds(&args) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
                 let cancel_token = self.task_cancel_token(task_id).await;
                 let mut result = self
                     .terminal_manager
-                    .wait_for_terminal_change_cancellable(
+                    .wait_for_terminal_change_with_screen_options(
                         conversation_id,
                         terminal_id,
                         timeout_ms,
                         include_screen,
                         max_chars,
+                        since_fingerprint,
+                        region,
                         Some(cancel_token),
                     )
                     .await;
@@ -1164,6 +1223,20 @@ impl AgentEngineInner {
                     Ok(v) => v,
                     Err(e) => return e,
                 };
+                let find_pattern = match args.get("Find") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(value)) => {
+                        if value.chars().count() > 256 {
+                            return "Error: Find pattern cannot exceed 256 characters.".to_string();
+                        }
+                        if value.is_empty() {
+                            None
+                        } else {
+                            Some(value.as_str())
+                        }
+                    }
+                    Some(_) => return "Error: Find must be a string.".to_string(),
+                };
                 let mut result = self
                     .terminal_manager
                     .request_terminal_screen_with_options(
@@ -1176,6 +1249,7 @@ impl AgentEngineInner {
                             trim_trailing_spaces,
                             region,
                             skip_cache: false,
+                            find_pattern,
                         },
                     )
                     .await;

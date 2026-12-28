@@ -10,7 +10,8 @@ import {
 
 const DEFAULT_BG = '#0b0f17';
 const DEFAULT_FG = '#e5e7eb';
-const CURSOR_COLOR = 'rgba(96, 165, 250, 0.55)';
+const CURSOR_COLOR = 'rgba(96, 165, 250, 0.22)';
+const CURSOR_BORDER_COLOR = 'rgba(96, 165, 250, 0.85)';
 const RULER_BG = '#111827';
 const RULER_FG = '#6b7280';
 
@@ -186,47 +187,60 @@ export function drawBlockElementGlyph(
   if (cp < 0x2580 || cp > 0x259f) return false;
 
   ctx.fillStyle = fg;
+  // Snap cell bounds to integer pixels so adjacent block rows/columns never
+  // subpixel-bleed into neighbouring cells.
+  const x0 = Math.floor(x);
+  const y0 = Math.floor(y);
+  const x1 = Math.floor(x + w);
+  const y1 = Math.floor(y + h);
+  const pw = Math.max(1, x1 - x0);
+  const ph = Math.max(1, y1 - y0);
+
   if (cp === 0x2580) {
     // ▀ upper half
-    ctx.fillRect(x, y, w, h * 0.5);
+    ctx.fillRect(x0, y0, pw, Math.round(ph * 0.5));
   } else if (cp >= 0x2581 && cp <= 0x2587) {
     // ▁..▇ lower 1/8..7/8
-    const frac = (cp - 0x2580) / 8;
-    const bh = h * frac;
-    ctx.fillRect(x, y + h - bh, w, bh);
+    const bh = Math.max(1, Math.round((ph * (cp - 0x2580)) / 8));
+    ctx.fillRect(x0, y1 - bh, pw, bh);
   } else if (cp === 0x2588) {
     // █ full block
-    ctx.fillRect(x, y, w, h);
+    ctx.fillRect(x0, y0, pw, ph);
   } else if (cp >= 0x2589 && cp <= 0x258f) {
     // ▉..▏ left 7/8..1/8
-    const frac = (8 - (cp - 0x2588)) / 8;
-    ctx.fillRect(x, y, w * frac, h);
+    const bw = Math.max(1, Math.round((pw * (8 - (cp - 0x2588))) / 8));
+    ctx.fillRect(x0, y0, bw, ph);
   } else if (cp === 0x2590) {
     // ▐ right half
-    ctx.fillRect(x + w * 0.5, y, w * 0.5, h);
+    const lx = x0 + Math.floor(pw * 0.5);
+    ctx.fillRect(lx, y0, x1 - lx, ph);
   } else if (cp >= 0x2591 && cp <= 0x2593) {
     // ░▒▓ shades (25%, 50%, 75%)
     const alpha = (cp - 0x2590) * 0.25;
     ctx.save();
     ctx.globalAlpha *= alpha;
-    ctx.fillRect(x, y, w, h);
+    ctx.fillRect(x0, y0, pw, ph);
     ctx.restore();
   } else if (cp === 0x2594) {
     // ▔ upper 1/8
-    ctx.fillRect(x, y, w, h / 8);
+    ctx.fillRect(x0, y0, pw, Math.max(1, Math.round(ph / 8)));
   } else if (cp === 0x2595) {
     // ▕ right 1/8
-    const bw = w / 8;
-    ctx.fillRect(x + w - bw, y, bw, h);
+    const bw = Math.max(1, Math.round(pw / 8));
+    ctx.fillRect(x1 - bw, y0, bw, ph);
   } else {
     // 0x2596..0x259F quadrant blocks
     const mask = QUADRANT_MASKS[cp - 0x2596];
-    const hw = w * 0.5;
-    const hh = h * 0.5;
-    if (mask & 0b0001) ctx.fillRect(x, y, hw, hh);
-    if (mask & 0b0010) ctx.fillRect(x + hw, y, hw, hh);
-    if (mask & 0b0100) ctx.fillRect(x, y + hh, hw, hh);
-    if (mask & 0b1000) ctx.fillRect(x + hw, y + hh, hw, hh);
+    const xm = x0 + Math.floor(pw * 0.5);
+    const ym = y0 + Math.floor(ph * 0.5);
+    const lw = xm - x0;
+    const rw = x1 - xm;
+    const th = ym - y0;
+    const bh = y1 - ym;
+    if (mask & 0b0001) ctx.fillRect(x0, y0, lw, th);
+    if (mask & 0b0010) ctx.fillRect(xm, y0, rw, th);
+    if (mask & 0b0100) ctx.fillRect(x0, ym, lw, bh);
+    if (mask & 0b1000) ctx.fillRect(xm, ym, rw, bh);
   }
   return true;
 }
@@ -306,6 +320,25 @@ export function renderTerminalScreenToImage(
   }
 
   const buffer = source.buffer.active;
+  // Draw subtle cursor fill BEFORE cell glyphs so the cursor never hides an
+  // underlying glyph or block color; draw a crisp 1px outline afterward.
+  const cursorVisible =
+    buffer.cursorX >= region.colStart &&
+    buffer.cursorX <= region.colEnd &&
+    buffer.cursorY >= region.rowStart &&
+    buffer.cursorY <= region.rowEnd;
+  const cursorX = originX + (buffer.cursorX - region.colStart) * metrics.cellWidth;
+  const cursorY = originY + (buffer.cursorY - region.rowStart) * metrics.cellHeight;
+  if (cursorVisible) {
+    ctx.fillStyle = CURSOR_COLOR;
+    ctx.fillRect(
+      Math.floor(cursorX),
+      Math.floor(cursorY),
+      Math.max(1, Math.round(metrics.cellWidth)),
+      Math.max(1, Math.round(metrics.cellHeight))
+    );
+  }
+
   for (let r = 0; r < cropRows; r += 1) {
     const row = region.rowStart + r;
     const line = buffer.getLine(buffer.viewportY + row);
@@ -342,20 +375,18 @@ export function renderTerminalScreenToImage(
     }
   }
 
-  // Draw live cursor block if inside the captured region
-  if (
-    buffer.cursorX >= region.colStart &&
-    buffer.cursorX <= region.colEnd &&
-    buffer.cursorY >= region.rowStart &&
-    buffer.cursorY <= region.rowEnd
-  ) {
-    ctx.fillStyle = CURSOR_COLOR;
-    ctx.fillRect(
-      originX + (buffer.cursorX - region.colStart) * metrics.cellWidth,
-      originY + (buffer.cursorY - region.rowStart) * metrics.cellHeight,
-      metrics.cellWidth,
-      metrics.cellHeight
+  // Draw crisp 1px cursor outline on top without obscuring the cell interior
+  if (cursorVisible) {
+    ctx.save();
+    ctx.strokeStyle = CURSOR_BORDER_COLOR;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(
+      Math.floor(cursorX) + 0.5,
+      Math.floor(cursorY) + 0.5,
+      Math.max(1, Math.round(metrics.cellWidth) - 1),
+      Math.max(1, Math.round(metrics.cellHeight) - 1)
     );
+    ctx.restore();
   }
 
   const dataUrl = canvas.toDataURL('image/png');

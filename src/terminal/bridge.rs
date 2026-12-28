@@ -58,6 +58,7 @@ impl TerminalManager {
                 false,
                 options.region,
                 options.skip_cache,
+                options.find_pattern.map(str::to_string),
             )
             .await
         {
@@ -111,6 +112,7 @@ impl TerminalManager {
                 include_ruler,
                 region,
                 false,
+                None,
             )
             .await
         {
@@ -301,6 +303,7 @@ impl TerminalManager {
             false,
             TerminalRegionBounds::default(),
             false,
+            None,
         )
         .await
     }
@@ -319,6 +322,7 @@ impl TerminalManager {
         include_ruler: bool,
         region: TerminalRegionBounds,
         skip_cache: bool,
+        find_pattern: Option<String>,
     ) -> TerminalStateResponse {
         let target = self
             .resolve_terminal_target(conversation_id, terminal_id)
@@ -410,6 +414,7 @@ impl TerminalManager {
             col_start: region.col_start,
             col_end: region.col_end,
             skip_cache,
+            find_pattern,
         };
         if let Err(error) = handle.emit("terminal-state-request", event) {
             self.pending_terminal_state_requests
@@ -550,6 +555,11 @@ impl TerminalManager {
                 }
                 snapshot.changed_cells.truncate(128);
                 for cell in &mut snapshot.changed_cells {
+                    let mut t = false;
+                    cell.text = truncate_chars(&cell.text, 256, &mut t);
+                }
+                snapshot.found_cells.truncate(64);
+                for cell in &mut snapshot.found_cells {
                     let mut t = false;
                     cell.text = truncate_chars(&cell.text, 256, &mut t);
                 }

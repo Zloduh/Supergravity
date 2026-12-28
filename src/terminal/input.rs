@@ -463,11 +463,121 @@ pub fn encode_semantic_keys(
 pub const MAX_SINGLE_WAIT_MS: u64 = 10_000;
 pub const MAX_TOTAL_WAIT_MS: u64 = 30_000;
 
-/// Parsed step in a paced `Keys` sequence (e.g. `["p", "Wait:300ms", "Up"]`).
+/// Parsed step in a paced `Keys` sequence (e.g. `["p", "Wait:300ms", "Up"]`
+/// or `["p", "Until:@@5:5:12:12;timeout=4000ms", "Up", "p"]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalInputStep {
     Keys(Vec<String>),
     WaitMs(u64),
+    WaitUntil {
+        pattern: String,
+        timeout_ms: u64,
+        row_start: Option<u16>,
+        row_end: Option<u16>,
+        col_start: Option<u16>,
+        col_end: Option<u16>,
+    },
+}
+
+pub const DEFAULT_INLINE_UNTIL_TIMEOUT_MS: u64 = 5_000;
+pub const MIN_INLINE_UNTIL_TIMEOUT_MS: u64 = 50;
+
+fn parse_duration_ms(raw: &str, label: &str) -> Result<u64, String> {
+    let val = raw.trim();
+    if let Some(ms_str) = strip_suffix_ci(val, "ms") {
+        ms_str
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("Invalid {label} duration {raw:?}; expected integer milliseconds"))
+    } else if let Some(s_str) = strip_suffix_ci(val, "s") {
+        s_str
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|secs| (secs * 1000.0).round() as u64)
+            .ok_or_else(|| format!("Invalid {label} duration {raw:?}; expected non-negative seconds"))
+    } else {
+        val.parse::<u64>()
+            .map_err(|_| format!("Invalid {label} duration {raw:?}; expected <ms>ms or <s>s"))
+    }
+}
+
+/// Parse an inline `Until:<pattern>` or `WaitUntil:<pattern>` token inside `Keys`.
+/// Supports optional trailing `@r0:r1:c0:c1` (or `@r0:r1`) region bounds and
+/// optional `;timeout=<ms>ms` / `;timeout=<s>s` (e.g. `Until:@@5:5:12:12;timeout=3000ms`).
+/// Returns `None` if `key` is not an inline `Until:`/`WaitUntil:` token.
+pub fn parse_until_token(key: &str) -> Option<Result<TerminalInputStep, String>> {
+    let trimmed = key.trim();
+    let mut rest = strip_prefix_ci(trimmed, "until:")
+        .or_else(|| strip_prefix_ci(trimmed, "waituntil:"))?;
+
+    let mut timeout_ms = DEFAULT_INLINE_UNTIL_TIMEOUT_MS;
+    if let Some(semi_idx) = rest.rfind(';') {
+        let suffix = rest[semi_idx + 1..].trim();
+        if let Some(tval) = strip_prefix_ci(suffix, "timeout=") {
+            match parse_duration_ms(tval, "Until timeout") {
+                Ok(ms) if (MIN_INLINE_UNTIL_TIMEOUT_MS..=MAX_SINGLE_WAIT_MS).contains(&ms) => {
+                    timeout_ms = ms;
+                    rest = &rest[..semi_idx];
+                }
+                Ok(ms) => {
+                    return Some(Err(format!(
+                        "Until timeout {key:?} ({ms} ms) must be between {MIN_INLINE_UNTIL_TIMEOUT_MS} and {MAX_SINGLE_WAIT_MS} ms"
+                    )));
+                }
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    }
+
+    let mut row_start = None;
+    let mut row_end = None;
+    let mut col_start = None;
+    let mut col_end = None;
+    if let Some(at_idx) = rest.rfind('@') {
+        let candidate = &rest[at_idx + 1..];
+        let parts: Vec<&str> = candidate.split(':').collect();
+        if (parts.len() == 2 || parts.len() == 4)
+            && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let parsed: Result<Vec<u16>, _> = parts.iter().map(|p| p.parse::<u16>()).collect();
+            match parsed {
+                Ok(nums) if nums.len() == 2 => {
+                    row_start = Some(nums[0]);
+                    row_end = Some(nums[1]);
+                    rest = &rest[..at_idx];
+                }
+                Ok(nums) if nums.len() == 4 => {
+                    row_start = Some(nums[0]);
+                    row_end = Some(nums[1]);
+                    col_start = Some(nums[2]);
+                    col_end = Some(nums[3]);
+                    rest = &rest[..at_idx];
+                }
+                _ => {
+                    return Some(Err(format!(
+                        "Invalid Until region bounds in {key:?}; expected @rowStart:rowEnd[:colStart:colEnd]"
+                    )));
+                }
+            }
+        }
+    }
+
+    if rest.is_empty() {
+        return Some(Err(format!(
+            "Incomplete Until step {key:?}; expected Until:<pattern>[@r0:r1[:c0:c1]][;timeout=<ms>ms]"
+        )));
+    }
+
+    Some(Ok(TerminalInputStep::WaitUntil {
+        pattern: rest.to_string(),
+        timeout_ms,
+        row_start,
+        row_end,
+        col_start,
+        col_end,
+    }))
 }
 
 /// Parse a `Wait:<duration>` or `Sleep:<duration>` token (e.g. `"Wait:250ms"`,
@@ -538,6 +648,20 @@ pub fn split_semantic_key_steps(
             if ms > 0 {
                 steps.push(TerminalInputStep::WaitMs(ms));
             }
+        } else if let Some(until_res) = parse_until_token(key) {
+            let step = until_res?;
+            if let TerminalInputStep::WaitUntil { timeout_ms, .. } = &step {
+                total_wait_ms = total_wait_ms.saturating_add(*timeout_ms);
+                if total_wait_ms > MAX_TOTAL_WAIT_MS {
+                    return Err(format!(
+                        "Total Wait/Until duration ({total_wait_ms} ms) exceeds {MAX_TOTAL_WAIT_MS} ms limit"
+                    ));
+                }
+            }
+            if !current_keys.is_empty() {
+                steps.push(TerminalInputStep::Keys(std::mem::take(&mut current_keys)));
+            }
+            steps.push(step);
         } else {
             let encoded = encode_semantic_key(key, modes)?;
             total_bytes = total_bytes.saturating_add(encoded.len());
@@ -919,5 +1043,53 @@ mod tests {
             strip_ansi_escapes("\x1b[31mERROR:\x1b[0m \x1b]133;C\x07build failed"),
             "ERROR: build failed"
         );
+    }
+
+    #[test]
+    fn inline_until_tokens_parse_pattern_region_and_timeout() {
+        let modes = TerminalModes::default();
+        let steps = split_semantic_key_steps(
+            &[
+                "p".into(),
+                "Until:@@5:5:12:12;timeout=3000ms".into(),
+                "Up".into(),
+                "WaitUntil:\\[y/N\\]@20:23".into(),
+                "y".into(),
+                "p".into(),
+            ],
+            &modes,
+            1024,
+        )
+        .unwrap();
+
+        assert_eq!(
+            steps,
+            vec![
+                TerminalInputStep::Keys(vec!["p".into()]),
+                TerminalInputStep::WaitUntil {
+                    pattern: "@".into(),
+                    timeout_ms: 3000,
+                    row_start: Some(5),
+                    row_end: Some(5),
+                    col_start: Some(12),
+                    col_end: Some(12),
+                },
+                TerminalInputStep::Keys(vec!["Up".into()]),
+                TerminalInputStep::WaitUntil {
+                    pattern: r"\[y/N\]".into(),
+                    timeout_ms: DEFAULT_INLINE_UNTIL_TIMEOUT_MS,
+                    row_start: Some(20),
+                    row_end: Some(23),
+                    col_start: None,
+                    col_end: None,
+                },
+                TerminalInputStep::Keys(vec!["y".into(), "p".into()]),
+            ]
+        );
+
+        // Out-of-bounds timeout and empty pattern fail upfront.
+        assert!(parse_until_token("Until:").unwrap().is_err());
+        assert!(parse_until_token("Until:READY;timeout=10ms").unwrap().is_err());
+        assert!(parse_until_token("Until:READY;timeout=20s").unwrap().is_err());
     }
 }

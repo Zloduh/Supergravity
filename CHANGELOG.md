@@ -5,6 +5,43 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.39] - 2026-12-28
+
+### Summary
+
+This release hardens co-op terminal input safety, adds inline screen-triggered `Until:` steps and a `Find` coordinate locator for TUI perception, fixes region extraction on tall terminals and Finder-launched UTF-8 locales, and attaches `capture_terminal_image` screenshots directly for vision-capable models.
+
+### Added
+
+- **Inline `Until:` reflex steps inside `Keys`:** `write_terminal` now supports `Until:<pattern>[@r0:r1[:c0:c1]][;timeout=<ms>ms]` directly inside `Keys` alongside `Wait:<ms>`, allowing multi-step sequences such as unpause → wait locally at 30ms fast-sync for a pattern in a region → press key → re-pause in a single call.
+- **Exact screen-coordinate locator (`Find`):** `get_terminal_screen` now accepts an optional `Find` regex (up to 256 chars, with literal fallback) and returns up to 64 exact 0-based `(row, col, text, fg)` matches in `found_cells`, eliminating off-by-one column counting errors on minimal-HUD TUIs.
+- **Region anchors in the TUI registry:** `RegionDef` and `tui_registry_add` now support `anchor: "top" | "bottom" | "scale"` (default `"top"`), keeping fixed top- and bottom-anchored TUI layouts intact on tall viewports while keeping proportional scaling opt-in for dashboards like `btop`.
+- **Region bounds on `wait_for_terminal_change`:** `wait_for_terminal_change` now accepts optional `SinceFingerprint`, `RowStart`, `RowEnd`, `ColStart`, and `ColEnd` parameters when `IncludeScreen` is enabled.
+- **Direct vision attachment for `capture_terminal_image`:** When the active model supports vision, `capture_terminal_image` now attaches the rendered PNG directly to the active turn (`vision_attached: true`) using provider-compatible user image blocks after the tool-response batch, while preserving the saved file path.
+
+### Fixed
+
+- **Strict unknown-parameter rejection on `write_terminal`:** Unrecognized parameters passed to `write_terminal` now return an immediate error and send zero bytes to the PTY instead of being silently ignored or falling back to raw text.
+- **JSON-string `WaitUntil` compatibility:** `write_terminal` now accepts `WaitUntil` either as a JSON object or as a JSON-encoded object string, unblocking clients whose tool parsers serialize nested objects as strings.
+- **Stale pre-write redraw race on `WaitForChangeMs`:** `write_terminal` now skips wall-clock screen-change events emitted before the final keystroke batch was written (and defers subscription until after trailing `Wait`/`Until` steps), improving reliability of trailing pause/mode keys in real-time TUIs.
+- **TUI region scaling bug on tall terminals:** `extract_terminal_regions` no longer multiplies every region by `rows / 24`, preventing top-anchored boards and bottom-anchored status/command bars from drifting off-screen on 68+ row terminals.
+- **Finder/Dock UTF-8 locale & renderer diagnostics:** Terminal shells launched when Supergravity is started from Finder or the Dock now default `LANG` to `en_US.UTF-8` when unset (preventing mangled UTF-8 block glyphs), and xterm canvas renderer activation/fallback is logged to the app log.
+- **Screenshot cursor overlap and block-glyph bleed:** `capture_terminal_image` now draws a subtle cursor background under cell glyphs with a 1px outline on top (instead of covering the underlying character) and pixel-snaps geometric block elements (`U+2580–259F`).
+- **Generic `btop` false positives:** Removed the overly broad `q\s*quit` match from `btop`'s detection rules so other TUIs with a `q quit` help bar are no longer misclassified as `btop`.
+
+### Changed
+
+- **Updated TUI registry docs and co-op terminal skill:** Synced `docs/TUI_APP_REGISTRY.md`, `resources/builtin-skills/coop-terminal/SKILL.md`, and `resources/builtin-skills/internal-tools/SKILL.md` to document highest-weight detection, mode order, region anchors, `@`-suffixed region fingerprints, `Find`, inline `Until:` steps, and `changes_since_last_read`.
+
+### Upgrade and compatibility notes
+
+- None. Existing `tui_registry.json` entries without `anchor` default to `"top"`, and all new tool parameters are optional.
+
+### Known issues
+
+- Windows-only behavior remains unverified on a real Windows host: `pwsh` banner readiness, ConPTY pseudo-terminals, and `cmd /C` quoting normalization remain pending.
+- PDF preview via native embed remains unverified on Windows WebView2.
+
 ## [0.1.38] - 2026-12-27
 
 ### Summary

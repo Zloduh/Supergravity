@@ -3047,14 +3047,14 @@ impl AgentEngineInner {
             prompt.push_str(
                 "\nInteractive terminals:\n\
                 When terminal output is needed, use read_terminal to consume the PTY output incrementally. \
-                When the current TUI screen is needed, use get_terminal_screen to inspect the live xterm active buffer, terminal modes, human_idle_ms, estimated_tick_ms, and OSC 133 shell_state (pass SinceFingerprint for compact changed_rows + changed_cells diffs, RowStart/RowEnd/ColStart/ColEnd to slice wide viewports without truncation, or IncludeRowNumbers=true for indexed rows). \
-                When visual layout, color emphasis, or charts matter, call capture_terminal_image (optionally cropped with RowStart/RowEnd/ColStart/ColEnd) to render the live xterm viewport to a PNG image file. \
+                When the current TUI screen is needed, use get_terminal_screen to inspect the live xterm active buffer, terminal modes, human_idle_ms, estimated_tick_ms, changes_since_last_read (rendered redraws), and OSC 133 shell_state (pass SinceFingerprint — using screen.fingerprint's @-suffixed key when cropping — for compact changed_rows + changed_cells diffs, RowStart/RowEnd/ColStart/ColEnd to slice wide viewports without truncation, Find=<regex> to get exact 0-based (row, col, text, fg) coordinates in found_cells, or IncludeRowNumbers=true for indexed rows). \
+                When visual layout, color emphasis, or charts matter, call capture_terminal_image (optionally cropped with RowStart/RowEnd/ColStart/ColEnd) to render the live xterm viewport to a PNG image file (automatically attached for vision-capable models). \
                 To point the user at specific lines or columns during co-op debugging (even in Watch read-only mode), call highlight_terminal_region. \
-                To react to the screen changing instead of polling it, call wait_for_terminal_change (set IncludeScreen=true to receive the updated screen in the same call). \
-                To wait at zero token cost for a long command to finish (OSC 133 exit code) or a persistent output/screen pattern to appear, call watch_terminal (do NOT use watch_terminal in tight interactive loops or for transient sub-second counters — use write_terminal with WaitUntil local screen triggers, paced Wait:<ms> steps inside Keys, and WaitForChangeMs + IncludeScreen=true + SinceFingerprint instead). \
+                To react to the screen changing instead of polling it, call wait_for_terminal_change (set IncludeScreen=true with optional SinceFingerprint and RowStart/RowEnd/ColStart/ColEnd to receive the updated screen in the same call). \
+                To wait at zero token cost for a long command to finish (OSC 133 exit code) or a persistent output/screen pattern to appear, call watch_terminal (do NOT use watch_terminal in tight interactive loops or for transient sub-second counters — use write_terminal with inline Until:<pattern>[@r0:r1[:c0:c1]][;timeout=<ms>ms] / Wait:<ms> steps inside Keys and WaitForChangeMs + IncludeScreen=true + SinceFingerprint instead). \
                 When asked about text the user highlighted, use terminal_selection to retrieve the current selection for the intended terminal. \
                 If asked to revise that excerpt, terminal_selection_writeback stages the result in the unsent composer only; it never types into a PTY or sends the message. \
-                Use write_terminal to send input to a TUI: prefer Keys (e.g. [\"Up\", \"Enter\", \"Ctrl+c\"]) over raw arrow escape codes so DECCKM/application-cursor mode is handled automatically, pass ExpectBuffer=\"alternate\" when driving a full-screen TUI so keys cannot leak into a shell if the TUI exits, pass WaitUntil={Pattern, TimeoutMs, RowStart/RowEnd/ColStart/ColEnd} when you want a local frame-rate reflex to fire Keys the instant a screen condition appears, and set WaitForChangeMs + IncludeScreen=true (+ SinceFingerprint / region bounds) to act and observe in one call. For tight live-clock TUI control (games, fast dashboards), consider delegating the reactive loop to a fast subagent (System 1) reading compact diffs/regions while keeping high-level strategy on the main agent (System 2). Respect terminal Co-op modes (Watch blocks writes, Co-pilot asks user approval, Drive yields with human_took_control if the user types). Keep open_terminal for opening terminals or launching shell commands. \
+                Use write_terminal to send input to a TUI: pass ONLY documented write_terminal parameters (unknown keys are rejected with zero bytes sent), prefer Keys (e.g. [\"Up\", \"Enter\", \"Ctrl+c\"]) over raw arrow escape codes so DECCKM/application-cursor mode is handled automatically, pass ExpectBuffer=\"alternate\" when driving a full-screen TUI so keys cannot leak into a shell if the TUI exits, use WaitUntil={Pattern, TimeoutMs, RowStart/RowEnd/ColStart/ColEnd} or inline Keys steps like \"Until:@@5:5:12:12;timeout=3000ms\" for local frame-rate reflexes (even mid-sequence after unpausing), and set WaitForChangeMs + IncludeScreen=true (+ SinceFingerprint / region bounds) to act and observe in one call. For tight live-clock TUI control (games, fast dashboards), consider delegating the reactive loop to a fast subagent (System 1) reading compact diffs/regions while keeping high-level strategy on the main agent (System 2). Respect terminal Co-op modes (Watch blocks writes, Co-pilot asks user approval, Drive yields with human_took_control if the user types). Keep open_terminal for opening terminals or launching shell commands. \
                 These tools read terminal state internally; do not substitute screenshots or source-file/log searches for live terminal output.\n",
             );
         } else {
@@ -4211,52 +4211,14 @@ impl AgentEngineInner {
             })
             .await;
 
-            let mut llm_messages = vec![ChatMessage {
-                role: MessageRole::System,
-                content: sys_prompt.clone(),
-                images: vec![],
-                reasoning_content: None,
-                name: None,
-                tool_calls: None,
-                tool_call_id: None,
-            }];
-
             let masked_contents =
                 masked_contents_for_llm(&conversation.messages, TERMINAL_OBSERVATION_WINDOW);
-            for (idx, (m, content)) in conversation
-                .messages
-                .iter()
-                .zip(masked_contents.into_iter())
-                .enumerate()
-            {
-                if m.role == "system" {
-                    continue;
-                }
-                let turn_images = if idx >= active_image_start {
-                    m.images.clone()
-                } else {
-                    vec![]
-                };
-                llm_messages.push(ChatMessage {
-                    role: match m.role.as_str() {
-                        "user" => MessageRole::User,
-                        "assistant" => MessageRole::Assistant,
-                        "tool" => MessageRole::Tool,
-                        _ => MessageRole::User,
-                    },
-                    content: content.into_owned(),
-                    images: turn_images,
-                    reasoning_content: None,
-                    name: m.tool_name.clone(),
-                    tool_calls: m.tool_calls.clone().map(|calls| {
-                        calls
-                            .into_iter()
-                            .filter_map(|v| serde_json::from_value::<ToolCall>(v).ok())
-                            .collect()
-                    }),
-                    tool_call_id: m.tool_call_id.clone(),
-                });
-            }
+            let mut llm_messages = build_llm_messages_from_conversation(
+                &sys_prompt,
+                &conversation.messages,
+                &masked_contents,
+                active_image_start,
+            );
 
             if !llm_messages.iter().any(|m| matches!(m.role, MessageRole::User)) {
                 llm_messages.insert(
@@ -5035,11 +4997,63 @@ impl AgentEngineInner {
                     }
                 };
 
+                let mut attached_tool_images: Vec<String> = Vec::new();
+                let mut final_result_str = result_str;
+                if tc.function.name == "capture_terminal_image" {
+                    let chosen_supports_vision = provider
+                        .models
+                        .iter()
+                        .find(|m| m.id == chosen_model)
+                        .is_some_and(|m| m.supports_vision);
+                    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&final_result_str) {
+                        if parsed.get("status").and_then(|v| v.as_str()) == Some("available") {
+                            let mut attached = false;
+                            if chosen_supports_vision {
+                                if let Some(path_str) = parsed.get("path").and_then(|v| v.as_str()) {
+                                    let capture_root = AgentEngineInner::brain_dir(&conversation_id)
+                                        .join("terminal-captures");
+                                    let candidate = std::path::PathBuf::from(path_str);
+                                    let is_direct_child = candidate.parent()
+                                        == Some(capture_root.as_path())
+                                        && matches!(
+                                            candidate.components().next_back(),
+                                            Some(std::path::Component::Normal(_))
+                                        );
+                                    if is_direct_child {
+                                        if let Ok(bytes) = tokio::fs::read(&candidate).await {
+                                            if bytes.len() <= 6 * 1024 * 1024 {
+                                                use base64::Engine as _;
+                                                let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                                attached_tool_images.push(format!("data:image/png;base64,{encoded}"));
+                                                // Keep only the newest terminal capture image attached in this turn.
+                                                for prev in conversation.messages[active_image_start..].iter_mut() {
+                                                    if prev.role == "tool"
+                                                        && prev.tool_name.as_deref() == Some("capture_terminal_image")
+                                                    {
+                                                        prev.images.clear();
+                                                    }
+                                                }
+                                                attached = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(obj) = parsed.as_object_mut() {
+                                obj.insert("vision_attached".to_string(), serde_json::Value::Bool(attached));
+                                if let Ok(updated) = serde_json::to_string(&parsed) {
+                                    final_result_str = updated;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 conversation.messages.push(ConversationMessage {
                     id: Uuid::new_v4().to_string(),
                     role: "tool".to_string(),
-                    content: result_str,
-                    images: vec![],
+                    content: final_result_str,
+                    images: attached_tool_images,
                     reasoning_content: None,
                     created_at: Utc::now(),
                     tool_calls: None,
@@ -5406,6 +5420,95 @@ impl AgentEngineInner {
             "Image rejected by provider ({msg}). The failing image attachment has been cleared from this message so you can retry or continue the conversation."
         )
     }
+}
+
+/// Build provider-ready `ChatMessage` list from persisted conversation messages.
+/// Keeps `role: "tool"` messages text-only and flushes any tool-attached vision
+/// images (e.g. `capture_terminal_image`) into a single `role: "user"` message
+/// immediately after the contiguous tool-response batch for OpenAI/Anthropic/Ollama
+/// compatibility.
+fn build_llm_messages_from_conversation(
+    sys_prompt: &str,
+    messages: &[ConversationMessage],
+    masked_contents: &[std::borrow::Cow<'_, str>],
+    active_image_start: usize,
+) -> Vec<ChatMessage> {
+    let mut llm_messages = vec![ChatMessage {
+        role: MessageRole::System,
+        content: sys_prompt.to_string(),
+        images: vec![],
+        reasoning_content: None,
+        name: None,
+        tool_calls: None,
+        tool_call_id: None,
+    }];
+    let mut pending_tool_images: Vec<String> = Vec::new();
+    for (idx, (m, content)) in messages.iter().zip(masked_contents.iter()).enumerate() {
+        if m.role == "system" {
+            continue;
+        }
+        if m.role != "tool" && !pending_tool_images.is_empty() {
+            llm_messages.push(ChatMessage {
+                role: MessageRole::User,
+                content: "[Attached image(s) from terminal capture tool]".to_string(),
+                images: std::mem::take(&mut pending_tool_images),
+                reasoning_content: None,
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+            });
+        }
+        let turn_images = if idx >= active_image_start {
+            m.images.clone()
+        } else {
+            vec![]
+        };
+        if m.role == "tool" {
+            if !turn_images.is_empty() {
+                pending_tool_images.extend(turn_images);
+            }
+            llm_messages.push(ChatMessage {
+                role: MessageRole::Tool,
+                content: content.as_ref().to_string(),
+                images: vec![],
+                reasoning_content: None,
+                name: m.tool_name.clone(),
+                tool_calls: None,
+                tool_call_id: m.tool_call_id.clone(),
+            });
+        } else {
+            llm_messages.push(ChatMessage {
+                role: match m.role.as_str() {
+                    "user" => MessageRole::User,
+                    "assistant" => MessageRole::Assistant,
+                    _ => MessageRole::User,
+                },
+                content: content.as_ref().to_string(),
+                images: turn_images,
+                reasoning_content: None,
+                name: m.tool_name.clone(),
+                tool_calls: m.tool_calls.clone().map(|calls| {
+                    calls
+                        .into_iter()
+                        .filter_map(|v| serde_json::from_value::<ToolCall>(v).ok())
+                        .collect()
+                }),
+                tool_call_id: m.tool_call_id.clone(),
+            });
+        }
+    }
+    if !pending_tool_images.is_empty() {
+        llm_messages.push(ChatMessage {
+            role: MessageRole::User,
+            content: "[Attached image(s) from terminal capture tool]".to_string(),
+            images: pending_tool_images,
+            reasoning_content: None,
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        });
+    }
+    llm_messages
 }
 
 /// Returns the starting index of the active user turn so only images from the

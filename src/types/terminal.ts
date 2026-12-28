@@ -105,6 +105,7 @@ export interface TerminalStateRequestEvent {
   col_start?: number | null;
   col_end?: number | null;
   skip_cache?: boolean;
+  find_pattern?: string | null;
 }
 
 export interface TerminalSelectionSnapshot {
@@ -193,6 +194,7 @@ export interface TerminalScreenSnapshot {
   diff_applied?: boolean;
   changed_rows?: TerminalChangedRow[];
   changed_cells?: TerminalChangedCell[];
+  found_cells?: TerminalChangedCell[];
   highlighted_rows?: TerminalHighlightedRow[];
   elapsed_ms?: number | null;
   estimated_tick_ms?: number | null;

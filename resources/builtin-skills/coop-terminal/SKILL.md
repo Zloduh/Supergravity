@@ -24,14 +24,15 @@ tight loops, and never fight the user for the keyboard.
    - `highlighted_rows`: rows currently selected via inverse video or a distinct background bar (e.g., the active pod row in `k9s` or menu item in `btop`/`fzf`/`htop`). Always check this to know **which row is currently selected** before pressing `Up`/`Down` or action keys (`d`, `l`, `Enter`).
    - `cursor_x`, `cursor_y`, `cursor_line`: exact text cursor position and the active line text at `cursor_y` (e.g., `:hpa` or `/api` when a command/filter prompt is open).
    - `modes.application_cursor_keys`: DECCKM state (`Keys` handles this automatically — never hand-code `\u001b[A`).
-   - `fingerprint` & `elapsed_ms`: save `fingerprint` for compact diffs; `elapsed_ms` gives exact elapsed time since the prior frame.
+   - `fingerprint`, `elapsed_ms`, `estimated_tick_ms`, `changes_since_last_read`: save `fingerprint` for compact diffs; `elapsed_ms` gives elapsed time since the prior snapshot, `estimated_tick_ms` measures real terminal redraw cadence, and `changes_since_last_read` counts rendered xterm redraws (which may exceed game/app ticks when curses splits frames).
+   - `Find`: pass `"Find": "<regex>"` on `get_terminal_screen` (optionally with `RowStart/RowEnd/ColStart/ColEnd`) to get up to 64 exact 0-based `(row, col, text, fg)` matches in `found_cells` without counting columns manually.
    - `shell_state`: OSC 133 phase (`prompt`, `running`, `command_finished`) and `last_exit_code`.
    - `human_idle_ms`: if `< 1500`, the human just typed — pause and let them finish.
-3. For follow-up reads, pass your saved fingerprint to get only changed rows:
+3. For follow-up reads, pass your saved fingerprint to get only changed rows and cells:
    ```json
    { "SinceFingerprint": "<previous_fingerprint>" }
    ```
-   When `diff_applied: true`, inspect `changed_rows` and `highlighted_rows` (`viewport_text` is omitted on diffs to save tokens).
+   When slicing with `RowStart/RowEnd/ColStart/ColEnd`, always chain **`screen.fingerprint`** (the `@`-suffixed region fingerprint, e.g. `<hash>:x:y@r0:r1:c0:c1`), NOT the top-level full-screen `fingerprint`. When `diff_applied: true`, inspect `changed_rows`, `changed_cells`, and `highlighted_rows` (`viewport_text` is omitted on diffs to save tokens).
 
 ## Goal 2 — Send one TUI action and see the result in a SINGLE turn
 
@@ -59,7 +60,7 @@ Rules for every TUI write, table navigation, and variable terminal sizes:
 
 ## Goal 3 — Execute multi-step or timed sequences WITHOUT LLM latency
 
-Each LLM turn takes ~1–3s. Put `Wait:<ms>ms` (or `Wait:<s>s`) directly inside `Keys` so Rust runs the timing at millisecond precision (up to 10s per step, 30s total; automatically aborted if the user types, switches to Watch, hits Stop, or leaves `ExpectBuffer`):
+Each LLM turn takes ~1–3s. Put `Wait:<ms>ms` (or `Wait:<s>s`) and inline `Until:<pattern>[@r0:r1[:c0:c1]][;timeout=<ms>ms]` steps directly inside `Keys` so Rust runs timing and local 30ms screen-only reflexes at millisecond precision (up to 10s per step, 30s total; automatically aborted if the user types, switches to Watch, hits Stop, or leaves `ExpectBuffer`):
 
 - **TUI navigation macro (e.g. `k9s`):**
   ```json
@@ -70,11 +71,10 @@ Each LLM turn takes ~1–3s. Put `Wait:<ms>ms` (or `Wait:<s>s`) directly inside 
     "IncludeScreen": true
   }
   ```
-- **Real-time / tick-based TUI:**
-  1. Freeze/pause if supported, read exact `(row, col)` using `IncludeRowNumbers: true`.
-  2. Calculate travel time: `delay_ms = cells_to_move * tick_ms`.
-  3. Send the full route + re-pause in **one** call:
-     `{ "Keys": ["p", "Wait:1440ms", "Up", "Wait:1920ms", "Left", "p"], "ExpectBuffer": "alternate", "WaitForChangeMs": 300, "IncludeScreen": true }`.
+- **Real-time / tick-based TUI (timed route or inline `Until:` reflex):**
+  1. Freeze/pause if supported, read exact `(row, col)` using `IncludeRowNumbers: true` or `"Find": "[@*]"`.
+  2. Send a timed route (`delay_ms = cells_to_move * tick_ms`) or unpause + local `Until:` turn reflex + re-pause in **one** call:
+     `{ "Keys": ["p", "Until:@@5:5:12:12;timeout=4000ms", "Up", "p"], "ExpectBuffer": "alternate", "WaitForChangeMs": 300, "IncludeScreen": true }`.
 
 ## Goal 4 — Respect Co-op Mode and Human Takeover
 
@@ -101,7 +101,7 @@ Highlight rows/columns directly in the terminal when explaining errors, pods, or
 
 ## Goal 6 — Inspect visual layout, colors, or dense TUIs ("Eyes")
 
-Call `capture_terminal_image` when colors, charts, inverse highlights, or alignment matter:
+Call `capture_terminal_image` when colors, charts, inverse highlights, or alignment matter (pass optional `RowStart/RowEnd/ColStart/ColEnd` to crop). Vision-capable models automatically receive the captured PNG on the next turn (`vision_attached: true`):
 
 ```json
 { "IncludeRuler": true }

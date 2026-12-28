@@ -119,14 +119,19 @@ impl AgentEngineInner {
             ),
             Self::tool_def(
                 "wait_for_terminal_change",
-                "Wait for the next debounced rendered-screen change on a terminal owned by this conversation. The frontend xterm bridge reports a signal when the screen content changes; this blocks until one arrives or the timeout elapses, then returns the fingerprint. Set IncludeScreen=true to also fetch and return the live screen snapshot in the same call. Without TerminalId, resolves the UI-focused terminal and reports the resolution; if several candidates exist without focus, returns them instead of guessing. TimeoutMs defaults to 5000 and is capped at 10000.",
+                "Wait for the next debounced rendered-screen change on a terminal owned by this conversation. The frontend xterm bridge reports a signal when the screen content changes; this blocks until one arrives or the timeout elapses, then returns the fingerprint. Set IncludeScreen=true (optionally with SinceFingerprint and RowStart/RowEnd/ColStart/ColEnd) to also fetch and return the live screen snapshot in the same call. Without TerminalId, resolves the UI-focused terminal and reports the resolution; if several candidates exist without focus, returns them instead of guessing. TimeoutMs defaults to 5000 and is capped at 10000.",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
                         "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the UI-focused terminal for this conversation." },
                         "TimeoutMs": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 5000 },
                         "IncludeScreen": { "type": "boolean", "default": false, "description": "When true, fetch and include the live screen snapshot once the change arrives or the wait times out." },
-                        "MaxChars": { "type": "integer", "minimum": 1, "maximum": 40000, "default": 16000, "description": "Maximum viewport characters to return when IncludeScreen is true." }
+                        "MaxChars": { "type": "integer", "minimum": 1, "maximum": 40000, "default": 16000, "description": "Maximum viewport characters to return when IncludeScreen is true." },
+                        "SinceFingerprint": { "type": "string", "description": "Optional fingerprint from a prior snapshot (use the @-suffixed screen.fingerprint when slicing regions) for compact diffs when IncludeScreen is true." },
+                        "RowStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting row index (inclusive) when IncludeScreen is true." },
+                        "RowEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending row index (inclusive) when IncludeScreen is true." },
+                        "ColStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting column index (inclusive) when IncludeScreen is true." },
+                        "ColEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending column index (inclusive) when IncludeScreen is true." }
                     }
                 }),
             ),
@@ -154,7 +159,8 @@ impl AgentEngineInner {
                         "RowStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting row index (inclusive) to slice." },
                         "RowEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending row index (inclusive) to slice." },
                         "ColStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting column index (inclusive) to slice." },
-                        "ColEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending column index (inclusive) to slice." }
+                        "ColEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending column index (inclusive) to slice." },
+                        "Find": { "type": "string", "description": "Optional regex (or literal fallback) up to 256 chars; returns up to 64 exact 0-based (row, col, text, fg) matches in found_cells without manual column counting." }
                     }
                 }),
             ),
@@ -296,13 +302,16 @@ impl AgentEngineInner {
                         },
                         "regions": {
                             "type": "array",
-                            "description": "Named screen regions with 0-based inclusive row bounds (columns span full width)",
+                            "description": "Named screen regions with 0-based inclusive row/column bounds and optional anchor (top, bottom, or scale)",
                             "items": {
                                 "type": "object",
                                 "properties": {
                                     "name": { "type": "string" },
                                     "row_start": { "type": "integer" },
-                                    "row_end": { "type": "integer" }
+                                    "row_end": { "type": "integer" },
+                                    "col_start": { "type": "integer" },
+                                    "col_end": { "type": "integer" },
+                                    "anchor": { "type": "string", "enum": ["top", "bottom", "scale"] }
                                 },
                                 "required": ["name", "row_start", "row_end"]
                             }
@@ -449,7 +458,7 @@ impl AgentEngineInner {
                 ),
                 Self::tool_def(
                     "write_terminal",
-                    "Send input to a terminal owned by this conversation. Provide Data (raw text with \\uXXXX, \\e, \\r, \\n, \\t escapes), Keys (semantic key names such as Up, Down, Left, Right, Enter, Tab, Shift+Tab, Escape, Backspace, Delete, Home, End, PageUp, PageDown, Space, F1-F12, Ctrl+<key>, Alt+<key>, single characters, or paced Wait:<ms>ms / Wait:<s>s delays such as Wait:300ms — encoded automatically for the terminal's live DECCKM cursor-key mode and aborted immediately if the user types, switches to Watch, hits Stop, or leaves ExpectBuffer), or both (Data followed by Keys). No newline is appended automatically; use Keys: [\"Enter\"] or \\r. Set ExpectBuffer=\"alternate\" when driving a TUI to prevent keys from leaking into a shell if the TUI exited. Set WaitForChangeMs and IncludeScreen=true to write, wait for the redraw, and return the updated screen in one call. Decoded input is limited to 16000 UTF-8 bytes.",
+                    "Send input to a terminal owned by this conversation. Provide Data (raw text with \\uXXXX, \\e, \\r, \\n, \\t escapes), Keys (semantic key names such as Up, Down, Left, Right, Enter, Tab, Shift+Tab, Escape, Backspace, Delete, Home, End, PageUp, PageDown, Space, F1-F12, Ctrl+<key>, Alt+<key>, single characters, paced Wait:<ms>ms / Wait:<s>s delays such as Wait:300ms, or inline screen-only Until:<pattern>[@r0:r1[:c0:c1]][;timeout=<ms>ms] reflex steps such as Until:@@5:5:12:12;timeout=3000ms — encoded automatically for the terminal's live DECCKM cursor-key mode and aborted immediately if the user types, switches to Watch, hits Stop, or leaves ExpectBuffer), or both (Data followed by Keys). Unknown parameter keys are rejected with zero bytes written. No newline is appended automatically; use Keys: [\"Enter\"] or \\r. Set ExpectBuffer=\"alternate\" when driving a TUI to prevent keys from leaking into a shell if the TUI exited. Set WaitForChangeMs and IncludeScreen=true to write, wait for the redraw, and return the updated screen in one call. Decoded input is limited to 16000 UTF-8 bytes.",
                     serde_json::json!({
                         "type": "object",
                         "properties": {

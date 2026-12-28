@@ -125,6 +125,7 @@ function unavailable(
     diff_applied: false,
     changed_rows: [],
     changed_cells: [],
+    found_cells: [],
     highlighted_rows: [],
     elapsed_ms: null,
     estimated_tick_ms: null,
@@ -246,6 +247,62 @@ function sliceLineColumns(text: string, colStart: number, colEnd: number, isCrop
 }
 
 const MAX_CHANGED_CELL_RUNS = 128;
+const MAX_FOUND_CELL_MATCHES = 64;
+
+function findPatternMatchesOnScreen(
+  rawLines: readonly string[],
+  rowObjects: ReadonlyArray<TerminalScreenLine | undefined>,
+  rowStart: number,
+  colStart: number,
+  pattern: string
+): TerminalChangedCell[] {
+  if (!pattern) return [];
+  let re: RegExp | null = null;
+  try {
+    re = new RegExp(pattern, 'g');
+  } catch {
+    re = null;
+  }
+  const matches: TerminalChangedCell[] = [];
+  for (let i = 0; i < rawLines.length && matches.length < MAX_FOUND_CELL_MATCHES; i += 1) {
+    const line = rawLines[i];
+    const lineObj = rowObjects[i];
+    const realRow = rowStart + i;
+    if (re) {
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(line)) !== null && matches.length < MAX_FOUND_CELL_MATCHES) {
+        const text = m[0];
+        if (text.length === 0) {
+          re.lastIndex += 1;
+          continue;
+        }
+        const colOffset = Array.from(line.slice(0, m.index)).length;
+        const absCol = colStart + colOffset;
+        const cell = lineObj?.getCell?.(absCol);
+        const fg = cell && !cell.isFgDefault() ? cell.getFgColor() : null;
+        const entry: TerminalChangedCell = { row: realRow, col: absCol, text };
+        if (fg !== null) entry.fg = fg;
+        matches.push(entry);
+      }
+    } else {
+      let idx = 0;
+      while (idx <= line.length && matches.length < MAX_FOUND_CELL_MATCHES) {
+        const found = line.indexOf(pattern, idx);
+        if (found < 0) break;
+        const colOffset = Array.from(line.slice(0, found)).length;
+        const absCol = colStart + colOffset;
+        const cell = lineObj?.getCell?.(absCol);
+        const fg = cell && !cell.isFgDefault() ? cell.getFgColor() : null;
+        const entry: TerminalChangedCell = { row: realRow, col: absCol, text: pattern };
+        if (fg !== null) entry.fg = fg;
+        matches.push(entry);
+        idx = found + Math.max(1, pattern.length);
+      }
+    }
+  }
+  return matches;
+}
 
 function computeChangedCellsForRow(
   rowIndex: number,
@@ -582,6 +639,15 @@ export function buildTerminalScreenSnapshot(
       ? rawLines[cursorOffset].replace(/\s+$/, '')
       : '';
   const highlightedRows = detectHighlightedRows(rowScans);
+  const foundCells = request.find_pattern
+    ? findPatternMatchesOnScreen(
+        rawLines,
+        rowObjects,
+        region.rowStart,
+        region.colStart,
+        request.find_pattern
+      )
+    : [];
 
   return {
     status: 'available',
@@ -610,6 +676,7 @@ export function buildTerminalScreenSnapshot(
     diff_applied: diffApplied,
     changed_rows: changedRows,
     changed_cells: changedCells,
+    found_cells: foundCells,
     highlighted_rows: highlightedRows,
     elapsed_ms: elapsedMs,
     estimated_tick_ms: estimatedTickMs,

@@ -24,9 +24,9 @@ nested object. Required status applies to the object containing that field.
 | `search_web` | `query` | `domain` | `always` |
 | `fetch_url` | `url` | `max_chars` | `always` |
 | `read_terminal` | — | `TerminalId`, `Since`, `WaitMs`, `Match`, `MaxChars` | `always` |
-| `wait_for_terminal_change` | — | `TerminalId`, `TimeoutMs`, `IncludeScreen`, `MaxChars` | `always` |
+| `wait_for_terminal_change` | — | `TerminalId`, `TimeoutMs`, `IncludeScreen`, `MaxChars`, `SinceFingerprint`, `RowStart`, `RowEnd`, `ColStart`, `ColEnd` | `always` |
 | `terminal_selection` | — | `TerminalId` | `always` |
-| `get_terminal_screen` | — | `TerminalId`, `MaxChars`, `SinceFingerprint`, `IncludeRowNumbers`, `TrimTrailingSpaces`, `RowStart`, `RowEnd`, `ColStart`, `ColEnd` | `always` |
+| `get_terminal_screen` | — | `TerminalId`, `MaxChars`, `SinceFingerprint`, `IncludeRowNumbers`, `TrimTrailingSpaces`, `RowStart`, `RowEnd`, `ColStart`, `ColEnd`, `Find` | `always` |
 | `highlight_terminal_region` | `RowStart`, `RowEnd` | `TerminalId`, `ColStart`, `ColEnd`, `Label`, `DurationMs` | `always` |
 | `capture_terminal_image` | — | `TerminalId`, `IncludeRuler`, `RowStart`, `RowEnd`, `ColStart`, `ColEnd` | `always` |
 | `watch_terminal` | — | `TerminalId`, `WaitFor`, `Pattern`, `TimeoutMs`, `IncludeScreen`, `MaxChars` | `always` |
@@ -34,7 +34,7 @@ nested object. Required status applies to the object containing that field.
 | `detect_terminal_mode` | — | `TerminalId`, `MaxChars` | `always` |
 | `extract_terminal_regions` | — | `TerminalId`, `MaxChars` | `always` |
 | `tui_registry_list` | — | — | `always` |
-| `tui_registry_add` | `name`, `detection`, `detection[].pattern`, `detection[].weight`, `modes`, `modes[].name`, `modes[].detect`, `keybindings[].action`, `keybindings[].keys`, `regions[].name`, `regions[].row_start`, `regions[].row_end` | `detection[].colors`, `keybindings`, `regions` | `always` |
+| `tui_registry_add` | `name`, `detection`, `detection[].pattern`, `detection[].weight`, `modes`, `modes[].name`, `modes[].detect`, `keybindings[].action`, `keybindings[].keys`, `regions[].name`, `regions[].row_start`, `regions[].row_end` | `detection[].colors`, `keybindings`, `regions`, `regions[].col_start`, `regions[].col_end`, `regions[].anchor` | `always` |
 | `tui_registry_remove` | `name` | — | `always` |
 | `ask_question` | `questions`, `questions[].question`, `questions[].options` | `questions[].is_multi_select` | `always` |
 | `search_skills` | `Query` | `Limit` | `always` |

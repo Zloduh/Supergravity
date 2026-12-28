@@ -830,4 +830,113 @@ describe('compact diff, indexed rows, and canvas image helpers', () => {
     assert.ok(cache.has(topSlice.fingerprint!));
     assert.ok(cache.has(botSlice.fingerprint!));
   });
+
+  it('locates exact 0-based (row, col, text, fg) matches via Find regex and literal fallback', () => {
+    const source = {
+      rows: 10,
+      cols: 40,
+      buffer: {
+        active: {
+          viewportY: 0,
+          cursorX: 0,
+          cursorY: 0,
+          type: 'alternate',
+          getLine(idx: number) {
+            const arr = Array(40).fill(' ');
+            if (idx === 3) {
+              arr[12] = '@';
+              arr[28] = '*';
+            }
+            if (idx === 6) {
+              arr[15] = '[';
+              arr[16] = 'O';
+              arr[17] = 'K';
+              arr[18] = ']';
+            }
+            const text = arr.join('');
+            return {
+              translateToString: () => text,
+              getCell(col: number) {
+                const ch = arr[col] ?? ' ';
+                const fg = ch === '@' ? 3 : ch === '*' ? 1 : 0;
+                return {
+                  getChars: () => ch,
+                  getFgColor: () => fg,
+                  isFgDefault: () => fg === 0,
+                };
+              },
+            };
+          },
+        },
+      },
+      getSelection: () => '',
+    };
+
+    const snap = buildTerminalScreenSnapshot(
+      {
+        request_id: 'r-find-1',
+        conversation_id: 'c1',
+        terminal_id: 't1',
+        request_type: 'screen',
+        max_chars: 4000,
+        row_start: 2,
+        row_end: 8,
+        col_start: 10,
+        col_end: 35,
+        find_pattern: '[@*]|\\[OK\\]',
+      },
+      source,
+      false
+    );
+    assert.deepEqual(snap.found_cells, [
+      { row: 3, col: 12, text: '@', fg: 3 },
+      { row: 3, col: 28, text: '*', fg: 1 },
+      { row: 6, col: 15, text: '[OK]' },
+    ]);
+
+    // Invalid regex falls back cleanly to literal match.
+    const lit = buildTerminalScreenSnapshot(
+      {
+        request_id: 'r-find-lit',
+        conversation_id: 'c1',
+        terminal_id: 't1',
+        request_type: 'screen',
+        max_chars: 4000,
+        find_pattern: '[OK',
+      },
+      source,
+      false
+    );
+    assert.deepEqual(lit.found_cells, [{ row: 6, col: 15, text: '[OK' }]);
+  });
+
+  it('pixel-snaps geometric block rects on fractional cell sizes', () => {
+    const rects: Array<{ x: number; y: number; w: number; h: number }> = [];
+    const fakeCtx = {
+      fillStyle: '',
+      globalAlpha: 1,
+      save() {},
+      restore() {},
+      fillRect(x: number, y: number, w: number, h: number) {
+        rects.push({ x, y, w, h });
+      },
+    };
+    assert.equal(
+      drawBlockElementGlyph(
+        fakeCtx as unknown as CanvasRenderingContext2D,
+        '█',
+        10.37,
+        20.62,
+        7.84,
+        17.33,
+        '#22c55e'
+      ),
+      true
+    );
+    assert.equal(rects.length, 1);
+    for (const r of rects) {
+      assert.ok(Number.isInteger(r.x) && Number.isInteger(r.y));
+      assert.ok(Number.isInteger(r.w) && Number.isInteger(r.h));
+    }
+  });
 });

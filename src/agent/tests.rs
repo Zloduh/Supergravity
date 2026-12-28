@@ -2809,6 +2809,153 @@ fn masked_contents_for_llm_caps_giant_full_screens_at_two_and_masks_capture_imag
 }
 
 #[tokio::test]
+async fn write_terminal_rejects_unknown_params_and_parses_json_string_wait_until() {
+    let _lock = TEST_ENV_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (_home_restore, _home) = isolate_home(&temp).await;
+    let config = crate::config::ConfigManager::new_with_path(temp.path().join("config.toml"))
+        .await
+        .unwrap();
+    let llm = crate::llm::LLMProviderManager::new_offline(config.clone())
+        .await
+        .unwrap();
+    let mcp = crate::mcp::MCPClientManager::new(config.clone()).await.unwrap();
+    let skills = crate::skills::SkillManager::new(config.clone()).await.unwrap();
+    let terminals = crate::terminal::TerminalManager::new(config.clone()).await.unwrap();
+    let engine = AgentEngine::new(config, llm, mcp, skills, terminals.clone())
+        .await
+        .unwrap();
+
+    let term = terminals
+        .spawn_terminal(crate::terminal::SpawnTerminalRequest {
+            shell: Some("/bin/cat".to_string()),
+            args: Some(vec![]),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+    terminals
+        .assign_terminal_to_conversation(&term.id, "conv-f8-f13")
+        .await
+        .unwrap();
+
+    // F8: unknown key (e.g. TrimTrailingSpaces) must error immediately without writing bytes.
+    let err = engine
+        .inner
+        .execute_tool(
+            "conv-f8-f13",
+            "task-f8",
+            None,
+            "write_terminal",
+            serde_json::json!({
+                "TerminalId": term.id,
+                "Keys": ["a"],
+                "TrimTrailingSpaces": true
+            }),
+            true,
+            false,
+        )
+        .await;
+    assert!(err.contains("unknown write_terminal parameter"), "got: {err}");
+    assert!(err.contains("TrimTrailingSpaces"), "got: {err}");
+
+    // F13: JSON-encoded string WaitUntil must parse cleanly (timing out cleanly instead of type error).
+    let res = engine
+        .inner
+        .execute_tool(
+            "conv-f8-f13",
+            "task-f13",
+            None,
+            "write_terminal",
+            serde_json::json!({
+                "TerminalId": term.id,
+                "Keys": ["a"],
+                "WaitUntil": "{\"Pattern\": \"NEVER_MATCHES\", \"TimeoutMs\": 60}"
+            }),
+            true,
+            false,
+        )
+        .await;
+    assert!(
+        !res.contains("WaitUntil must be an object"),
+        "JSON-string WaitUntil should be accepted, got: {res}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&res).unwrap();
+    assert_eq!(parsed["status"], "trigger_timeout");
+    assert_eq!(parsed["bytes_written"], 0);
+
+    terminals.kill_terminal(&term.id).await.unwrap();
+}
+
+#[test]
+fn build_llm_messages_flushes_tool_images_after_contiguous_tool_batch() {
+    let msgs = vec![
+        ConversationMessage {
+            id: "u1".to_string(),
+            role: "user".to_string(),
+            content: "inspect terminal".to_string(),
+            images: vec![],
+            reasoning_content: None,
+            created_at: chrono::Utc::now(),
+            tool_calls: None,
+            tool_call_id: None,
+            tool_name: None,
+        },
+        ConversationMessage {
+            id: "a1".to_string(),
+            role: "assistant".to_string(),
+            content: String::new(),
+            images: vec![],
+            reasoning_content: None,
+            created_at: chrono::Utc::now(),
+            tool_calls: Some(vec![
+                serde_json::json!({"id":"c1","type":"function","function":{"name":"capture_terminal_image","arguments":"{}"}}),
+                serde_json::json!({"id":"c2","type":"function","function":{"name":"get_terminal_screen","arguments":"{}"}}),
+            ]),
+            tool_call_id: None,
+            tool_name: None,
+        },
+        ConversationMessage {
+            id: "t1".to_string(),
+            role: "tool".to_string(),
+            content: r#"{"status":"available","vision_attached":true}"#.to_string(),
+            images: vec!["data:image/png;base64,AAAA".to_string()],
+            reasoning_content: None,
+            created_at: chrono::Utc::now(),
+            tool_calls: None,
+            tool_call_id: Some("c1".to_string()),
+            tool_name: Some("capture_terminal_image".to_string()),
+        },
+        ConversationMessage {
+            id: "t2".to_string(),
+            role: "tool".to_string(),
+            content: r#"{"status":"available"}"#.to_string(),
+            images: vec![],
+            reasoning_content: None,
+            created_at: chrono::Utc::now(),
+            tool_calls: None,
+            tool_call_id: Some("c2".to_string()),
+            tool_name: Some("get_terminal_screen".to_string()),
+        },
+    ];
+    let masked: Vec<std::borrow::Cow<'_, str>> = msgs
+        .iter()
+        .map(|m| std::borrow::Cow::Borrowed(m.content.as_str()))
+        .collect();
+    let built = build_llm_messages_from_conversation("sys", &msgs, &masked, 0);
+    // [System, User, Assistant, Tool(c1, text-only), Tool(c2, text-only), User(attached image)]
+    assert_eq!(built.len(), 6);
+    assert!(matches!(built[3].role, MessageRole::Tool));
+    assert!(built[3].images.is_empty());
+    assert!(matches!(built[4].role, MessageRole::Tool));
+    assert!(built[4].images.is_empty());
+    assert!(matches!(built[5].role, MessageRole::User));
+    assert_eq!(built[5].images, vec!["data:image/png;base64,AAAA".to_string()]);
+}
+
+#[tokio::test]
 async fn steer_agent_task_queues_message_and_wakes_watch_terminal() {
     let _lock = TEST_ENV_LOCK.lock().await;
     let temp = tempfile::tempdir().unwrap();
