@@ -84,9 +84,9 @@ Check `status` on every `write_terminal` response:
 - **`"buffer_mismatch"`:** The terminal switched between `alternate` and `normal` buffer. Call `get_terminal_screen` to re-orient.
 - **`"denied"` / `"cancelled"` (Co-pilot mode):** Batch meaningful steps instead of spamming single-key approvals, and ask before retrying a denied action.
 
-## Goal 5 — Point at something on screen (Shared Whiteboard)
+## Goal 5 — Point at something or draw a route on screen (Shared Whiteboard)
 
-Highlight rows/columns directly in the terminal when explaining errors, pods, or metrics (works even in Watch mode):
+Highlight rows/columns OR draw a connected multi-point polyline route (`Path`) directly in the terminal when explaining errors, pods, metrics, or planned paths (works even in Watch mode):
 
 ```json
 {
@@ -94,7 +94,23 @@ Highlight rows/columns directly in the terminal when explaining errors, pods, or
   "RowEnd": 12,
   "ColStart": 0,
   "ColEnd": 45,
+  "Color": "amber",
   "Label": "CrashLoopBackOff",
+  "DurationMs": 8000
+}
+```
+
+Or draw a connected L-shaped / multi-turn route with `Path` (2–64 `{Row, Col}` waypoints, optional `Color`: `"amber" | "orange" | "cyan" | "green" | "red"`):
+
+```json
+{
+  "Path": [
+    { "Row": 4, "Col": 6 },
+    { "Row": 4, "Col": 24 },
+    { "Row": 7, "Col": 24 }
+  ],
+  "Color": "orange",
+  "Label": "Planned route",
   "DurationMs": 8000
 }
 ```
@@ -118,4 +134,13 @@ Use `watch_terminal` ONLY for slow or persistent events:
 
 ## Goal 8 — Unknown TUI apps (Living Notebook)
 
-Call `identify_terminal_app` first. If unknown and the user names it, look up its detection signals and propose adding it via `tui_registry_add` (confirming patterns first). If unnamed, reason from `get_terminal_screen` (`viewport_text` + `viewport_colors`) or `capture_terminal_image`, state confidence, and offer to save once confirmed.
+Call `identify_terminal_app` first. If unknown and the user names it, look up its detection signals and propose adding it via `tui_registry_add` (confirming patterns first, with `anchor: "top" | "bottom" | "scale"` on regions so layouts survive tall terminals). If unnamed, reason from `get_terminal_screen` (`viewport_text` + `viewport_colors`) or `capture_terminal_image`, state confidence, and offer to save once confirmed.
+
+## Goal 9 — Real TUI Quick Recipes (`vim`, `k9s`, `btop`, `lazygit`)
+
+Combine `ExpectBuffer: "alternate"` + `identify_terminal_app` + `extract_terminal_regions` + `Find` + `highlighted_rows` + inline `Until:` reflexes on real full-screen TUIs:
+
+- **`vim` (built-in):** Call `detect_terminal_mode` or `extract_terminal_regions` (`status_line` / `command_line`, bottom-anchored) before editing. Send `["Escape", "Until:^:|-- INSERT --@23:23"]` or `["Escape", ":", "w", "q", "Enter"]` with `ExpectBuffer: "alternate"`; use `"Find": "<symbol>"` to jump directly to a target line without manual counting.
+- **`k9s` (built-in):** Read `breadcrumb` (top-anchored) and `command_bar` (bottom-anchored) via `extract_terminal_regions`, locate the target pod with `"Find": "<pod-name>"` and the active selection via `highlighted_rows`, navigate by exact `Up`/`Down` delta, verify `highlighted_rows`, then press the on-screen action key (`d`, `l`, `:` + resource + `Enter`). Always respect Watch/Co-pilot boundaries on live clusters.
+- **`btop` (built-in):** Use `extract_terminal_regions` (`header` / `main_view` scaled, `function_bar` bottom-anchored) or `capture_terminal_image` (`vision_attached: true`) for dense graphs; filter/sort via `Keys` (`F4`, `F5`, `F6`, `q`).
+- **`lazygit` (add via `tui_registry_add` when used):** Anchor panel headers `top`, main diff `scale`, and bottom keybind bar `bottom`; switch panels with `1`–`5` or `Tab`, navigate files/commits by `highlighted_rows` delta, and confirm destructive prompts before pressing `Enter`.

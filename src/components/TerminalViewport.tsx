@@ -909,38 +909,175 @@ export function TerminalViewport({
         className={isSelectedSurface && isSelectedTerminal ? 'h-full w-full' : 'hidden'}
         data-testid={`xterm-container-${terminalId}`}
       />
-      {isActive && isSelectedSurface && highlight && (
-        <div
-          aria-live="polite"
-          data-testid={`terminal-highlight-${terminalId}`}
-          className="pointer-events-none absolute inset-x-2 inset-y-1 z-10 overflow-hidden"
-        >
+      {isActive && isSelectedSurface && highlight && (() => {
+        const palettes: Record<
+          string,
+          { stroke: string; border: string; bg: string; glow: string; badge: string }
+        > = {
+          amber: {
+            stroke: '#fbbf24',
+            border: 'rgba(251, 191, 36, 0.85)',
+            bg: 'rgba(251, 191, 36, 0.15)',
+            glow: 'rgba(251, 191, 36, 0.28)',
+            badge: 'rgba(245, 158, 11, 0.95)',
+          },
+          orange: {
+            stroke: '#fb923c',
+            border: 'rgba(251, 146, 60, 0.9)',
+            bg: 'rgba(251, 146, 60, 0.15)',
+            glow: 'rgba(251, 146, 60, 0.32)',
+            badge: 'rgba(249, 115, 22, 0.95)',
+          },
+          cyan: {
+            stroke: '#22d3ee',
+            border: 'rgba(34, 211, 238, 0.85)',
+            bg: 'rgba(34, 211, 238, 0.15)',
+            glow: 'rgba(34, 211, 238, 0.28)',
+            badge: 'rgba(6, 182, 212, 0.95)',
+          },
+          green: {
+            stroke: '#4ade80',
+            border: 'rgba(74, 222, 128, 0.85)',
+            bg: 'rgba(74, 222, 128, 0.15)',
+            glow: 'rgba(74, 222, 128, 0.28)',
+            badge: 'rgba(34, 197, 94, 0.95)',
+          },
+          red: {
+            stroke: '#f87171',
+            border: 'rgba(248, 113, 113, 0.85)',
+            bg: 'rgba(248, 113, 113, 0.15)',
+            glow: 'rgba(248, 113, 113, 0.28)',
+            badge: 'rgba(239, 68, 68, 0.95)',
+          },
+        };
+        const hasPath = Array.isArray(highlight.path) && highlight.path.length >= 2;
+        const palette =
+          palettes[(highlight.color ?? (hasPath ? 'orange' : 'amber')).toLowerCase()] ??
+          palettes.amber;
+
+        if (hasPath) {
+          const pts = highlight.path!.map((p) => ({
+            row: Math.max(0, Math.min(totalRows - 1, p.row)),
+            col: Math.max(0, Math.min(totalCols - 1, p.col)),
+          }));
+          const polyPoints = pts
+            .map((p) => `${(p.col + 0.5).toFixed(2)},${(p.row + 0.5).toFixed(2)}`)
+            .join(' ');
+          const start = pts[0];
+          const end = pts[pts.length - 1];
+          const toPctX = (col: number) => `${((col + 0.5) / totalCols) * 100}%`;
+          const toPctY = (row: number) => `${((row + 0.5) / totalRows) * 100}%`;
+
+          return (
+            <div
+              aria-live="polite"
+              data-testid={`terminal-highlight-${terminalId}`}
+              className="pointer-events-none absolute inset-x-2 inset-y-1 z-10 overflow-hidden"
+            >
+              <svg
+                data-testid={`terminal-highlight-path-${terminalId}`}
+                viewBox={`0 0 ${totalCols} ${totalRows}`}
+                preserveAspectRatio="none"
+                className="h-full w-full overflow-visible"
+              >
+                <polyline
+                  points={polyPoints}
+                  fill="none"
+                  stroke={palette.stroke}
+                  strokeOpacity={0.28}
+                  strokeWidth={8}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  vectorEffect="non-scaling-stroke"
+                />
+                <polyline
+                  points={polyPoints}
+                  fill="none"
+                  stroke={palette.stroke}
+                  strokeOpacity={0.95}
+                  strokeWidth={2.75}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  vectorEffect="non-scaling-stroke"
+                />
+              </svg>
+              <span
+                style={{
+                  left: toPctX(start.col),
+                  top: toPctY(start.row),
+                  backgroundColor: palette.stroke,
+                  boxShadow: `0 0 8px ${palette.stroke}`,
+                }}
+                className="absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full"
+              />
+              <span
+                style={{
+                  left: toPctX(end.col),
+                  top: toPctY(end.row),
+                  borderColor: palette.stroke,
+                  boxShadow: `0 0 10px ${palette.stroke}`,
+                }}
+                className="absolute h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 bg-gray-950/70"
+              />
+              {highlight.label && (
+                <span
+                  style={{
+                    left: toPctX(end.col),
+                    top: toPctY(end.row),
+                    backgroundColor: palette.badge,
+                  }}
+                  className={`absolute whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-medium text-gray-950 shadow ${
+                    end.row === 0
+                      ? 'translate-y-2.5 -translate-x-1/2'
+                      : '-translate-y-6 -translate-x-1/2'
+                  }`}
+                >
+                  {highlight.label}
+                </span>
+              )}
+            </div>
+          );
+        }
+
+        return (
           <div
-            style={{
-              top: `${(Math.min(highlight.row_start, totalRows - 1) / totalRows) * 100}%`,
-              height: `${(Math.max(1, Math.min(highlight.row_end, totalRows - 1) - Math.min(highlight.row_start, totalRows - 1) + 1) / totalRows) * 100}%`,
-              left:
-                highlight.col_start !== null && highlight.col_start !== undefined
-                  ? `${(Math.min(highlight.col_start, totalCols - 1) / totalCols) * 100}%`
-                  : '0%',
-              width:
-                highlight.col_start !== null &&
-                highlight.col_start !== undefined &&
-                highlight.col_end !== null &&
-                highlight.col_end !== undefined
-                  ? `${(Math.max(1, Math.min(highlight.col_end, totalCols - 1) - Math.min(highlight.col_start, totalCols - 1) + 1) / totalCols) * 100}%`
-                  : '100%',
-            }}
-            className="absolute rounded border border-amber-400/80 bg-amber-400/15 shadow-[0_0_12px_rgba(251,191,36,0.25)] transition-all duration-150"
+            aria-live="polite"
+            data-testid={`terminal-highlight-${terminalId}`}
+            className="pointer-events-none absolute inset-x-2 inset-y-1 z-10 overflow-hidden"
           >
-            {highlight.label && (
-              <span className="absolute -top-5 right-1 rounded bg-amber-500/95 px-1.5 py-0.5 text-[10px] font-medium text-gray-950 shadow">
-                {highlight.label}
-              </span>
-            )}
+            <div
+              style={{
+                top: `${(Math.min(highlight.row_start, totalRows - 1) / totalRows) * 100}%`,
+                height: `${(Math.max(1, Math.min(highlight.row_end, totalRows - 1) - Math.min(highlight.row_start, totalRows - 1) + 1) / totalRows) * 100}%`,
+                left:
+                  highlight.col_start !== null && highlight.col_start !== undefined
+                    ? `${(Math.min(highlight.col_start, totalCols - 1) / totalCols) * 100}%`
+                    : '0%',
+                width:
+                  highlight.col_start !== null &&
+                  highlight.col_start !== undefined &&
+                  highlight.col_end !== null &&
+                  highlight.col_end !== undefined
+                    ? `${(Math.max(1, Math.min(highlight.col_end, totalCols - 1) - Math.min(highlight.col_start, totalCols - 1) + 1) / totalCols) * 100}%`
+                    : '100%',
+                borderColor: palette.border,
+                backgroundColor: palette.bg,
+                boxShadow: `0 0 12px ${palette.glow}`,
+              }}
+              className="absolute rounded border transition-all duration-150"
+            >
+              {highlight.label && (
+                <span
+                  style={{ backgroundColor: palette.badge }}
+                  className="absolute -top-5 right-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-gray-950 shadow"
+                >
+                  {highlight.label}
+                </span>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
       {isActive && isSelectedSurface && hudEvent && (
         <div
           aria-live="polite"

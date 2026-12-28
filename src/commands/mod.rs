@@ -632,6 +632,30 @@ pub mod agent {
     }
 
     #[tauri::command(rename_all = "snake_case")]
+    pub async fn move_artifact_to_workspace(
+        state: State<'_, AppState>,
+        conversation_id: String,
+        artifact_path: String,
+        workspace_root: String,
+        relative_dest: String,
+        keep_copy: Option<bool>,
+        overwrite: Option<bool>,
+    ) -> Result<String, String> {
+        state
+            .agent_engine
+            .move_artifact_to_workspace(
+                &conversation_id,
+                &artifact_path,
+                &workspace_root,
+                &relative_dest,
+                keep_copy.unwrap_or(false),
+                overwrite.unwrap_or(false),
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
     pub async fn empty_trash(
         state: State<'_, AppState>,
         conversation_id: String,

@@ -166,19 +166,38 @@ impl AgentEngineInner {
             ),
             Self::tool_def(
                 "highlight_terminal_region",
-                "Highlight a row/column region in the live terminal viewport with an optional floating label so the human can immediately see what you are referring to during co-op debugging. Read-only visual overlay — works even when the terminal is in Watch mode.",
+                "Highlight a rectangular row/column region OR draw a connected multi-point polyline route (`Path`) in the live terminal viewport with an optional floating label and color so the human can immediately see a target or planned route during co-op debugging. Provide either RowStart+RowEnd (box) or Path (2–64 {Row, Col} waypoints for a connected line). Read-only visual overlay — works even when the terminal is in Watch mode.",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
                         "TerminalId": { "type": "string", "description": "Optional terminal ID; defaults to the UI-focused terminal for this conversation." },
-                        "RowStart": { "type": "integer", "minimum": 0, "description": "0-based starting row index to highlight." },
-                        "RowEnd": { "type": "integer", "minimum": 0, "description": "0-based ending row index (inclusive) to highlight." },
-                        "ColStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting column index." },
-                        "ColEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending column index (inclusive)." },
-                        "Label": { "type": "string", "description": "Optional short caption displayed next to the highlighted region." },
+                        "RowStart": { "type": "integer", "minimum": 0, "description": "0-based starting row index for a rectangular highlight (required unless Path is provided)." },
+                        "RowEnd": { "type": "integer", "minimum": 0, "description": "0-based ending row index (inclusive) for a rectangular highlight (required unless Path is provided)." },
+                        "ColStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting column index for a rectangular highlight." },
+                        "ColEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending column index (inclusive) for a rectangular highlight." },
+                        "Path": {
+                            "type": "array",
+                            "minItems": 2,
+                            "maxItems": 64,
+                            "description": "Optional connected polyline route drawn through 2–64 cell centers (e.g. planned route from head to target or pointer between panes). When provided, RowStart/RowEnd may be omitted.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "Row": { "type": "integer", "minimum": 0, "description": "0-based screen row index." },
+                                    "Col": { "type": "integer", "minimum": 0, "description": "0-based screen column index." }
+                                },
+                                "required": ["Row", "Col"]
+                            }
+                        },
+                        "Color": {
+                            "type": "string",
+                            "enum": ["amber", "orange", "cyan", "green", "red"],
+                            "description": "Optional highlight accent color (defaults to amber for boxes, orange for paths)."
+                        },
+                        "Label": { "type": "string", "description": "Optional short caption displayed next to the highlighted region or path." },
                         "DurationMs": { "type": "integer", "minimum": 500, "maximum": 30000, "default": 6000, "description": "How long to display the highlight in milliseconds (500–30000)." }
                     },
-                    "required": ["RowStart", "RowEnd"]
+                    "required": []
                 }),
             ),
             Self::tool_def(

@@ -497,15 +497,78 @@ pub async fn copy_path(request: CopyPathRequest) -> Result<()> {
 }
 
 pub async fn move_path(request: MovePathRequest) -> Result<()> {
-    let source = Path::new(&request.source);
-    let destination = Path::new(&request.destination);
+    let source = PathBuf::from(&request.source);
+    let destination = PathBuf::from(&request.destination);
+
+    let metadata = tokio::fs::metadata(&source).await?;
+    if metadata.is_dir() {
+        let src_check = source.clone();
+        let dst_check = destination.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let canon_src = std::fs::canonicalize(&src_check)?;
+            let mut ancestor = dst_check.as_path();
+            let mut tail = Vec::new();
+            while !ancestor.exists() {
+                let Some(name) = ancestor.file_name() else {
+                    break;
+                };
+                tail.push(name.to_os_string());
+                ancestor = match ancestor.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    _ => Path::new("."),
+                };
+            }
+            let mut resolved_dest = std::fs::canonicalize(ancestor)
+                .unwrap_or_else(|_| ancestor.to_path_buf());
+            for part in tail.into_iter().rev() {
+                resolved_dest.push(part);
+            }
+            if resolved_dest.starts_with(&canon_src) {
+                anyhow::bail!(
+                    "Cannot move directory into itself: '{}' is inside '{}'",
+                    dst_check.display(),
+                    src_check.display()
+                );
+            }
+            Ok(())
+        })
+        .await??;
+    }
 
     if let Some(parent) = destination.parent().filter(|p| !p.as_os_str().is_empty()) {
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    tokio::fs::rename(source, destination).await?;
-    Ok(())
+    match tokio::fs::rename(&source, &destination).await {
+        Ok(()) => Ok(()),
+        Err(err) if is_cross_device_error(&err) => {
+            copy_path(CopyPathRequest {
+                source: request.source.clone(),
+                destination: request.destination.clone(),
+            })
+            .await?;
+            delete_path(DeletePathRequest {
+                path: request.source,
+                recursive: Some(metadata.is_dir()),
+            })
+            .await?;
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::EXDEV) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(17) {
+        // ERROR_NOT_SAME_DEVICE
+        return true;
+    }
+    err.kind() == std::io::ErrorKind::CrossesDevices
 }
 
 pub async fn search_files(request: SearchFilesRequest) -> Result<Vec<SearchResult>> {

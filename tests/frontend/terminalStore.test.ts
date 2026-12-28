@@ -530,13 +530,19 @@ describe('terminalStore', () => {
       terminal_id: 'term-coop',
       row_start: 2,
       row_end: 4,
-      label: 'Error row',
+      path: [
+        { row: 2, col: 4 },
+        { row: 2, col: 18 },
+        { row: 4, col: 18 },
+      ],
+      color: 'orange',
+      label: 'Planned route',
       duration_ms: 5000,
     });
-    assert.equal(
-      useTerminalStore.getState().terminalHighlights.get('term-coop')?.label,
-      'Error row'
-    );
+    const storedHighlight = useTerminalStore.getState().terminalHighlights.get('term-coop');
+    assert.equal(storedHighlight?.label, 'Planned route');
+    assert.equal(storedHighlight?.color, 'orange');
+    assert.equal(storedHighlight?.path?.length, 3);
 
     useTerminalStore.getState().setTerminalWatching('term-coop', true);
     assert.equal(useTerminalStore.getState().watchingTerminals.has('term-coop'), true);

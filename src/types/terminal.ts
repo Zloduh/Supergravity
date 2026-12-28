@@ -235,12 +235,21 @@ export interface TerminalAgentInputEvent {
   timestamp_ms: number;
 }
 
+export interface TerminalHighlightPoint {
+  row: number;
+  col: number;
+}
+
+export type TerminalHighlightColor = 'amber' | 'orange' | 'cyan' | 'green' | 'red';
+
 export interface TerminalHighlightEvent {
   terminal_id: string;
   row_start: number;
   row_end: number;
   col_start?: number | null;
   col_end?: number | null;
+  path?: TerminalHighlightPoint[] | null;
+  color?: TerminalHighlightColor | string | null;
   label?: string | null;
   duration_ms: number;
 }

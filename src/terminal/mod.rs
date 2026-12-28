@@ -277,6 +277,12 @@ pub struct TerminalImageSnapshot {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalHighlightPoint {
+    pub row: u16,
+    pub col: u16,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TerminalHighlightEvent {
     pub terminal_id: String,
@@ -286,6 +292,10 @@ pub struct TerminalHighlightEvent {
     pub col_start: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub col_end: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<TerminalHighlightPoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub duration_ms: u64,
@@ -1580,6 +1590,7 @@ impl TerminalManager {
         Some((tid, mode))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn highlight_terminal_region(
         &self,
         conversation_id: &str,
@@ -1588,6 +1599,8 @@ impl TerminalManager {
         row_end: u16,
         col_start: Option<u16>,
         col_end: Option<u16>,
+        path: Vec<TerminalHighlightPoint>,
+        color: Option<String>,
         label: Option<String>,
         duration_ms: u64,
     ) -> TerminalHighlightResult {
@@ -1641,6 +1654,8 @@ impl TerminalManager {
             row_end: norm_row_end,
             col_start: norm_col_start,
             col_end: norm_col_end,
+            path,
+            color,
             label: bounded_label,
             duration_ms: clamped_duration,
         };

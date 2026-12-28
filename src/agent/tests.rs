@@ -2886,6 +2886,243 @@ async fn write_terminal_rejects_unknown_params_and_parses_json_string_wait_until
     assert_eq!(parsed["status"], "trigger_timeout");
     assert_eq!(parsed["bytes_written"], 0);
 
+    // Defense-in-depth: leaked XML tool-call wrappers in Data (e.g. broken EXL3/Qwen
+    // server parsers stuffing `</parameter>\n<parameter/ExpectBuffer>...` into Data)
+    // must be rejected with zero bytes written.
+    let basalt_leak = "</parameter>\n<parameter/ExpectBuffer>\nalternate\n</parameter>\n<parameter/Keys>\n[\"Right\"]\n</parameter>\n<parameter/Zzz>\ntrue";
+    let leak_err = engine
+        .inner
+        .execute_tool(
+            "conv-f8-f13",
+            "task-xml-leak-1",
+            None,
+            "write_terminal",
+            serde_json::json!({
+                "TerminalId": term.id,
+                "Data": basalt_leak
+            }),
+            true,
+            false,
+        )
+        .await;
+    assert!(
+        leak_err.contains("leaked XML tool-call markup"),
+        "expected XML leak rejection, got: {leak_err}"
+    );
+
+    let fn_leak_err = engine
+        .inner
+        .execute_tool(
+            "conv-f8-f13",
+            "task-xml-leak-2",
+            None,
+            "write_terminal",
+            serde_json::json!({
+                "TerminalId": term.id,
+                "Data": "<function=write_terminal><parameter=Keys>[\"a\"]</parameter></function>"
+            }),
+            true,
+            false,
+        )
+        .await;
+    assert!(
+        fn_leak_err.contains("leaked XML tool-call markup"),
+        "expected function XML leak rejection, got: {fn_leak_err}"
+    );
+
+    // Legitimate HTML/XML snippets typed into a terminal editor must still be allowed.
+    let normal_xml_res = engine
+        .inner
+        .execute_tool(
+            "conv-f8-f13",
+            "task-xml-ok",
+            None,
+            "write_terminal",
+            serde_json::json!({
+                "TerminalId": term.id,
+                "Data": "<div><parameter name=\"x\">ok</parameter></div>"
+            }),
+            true,
+            false,
+        )
+        .await;
+    let normal_parsed: serde_json::Value = serde_json::from_str(&normal_xml_res).unwrap();
+    assert_eq!(normal_parsed["status"], "written");
+    assert!(normal_parsed["bytes_written"].as_u64().unwrap_or(0) > 0);
+
+    // L7 co-op checks: Watch mode blocks write_terminal with read_only while allowing
+    // highlight_terminal_region; Drive mode yields human_took_control right after user input.
+    terminals
+        .set_terminal_coop_mode(&term.id, crate::terminal::TerminalCoopMode::Watch)
+        .await
+        .unwrap();
+    let watch_write = engine
+        .inner
+        .execute_tool(
+            "conv-f8-f13",
+            "task-l7-watch-write",
+            None,
+            "write_terminal",
+            serde_json::json!({
+                "TerminalId": term.id,
+                "Keys": ["a"]
+            }),
+            true,
+            false,
+        )
+        .await;
+    let watch_parsed: serde_json::Value = serde_json::from_str(&watch_write).unwrap();
+    assert_eq!(watch_parsed["status"], "read_only");
+    assert_eq!(watch_parsed["bytes_written"], 0);
+
+    let watch_hl = engine
+        .inner
+        .execute_tool(
+            "conv-f8-f13",
+            "task-l7-watch-hl",
+            None,
+            "highlight_terminal_region",
+            serde_json::json!({
+                "TerminalId": term.id,
+                "RowStart": 2,
+                "RowEnd": 2,
+                "ColStart": 0,
+                "ColEnd": 10,
+                "Label": "watch-callout",
+                "DurationMs": 2000
+            }),
+            true,
+            false,
+        )
+        .await;
+    let hl_parsed: serde_json::Value = serde_json::from_str(&watch_hl).unwrap();
+    assert_eq!(hl_parsed["status"], "highlighted");
+    assert_eq!(hl_parsed["terminal_id"], term.id);
+
+    // Polyline route overlay in Watch mode (Path without RowStart/RowEnd, plus Color).
+    let path_hl = engine
+        .inner
+        .execute_tool(
+            "conv-f8-f13",
+            "task-l7-watch-path",
+            None,
+            "highlight_terminal_region",
+            serde_json::json!({
+                "TerminalId": term.id,
+                "Path": [
+                    { "Row": 4, "Col": 6 },
+                    { "Row": 4, "Col": 24 },
+                    { "Row": 7, "Col": 24 }
+                ],
+                "Color": "orange",
+                "Label": "Planned route",
+                "DurationMs": 4000
+            }),
+            true,
+            false,
+        )
+        .await;
+    let path_parsed: serde_json::Value = serde_json::from_str(&path_hl).unwrap();
+    assert_eq!(path_parsed["status"], "highlighted");
+    assert_eq!(path_parsed["terminal_id"], term.id);
+
+    // Invalid single-point Path and invalid Color must error cleanly.
+    let bad_path = engine
+        .inner
+        .execute_tool(
+            "conv-f8-f13",
+            "task-l7-bad-path",
+            None,
+            "highlight_terminal_region",
+            serde_json::json!({
+                "TerminalId": term.id,
+                "Path": [{ "Row": 4, "Col": 6 }]
+            }),
+            true,
+            false,
+        )
+        .await;
+    assert!(bad_path.contains("between 2 and 64"), "got: {bad_path}");
+
+    let bad_color = engine
+        .inner
+        .execute_tool(
+            "conv-f8-f13",
+            "task-l7-bad-color",
+            None,
+            "highlight_terminal_region",
+            serde_json::json!({
+                "TerminalId": term.id,
+                "RowStart": 1,
+                "RowEnd": 1,
+                "Color": "magenta"
+            }),
+            true,
+            false,
+        )
+        .await;
+    assert!(bad_color.contains("Color must be one of"), "got: {bad_color}");
+
+    // Drive mode: human typing triggers human_took_control with zero bytes written.
+    terminals
+        .set_terminal_coop_mode(&term.id, crate::terminal::TerminalCoopMode::Drive)
+        .await
+        .unwrap();
+    terminals.record_human_input(&term.id).await;
+    let drive_yield = engine
+        .inner
+        .execute_tool(
+            "conv-f8-f13",
+            "task-l7-drive-yield",
+            None,
+            "write_terminal",
+            serde_json::json!({
+                "TerminalId": term.id,
+                "Keys": ["b"]
+            }),
+            true,
+            false,
+        )
+        .await;
+    let yield_parsed: serde_json::Value = serde_json::from_str(&drive_yield).unwrap();
+    assert_eq!(yield_parsed["status"], "human_took_control");
+    assert_eq!(yield_parsed["bytes_written"], 0);
+
+    // Co-pilot mode: user denial returns denied with zero bytes written.
+    terminals
+        .set_terminal_coop_mode(&term.id, crate::terminal::TerminalCoopMode::CoPilot)
+        .await
+        .unwrap();
+    let inner_deny = engine.inner.clone();
+    let tid_deny = term.id.clone();
+    let deny_fut = tokio::spawn(async move {
+        inner_deny
+            .execute_tool(
+                "conv-f8-f13",
+                "task-l7-copilot-deny",
+                None,
+                "write_terminal",
+                serde_json::json!({
+                    "TerminalId": tid_deny,
+                    "Keys": ["c"]
+                }),
+                true,
+                false,
+            )
+            .await
+    });
+    let deny_id = loop {
+        if let Some(id) = engine.inner.pending_approvals.lock().await.keys().next().cloned() {
+            break id;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    engine.approve_command(&deny_id, false, None).await.unwrap();
+    let deny_res = deny_fut.await.unwrap();
+    let deny_parsed: serde_json::Value = serde_json::from_str(&deny_res).unwrap();
+    assert_eq!(deny_parsed["status"], "denied");
+    assert_eq!(deny_parsed["bytes_written"], 0);
+
     terminals.kill_terminal(&term.id).await.unwrap();
 }
 

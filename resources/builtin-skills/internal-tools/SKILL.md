@@ -27,7 +27,7 @@ nested object. Required status applies to the object containing that field.
 | `wait_for_terminal_change` | — | `TerminalId`, `TimeoutMs`, `IncludeScreen`, `MaxChars`, `SinceFingerprint`, `RowStart`, `RowEnd`, `ColStart`, `ColEnd` | `always` |
 | `terminal_selection` | — | `TerminalId` | `always` |
 | `get_terminal_screen` | — | `TerminalId`, `MaxChars`, `SinceFingerprint`, `IncludeRowNumbers`, `TrimTrailingSpaces`, `RowStart`, `RowEnd`, `ColStart`, `ColEnd`, `Find` | `always` |
-| `highlight_terminal_region` | `RowStart`, `RowEnd` | `TerminalId`, `ColStart`, `ColEnd`, `Label`, `DurationMs` | `always` |
+| `highlight_terminal_region` | `Path[].Row`, `Path[].Col` | `TerminalId`, `RowStart`, `RowEnd`, `ColStart`, `ColEnd`, `Path`, `Color`, `Label`, `DurationMs` | `always` |
 | `capture_terminal_image` | — | `TerminalId`, `IncludeRuler`, `RowStart`, `RowEnd`, `ColStart`, `ColEnd` | `always` |
 | `watch_terminal` | — | `TerminalId`, `WaitFor`, `Pattern`, `TimeoutMs`, `IncludeScreen`, `MaxChars` | `always` |
 | `identify_terminal_app` | — | `TerminalId`, `MaxChars` | `always` |

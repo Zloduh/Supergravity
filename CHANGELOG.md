@@ -5,6 +5,34 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.40] - 2026-12-28
+
+### Summary
+
+This release upgrades Workspace Files into a real expandable folder tree with Back/Forward navigation, full file/folder management, and inline editing; adds a "Move to workspace" workflow right next to "Save to disk" for Artifacts; adds connected polyline route overlays to `highlight_terminal_region`; and hardens `write_terminal` against leaked XML tool-call markup from flaky local model parsers.
+
+### Added
+
+- **Real Workspace Files tree & navigation:** Replaced the flat single-folder list in the Workspace Files tab with an expandable/collapsible lazy folder tree, Back (`←`) / Forward (`→`) navigation history, Up (`↑`) parent button, clickable breadcrumb trail (also drop targets), multi-folder project root switcher, resizable tree split, quick filename filter, hidden/ignored files toggle (`.git`, `node_modules`, `target`, `dist`), Collapse All, and live filesystem auto-refresh via `watchPath` / `onFsChange`.
+- **Full workspace file & folder CRUD + inline editor:** Create files and folders inline, rename (`F2` or menu), move via drag-and-drop or inline destination picker, duplicate, delete with inline confirmation, copy relative paths, and edit text/code files directly in the preview pane with an unsaved indicator, `Cmd/Ctrl+S` save, and Revert. Images, PDFs, HTML widgets, and Markdown now preview consistently across both Workspace Files and Artifacts.
+- **Artifacts — "Move to workspace":** Added a **Move to workspace** button right next to **Save to disk** in the artifact header and on each active row in the artifact list. Includes an inline destination popover (optional subfolder with quick top-level folder chips, auto-created parent directories, editable filename, optional "Keep a copy in Artifacts" toggle, conflict Overwrite guard), cross-volume-safe backend move, and a one-click **"Open in Workspace Files"** jump after moving.
+- **Polyline route overlays in `highlight_terminal_region`:** `highlight_terminal_region` now accepts an optional `Path` array (2–64 `{Row, Col}` waypoints) and `Color` (`amber`, `orange`, `cyan`, `green`, `red`) to draw a crisp glowing SVG route line with start dot, end target ring, and floating label directly over live terminal cells — working in Watch and Co-pilot modes without chaining overlapping boxes.
+- **Real-TUI co-op recipes:** Added Goal 9 playbooks for `vim`, `k9s`, `btop`, and `lazygit` to the built-in `coop-terminal` skill.
+
+### Fixed
+
+- **Defense-in-depth XML tool-call leak guard in `write_terminal`:** Rejects `write_terminal.Data` with zero bytes written if malformed paired XML tool-call wrappers (such as `</parameter>\n<parameter/...>`, `<function=...>`, or `<tool_call>...</tool_call>` emitted by misconfigured local inference servers) leak into `Data`, while preserving legitimate HTML/XML text typed into editors.
+- **Cross-volume moves and self-move guard in `move_path`:** `move_path` now falls back to copy+delete on cross-device (`EXDEV`) rename errors and refuses moving a directory into itself.
+
+### Upgrade and compatibility notes
+
+- None. All new `highlight_terminal_region` parameters (`Path`, `Color`) are optional, existing rectangular `RowStart`/`RowEnd` highlights continue working unchanged, and existing workspace/artifact layouts migrate automatically.
+
+### Known issues
+
+- Windows-only behavior remains unverified on a real Windows host: `pwsh` banner readiness, ConPTY pseudo-terminals, and `cmd /C` quoting normalization remain pending.
+- PDF preview via native embed remains unverified on Windows WebView2.
+
 ## [0.1.39] - 2026-12-28
 
 ### Summary

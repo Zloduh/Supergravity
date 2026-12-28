@@ -23,6 +23,24 @@ fn parse_terminal_region_bounds(
     })
 }
 
+/// Detect malformed LLM/inference-server XML tool-call wrappers accidentally
+/// stuffed into `write_terminal.Data` (e.g. `</parameter>\n<parameter/Keys>...`
+/// or `<tool_call>...</tool_call>`). Requires paired wrapper tokens so normal
+/// HTML/XML snippets typed into an editor are not rejected.
+fn contains_leaked_tool_call_xml(data: &str) -> bool {
+    let lower = data.to_ascii_lowercase();
+    let has_param_open = lower.contains("<parameter=") || lower.contains("<parameter/");
+    let has_param_close = lower.contains("</parameter>");
+    let has_fn_open = lower.contains("<function=");
+    let has_fn_close = lower.contains("</function>");
+    let has_tc_open = lower.contains("<tool_call>");
+    let has_tc_close = lower.contains("</tool_call>");
+
+    (has_param_open && has_param_close)
+        || (has_fn_open && (has_fn_close || has_param_open))
+        || (has_tc_open && has_tc_close)
+}
+
 impl AgentEngineInner {
     pub(super) async fn execute_tool(
         &self,
@@ -416,7 +434,12 @@ impl AgentEngineInner {
                 };
                 let data = match args.get("Data") {
                     None | Some(serde_json::Value::Null) => None,
-                    Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                    Some(serde_json::Value::String(value)) => {
+                        if contains_leaked_tool_call_xml(value) {
+                            return "Error: write_terminal Data appears to contain leaked XML tool-call markup (e.g. <parameter=...>/</parameter> or <tool_call>). No input was sent. Retry with valid JSON tool arguments and pass Keys/ExpectBuffer as top-level parameters.".to_string();
+                        }
+                        Some(value.as_str())
+                    }
                     Some(_) => return "Error: Data must be a string.".to_string(),
                 };
                 let keys = match args.get("Keys") {
@@ -1265,27 +1288,116 @@ impl AgentEngineInner {
                     Some(serde_json::Value::String(value)) => Some(value.as_str()),
                     Some(_) => return "Error: TerminalId must be a string.".to_string(),
                 };
-                let row_start = match args.get("RowStart").and_then(|v| v.as_u64()) {
-                    Some(v) => v.min(u16::MAX as u64) as u16,
-                    None => return "Error: RowStart must be a non-negative integer.".to_string(),
+                let parsed_path_storage: Option<serde_json::Value> = match args.get("Path") {
+                    Some(serde_json::Value::String(raw)) => {
+                        match serde_json::from_str::<serde_json::Value>(raw.trim()) {
+                            Ok(v @ serde_json::Value::Array(_)) => Some(v),
+                            _ => {
+                                return "Error: Path must be an array of {Row, Col} points."
+                                    .to_string()
+                            }
+                        }
+                    }
+                    _ => None,
                 };
-                let row_end = match args.get("RowEnd").and_then(|v| v.as_u64()) {
-                    Some(v) => v.min(u16::MAX as u64) as u16,
-                    None => return "Error: RowEnd must be a non-negative integer.".to_string(),
+                let path_val = parsed_path_storage.as_ref().or_else(|| args.get("Path"));
+                let path: Vec<crate::terminal::TerminalHighlightPoint> = match path_val {
+                    None | Some(serde_json::Value::Null) => Vec::new(),
+                    Some(serde_json::Value::Array(items)) => {
+                        if items.len() < 2 || items.len() > 64 {
+                            return "Error: Path must contain between 2 and 64 {Row, Col} points."
+                                .to_string();
+                        }
+                        let mut pts = Vec::with_capacity(items.len());
+                        for item in items {
+                            let Some(obj) = item.as_object() else {
+                                return "Error: each Path item must be an object with Row and Col."
+                                    .to_string();
+                            };
+                            let Some(r) = obj
+                                .get("Row")
+                                .or_else(|| obj.get("row"))
+                                .and_then(|v| v.as_u64())
+                            else {
+                                return "Error: each Path item requires non-negative integer Row."
+                                    .to_string();
+                            };
+                            let Some(c) = obj
+                                .get("Col")
+                                .or_else(|| obj.get("col"))
+                                .and_then(|v| v.as_u64())
+                            else {
+                                return "Error: each Path item requires non-negative integer Col."
+                                    .to_string();
+                            };
+                            pts.push(crate::terminal::TerminalHighlightPoint {
+                                row: r.min(u16::MAX as u64) as u16,
+                                col: c.min(u16::MAX as u64) as u16,
+                            });
+                        }
+                        pts
+                    }
+                    Some(_) => {
+                        return "Error: Path must be an array of {Row, Col} points.".to_string()
+                    }
                 };
-                let col_start = match args.get("ColStart") {
+                let (row_start, row_end, col_start, col_end) = if !path.is_empty()
+                    && args.get("RowStart").is_none()
+                    && args.get("RowEnd").is_none()
+                {
+                    let min_r = path.iter().map(|p| p.row).min().unwrap_or(0);
+                    let max_r = path.iter().map(|p| p.row).max().unwrap_or(0);
+                    let min_c = path.iter().map(|p| p.col).min().unwrap_or(0);
+                    let max_c = path.iter().map(|p| p.col).max().unwrap_or(0);
+                    (min_r, max_r, Some(min_c), Some(max_c))
+                } else {
+                    let row_start = match args.get("RowStart").and_then(|v| v.as_u64()) {
+                        Some(v) => v.min(u16::MAX as u64) as u16,
+                        None => {
+                            return "Error: provide RowStart and RowEnd (or Path with at least 2 points)."
+                                .to_string()
+                        }
+                    };
+                    let row_end = match args.get("RowEnd").and_then(|v| v.as_u64()) {
+                        Some(v) => v.min(u16::MAX as u64) as u16,
+                        None => {
+                            return "Error: provide RowStart and RowEnd (or Path with at least 2 points)."
+                                .to_string()
+                        }
+                    };
+                    let col_start = match args.get("ColStart") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(v) => match v.as_u64() {
+                            Some(n) => Some(n.min(u16::MAX as u64) as u16),
+                            None => {
+                                return "Error: ColStart must be a non-negative integer."
+                                    .to_string()
+                            }
+                        },
+                    };
+                    let col_end = match args.get("ColEnd") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(v) => match v.as_u64() {
+                            Some(n) => Some(n.min(u16::MAX as u64) as u16),
+                            None => {
+                                return "Error: ColEnd must be a non-negative integer.".to_string()
+                            }
+                        },
+                    };
+                    (row_start, row_end, col_start, col_end)
+                };
+                let color = match args.get("Color") {
                     None | Some(serde_json::Value::Null) => None,
-                    Some(v) => match v.as_u64() {
-                        Some(n) => Some(n.min(u16::MAX as u64) as u16),
-                        None => return "Error: ColStart must be a non-negative integer.".to_string(),
-                    },
-                };
-                let col_end = match args.get("ColEnd") {
-                    None | Some(serde_json::Value::Null) => None,
-                    Some(v) => match v.as_u64() {
-                        Some(n) => Some(n.min(u16::MAX as u64) as u16),
-                        None => return "Error: ColEnd must be a non-negative integer.".to_string(),
-                    },
+                    Some(serde_json::Value::String(s)) => {
+                        let norm = s.trim().to_ascii_lowercase();
+                        if matches!(norm.as_str(), "amber" | "orange" | "cyan" | "green" | "red") {
+                            Some(norm)
+                        } else {
+                            return "Error: Color must be one of amber, orange, cyan, green, or red."
+                                .to_string();
+                        }
+                    }
+                    Some(_) => return "Error: Color must be a string.".to_string(),
                 };
                 let label = match args.get("Label") {
                     None | Some(serde_json::Value::Null) => None,
@@ -1308,6 +1420,8 @@ impl AgentEngineInner {
                         row_end,
                         col_start,
                         col_end,
+                        path,
+                        color,
                         label,
                         duration_ms,
                     )

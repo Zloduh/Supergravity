@@ -2017,6 +2017,96 @@ impl AgentEngine {
         Ok(dest.to_string_lossy().to_string())
     }
 
+    /// Move (or copy when `keep_copy` is true) an artifact from
+    /// `brain/<conv>/` into `workspace_root/<relative_dest>`.
+    /// Validates both source (inside conversation brain dir) and destination
+    /// (strictly inside `workspace_root`, no traversal), refuses silent
+    /// overwrites unless `overwrite` is true, and handles cross-volume moves.
+    pub async fn move_artifact_to_workspace(
+        &self,
+        conversation_id: &str,
+        artifact_path: &str,
+        workspace_root: &str,
+        relative_dest: &str,
+        keep_copy: bool,
+        overwrite: bool,
+    ) -> Result<String> {
+        let src = PathBuf::from(artifact_path);
+        if !src.is_file() {
+            return Err(anyhow::anyhow!("Artifact not found: {}", artifact_path));
+        }
+        let brain_dir = AgentEngineInner::brain_dir(conversation_id);
+        if !path_is_within_root(artifact_path, &brain_dir.to_string_lossy()) {
+            return Err(anyhow::anyhow!(
+                "Source path is outside this conversation's artifact directory: {}",
+                artifact_path
+            ));
+        }
+
+        let ws_root = PathBuf::from(workspace_root.trim());
+        if workspace_root.trim().is_empty() || !ws_root.is_dir() {
+            return Err(anyhow::anyhow!(
+                "Workspace directory does not exist: {}",
+                workspace_root
+            ));
+        }
+
+        let trimmed_rel = relative_dest.trim().trim_start_matches(['/', '\\']);
+        if trimmed_rel.is_empty() {
+            return Err(anyhow::anyhow!("Destination path cannot be empty."));
+        }
+        let rel_path = Path::new(trimmed_rel);
+        for comp in rel_path.components() {
+            match comp {
+                std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    return Err(anyhow::anyhow!(
+                        "Destination path must stay within the workspace (invalid path: {})",
+                        relative_dest
+                    ));
+                }
+            }
+        }
+
+        let dest = ws_root.join(rel_path);
+        if !path_is_within_root(&dest.to_string_lossy(), &ws_root.to_string_lossy()) {
+            return Err(anyhow::anyhow!(
+                "Destination escapes workspace root: {}",
+                relative_dest
+            ));
+        }
+        if dest.is_dir() {
+            return Err(anyhow::anyhow!(
+                "Destination is a directory, provide a file name: {}",
+                dest.display()
+            ));
+        }
+        if dest.exists() && !overwrite {
+            return Err(anyhow::anyhow!(
+                "Destination already exists: {}",
+                dest.display()
+            ));
+        }
+
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        if keep_copy {
+            tokio::fs::copy(&src, &dest).await?;
+        } else {
+            crate::fs::move_path(crate::fs::MovePathRequest {
+                source: src.to_string_lossy().to_string(),
+                destination: dest.to_string_lossy().to_string(),
+            })
+            .await?;
+        }
+
+        Ok(dest.to_string_lossy().to_string())
+    }
+
     /// Delete every file in `brain/<conv>/_trash/`. Returns the count removed.
     pub async fn empty_trash(&self, conversation_id: &str) -> Result<usize> {
         let trash_dir = AgentEngineInner::brain_dir(conversation_id).join("_trash");

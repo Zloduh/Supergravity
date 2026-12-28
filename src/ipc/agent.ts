@@ -176,6 +176,24 @@ export function restoreArtifact(
   });
 }
 
+export function moveArtifactToWorkspace(params: {
+  conversationId: string;
+  artifactPath: string;
+  workspaceRoot: string;
+  relativeDest: string;
+  keepCopy?: boolean;
+  overwrite?: boolean;
+}): Promise<string> {
+  return safeInvoke<string>('move_artifact_to_workspace', {
+    conversation_id: params.conversationId,
+    artifact_path: params.artifactPath,
+    workspace_root: params.workspaceRoot,
+    relative_dest: params.relativeDest,
+    keep_copy: params.keepCopy ?? false,
+    overwrite: params.overwrite ?? false,
+  });
+}
+
 export function emptyTrash(conversationId: string): Promise<number> {
   return safeInvoke<number>('empty_trash', {
     conversation_id: conversationId,

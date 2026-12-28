@@ -7,7 +7,7 @@ import {
   Copy,
   Check,
   Save,
-  Folder,
+  FolderInput,
   Eye,
   FileCode,
   Image,
@@ -21,6 +21,8 @@ import {
   Minimize2,
   Plus,
   Globe,
+  Pencil,
+  Undo2,
 } from 'lucide-react';
 import { useAppStore } from '../stores/appStore';
 import { toggleAuxTerminal } from '../stores/terminalActions';
@@ -35,6 +37,7 @@ import {
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { DiffViewer } from './DiffViewer';
 import { ArtifactList } from './ArtifactList';
+import { WorkspaceFileTree, type WorkspaceRootOption } from './WorkspaceFileTree';
 import { TerminalViewport } from './TerminalViewport';
 import { BrowserViewport } from './BrowserViewport';
 import { InsertTerminalSelectionButton } from './InsertTerminalSelectionButton';
@@ -43,6 +46,7 @@ import * as fsIpc from '../ipc/fs';
 import * as agentIpc from '../ipc/agent';
 import { formatTauriError, isTauri } from '../utils/tauri';
 import { cn } from '../utils/cn';
+import { baseName, normalizePath, relativeToRoot } from '../utils/workspaceTree';
 import type { ArtifactInfo } from '../types/agent';
 
 /** Narrowest the auxiliary pane may be dragged to. */
@@ -53,8 +57,9 @@ const MAX_PANE_RATIO = 0.5;
 const DEFAULT_PANE_WIDTH = 420;
 /** Fallback ceiling when no window is available (SSR / first paint). */
 const MAX_PANE_WIDTH_FALLBACK = 980;
-const FILE_NAVIGATOR_WIDTH = 160;
-const MIN_FILE_NAVIGATOR_WIDTH = 120;
+const FILE_NAVIGATOR_WIDTH = 220;
+const MIN_FILE_NAVIGATOR_WIDTH = 140;
+const MAX_FILE_NAVIGATOR_WIDTH = 360;
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg']);
 
@@ -153,7 +158,6 @@ export function ArtifactPane() {
     activeWorkspace,
     config,
     workspaceFiles,
-    workspaceFilesLoading,
     fetchWorkspaceFiles,
   } = useAppStore();
   const { activeConversationId, activeConversation, setActiveConversation } =
@@ -188,12 +192,59 @@ export function ArtifactPane() {
     ? activeConversation.workspace_path || convProject?.folders?.[0]?.path || null
     : convProject?.folders?.[0]?.path || (activeWorkspace !== '.' ? activeWorkspace : null);
 
-  const [browsingDir, setBrowsingDir] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<'rendered' | 'source'>('rendered');
+  const workspaceRoots = useMemo<WorkspaceRootOption[]>(() => {
+    const seen = new Set<string>();
+    const list: WorkspaceRootOption[] = [];
+    const addRoot = (path: string | null | undefined, label?: string) => {
+      if (!path) return;
+      const norm = normalizePath(path);
+      if (!norm || seen.has(norm)) return;
+      seen.add(norm);
+      list.push({ path: norm, label: label || baseName(norm) || norm });
+    };
+    addRoot(effectiveWorkspace);
+    for (const folder of convProject?.folders || []) {
+      addRoot(folder.path, folder.name || baseName(folder.path));
+    }
+    return list;
+  }, [effectiveWorkspace, convProject]);
+
+  const [selectedWorkspaceRoot, setSelectedWorkspaceRoot] = useState<string | null>(
+    effectiveWorkspace
+  );
+  const activeTreeRoot = selectedWorkspaceRoot || effectiveWorkspace;
+  const [treeRefreshToken, setTreeRefreshToken] = useState<number>(0);
+  const [revealFilePath, setRevealFilePath] = useState<string | null>(null);
+  const [fileNavWidth, setFileNavWidth] = useState<number>(() => {
+    if (typeof window === 'undefined') return FILE_NAVIGATOR_WIDTH;
+    const saved = Number(window.localStorage.getItem('supergravity.fileNavigatorWidth'));
+    return Number.isFinite(saved) &&
+      saved >= MIN_FILE_NAVIGATOR_WIDTH &&
+      saved <= MAX_FILE_NAVIGATOR_WIDTH
+      ? saved
+      : FILE_NAVIGATOR_WIDTH;
+  });
+
+  const [viewMode, setViewMode] = useState<'rendered' | 'source' | 'edit'>('rendered');
+  const [editDraft, setEditDraft] = useState<string>('');
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
   const [paneError, setPaneError] = useState<string | null>(null);
   const [listError, setListError] = useState<string | null>(null);
+  const [moveDialog, setMoveDialog] = useState<{
+    artifactPath: string;
+    artifactName: string;
+    subdir: string;
+    filename: string;
+    keepCopy: boolean;
+    conflict: boolean;
+    busy: boolean;
+  } | null>(null);
+  const [moveSuccess, setMoveSuccess] = useState<{
+    destPath: string;
+    relPath: string;
+    keptCopy: boolean;
+  } | null>(null);
   const [headlessFallback, setHeadlessFallback] = useState<boolean>(false);
   const [widgetModalOpen, setWidgetModalOpen] = useState<boolean>(false);
   const handleTerminalFallback = useCallback(() => setHeadlessFallback(true), []);
@@ -220,6 +271,30 @@ export function ArtifactPane() {
     }
   };
 
+  const startFileNavResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = fileNavWidth;
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.max(
+        MIN_FILE_NAVIGATOR_WIDTH,
+        Math.min(MAX_FILE_NAVIGATOR_WIDTH, startW + (ev.clientX - startX))
+      );
+      setFileNavWidth(next);
+      try {
+        window.localStorage.setItem('supergravity.fileNavigatorWidth', String(next));
+      } catch {
+        // ignore storage errors
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
   /** Double-click the resize handle: snap the pane to half the window width. */
   const snapToHalfWidth = () => {
     if (typeof window === 'undefined') return;
@@ -244,7 +319,11 @@ export function ArtifactPane() {
   const openFileGenRef = useRef(0);
   useEffect(() => {
     openFileGenRef.current += 1;
-    setBrowsingDir(null);
+    setSelectedWorkspaceRoot(effectiveWorkspace);
+    setMoveDialog(null);
+    setMoveSuccess(null);
+    setViewMode('rendered');
+    setEditDraft('');
     clearActiveArtifact();
   }, [effectiveWorkspace, activeConversationId, clearActiveArtifact]);
 
@@ -292,17 +371,15 @@ export function ArtifactPane() {
     if (activeConversationId) {
       fetchArtifacts(activeConversationId);
     }
-    const targetDir = browsingDir || effectiveWorkspace;
-    if (targetDir) {
-      fetchWorkspaceFiles(targetDir, false);
+    if (activeTreeRoot) {
+      fetchWorkspaceFiles(activeTreeRoot, false);
     } else {
       useAppStore.setState({ workspaceFiles: [], workspaceFilesLoading: false });
     }
   }, [
     artifactPaneOpen,
     activeConversationId,
-    effectiveWorkspace,
-    browsingDir,
+    activeTreeRoot,
     activeConversation?.messages.length,
     activeConversation?.files_changed?.length,
     fetchArtifacts,
@@ -343,10 +420,13 @@ export function ArtifactPane() {
     const gen = ++openFileGenRef.current;
     setPaneError(null);
     if (!isTauri()) {
+      const content = `# ${name}\n\nPreviewing \`${path}\``;
+      setEditDraft(content);
+      setViewMode((m) => (m === 'edit' ? 'rendered' : m));
       setActiveArtifact({
         title: name,
         path,
-        content: `# ${name}\n\nPreviewing \`${path}\``,
+        content,
         language: name.endsWith('.md') ? 'markdown' : 'text',
       });
       return;
@@ -355,10 +435,15 @@ export function ArtifactPane() {
       const res = await fsIpc.readFile({ path });
       if (gen !== openFileGenRef.current) return;
       const mime = mimeFor(name);
+      const textContent = res.is_binary ? `[Binary file (${res.size} bytes)]` : res.content;
+      setEditDraft(textContent);
+      if (res.is_binary) {
+        setViewMode('rendered');
+      }
       setActiveArtifact({
         title: name,
         path,
-        content: res.is_binary ? `[Binary file (${res.size} bytes)]` : res.content,
+        content: textContent,
         language: name.endsWith('.md') ? 'markdown' : 'text',
         content_base64: res.content_base64,
         is_binary: res.is_binary,
@@ -370,10 +455,14 @@ export function ArtifactPane() {
     }
   };
 
+  const isEditing = viewMode === 'edit' && Boolean(activeArtifact && !activeArtifact.is_binary);
+  const isDirty = isEditing && activeArtifact !== null && editDraft !== activeArtifact.content;
+
   const handleCopy = () => {
     if (!activeArtifact) return;
+    const text = isEditing ? editDraft : activeArtifact.content;
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(activeArtifact.content).catch(() => {});
+      navigator.clipboard.writeText(text).catch(() => {});
     }
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
@@ -383,6 +472,7 @@ export function ArtifactPane() {
     if (!activeArtifact) return;
     setPaneError(null);
     setSaving(true);
+    const contentToSave = isEditing ? editDraft : activeArtifact.content;
     try {
       const targetPath =
         activeArtifact.path ||
@@ -390,17 +480,81 @@ export function ArtifactPane() {
       if (isTauri()) {
         await fsIpc.writeFile({
           path: targetPath,
-          content: activeArtifact.content,
+          content: contentToSave,
           create_dirs: true,
         });
       }
+      setActiveArtifact({
+        ...activeArtifact,
+        content: contentToSave,
+      });
       if (activeConversationId) {
         await fetchArtifacts(activeConversationId);
       }
+      setTreeRefreshToken((n) => n + 1);
     } catch (e) {
       setPaneError(formatTauriError(e));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const openMoveToWorkspaceDialog = (artifactPath: string, artifactName: string) => {
+    setPaneError(null);
+    setMoveSuccess(null);
+    setMoveDialog({
+      artifactPath,
+      artifactName,
+      subdir: '',
+      filename: artifactName,
+      keepCopy: false,
+      conflict: false,
+      busy: false,
+    });
+  };
+
+  const executeMoveToWorkspace = async (overwrite: boolean) => {
+    if (!moveDialog || !activeConversationId || !activeTreeRoot) return;
+    const filename = moveDialog.filename.trim();
+    if (!filename) {
+      setPaneError('Filename cannot be empty.');
+      return;
+    }
+    const cleanSubdir = moveDialog.subdir.trim().replace(/^[\\/]+|[\\/]+$/g, '');
+    const relativeDest = cleanSubdir ? `${cleanSubdir}/${filename}` : filename;
+    setPaneError(null);
+    setMoveDialog((prev) => (prev ? { ...prev, busy: true } : null));
+    try {
+      const destPath = await agentIpc.moveArtifactToWorkspace({
+        conversationId: activeConversationId,
+        artifactPath: moveDialog.artifactPath,
+        workspaceRoot: activeTreeRoot,
+        relativeDest,
+        keepCopy: moveDialog.keepCopy,
+        overwrite,
+      });
+      const keptCopy = moveDialog.keepCopy;
+      const movedSrc = moveDialog.artifactPath;
+      setMoveDialog(null);
+      setMoveSuccess({
+        destPath,
+        relPath: relativeToRoot(destPath, activeTreeRoot) || filename,
+        keptCopy,
+      });
+      if (!keptCopy && activeArtifact?.path === movedSrc) {
+        clearActiveArtifact();
+      }
+      await fetchArtifacts(activeConversationId);
+      await fetchWorkspaceFiles(activeTreeRoot, false);
+      setTreeRefreshToken((n) => n + 1);
+    } catch (err) {
+      const msg = formatTauriError(err);
+      if (msg.toLowerCase().includes('already exists')) {
+        setMoveDialog((prev) => (prev ? { ...prev, busy: false, conflict: true } : null));
+      } else {
+        setMoveDialog((prev) => (prev ? { ...prev, busy: false } : null));
+        setPaneError(msg);
+      }
     }
   };
 
@@ -410,10 +564,10 @@ export function ArtifactPane() {
     if (activeConversationId) {
       fetchArtifacts(activeConversationId);
     }
-    const targetDir = browsingDir || effectiveWorkspace;
-    if (targetDir) {
-      fetchWorkspaceFiles(targetDir, false);
+    if (activeTreeRoot) {
+      fetchWorkspaceFiles(activeTreeRoot, false);
     }
+    setTreeRefreshToken((n) => n + 1);
   };
 
   const handleTrashArtifact = async (artifact: ArtifactInfo) => {
@@ -487,23 +641,66 @@ export function ArtifactPane() {
           <span className="text-xs font-semibold text-white truncate">
             {activeArtifact ? activeArtifact.title : 'Auxiliary Pane'}
           </span>
+          {isDirty && (
+            <span
+              className="inline-block w-2 h-2 rounded-full bg-amber-400 flex-shrink-0"
+              title="Unsaved changes"
+              aria-label="Unsaved changes"
+            />
+          )}
         </div>
         <div className="flex items-center gap-1 flex-shrink-0">
           {activeArtifact && (tab === 'artifacts' || tab === 'files') && (
             <>
-              <button
-                type="button"
-                onClick={() => setViewMode(viewMode === 'rendered' ? 'source' : 'rendered')}
-                className="p-1.5 text-gray-400 hover:text-white hover:bg-gray-800 rounded transition-colors"
-                aria-label={viewMode === 'rendered' ? 'View raw source' : 'View rendered preview'}
-                title={viewMode === 'rendered' ? 'View source' : 'View rendered'}
-              >
-                {viewMode === 'rendered' ? (
-                  <FileCode className="w-3.5 h-3.5" />
-                ) : (
-                  <Eye className="w-3.5 h-3.5" />
-                )}
-              </button>
+              {!activeArtifact.is_binary && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (viewMode === 'edit') {
+                        setViewMode('rendered');
+                      } else {
+                        setEditDraft(activeArtifact.content);
+                        setViewMode('edit');
+                      }
+                    }}
+                    className={cn(
+                      'p-1.5 rounded transition-colors',
+                      viewMode === 'edit'
+                        ? 'text-blue-300 bg-blue-500/20 hover:bg-blue-500/30'
+                        : 'text-gray-400 hover:text-white hover:bg-gray-800'
+                    )}
+                    aria-label={viewMode === 'edit' ? 'Exit edit mode' : 'Edit file'}
+                    title={viewMode === 'edit' ? 'Done editing' : 'Edit file'}
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </button>
+                  {isDirty && (
+                    <button
+                      type="button"
+                      onClick={() => setEditDraft(activeArtifact.content)}
+                      className="p-1.5 text-amber-300 hover:text-white hover:bg-gray-800 rounded transition-colors"
+                      aria-label="Revert unsaved edits"
+                      title="Revert unsaved edits"
+                    >
+                      <Undo2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setViewMode(viewMode === 'rendered' ? 'source' : 'rendered')}
+                    className="p-1.5 text-gray-400 hover:text-white hover:bg-gray-800 rounded transition-colors"
+                    aria-label={viewMode === 'rendered' ? 'View raw source' : 'View rendered preview'}
+                    title={viewMode === 'rendered' ? 'View source' : 'View rendered'}
+                  >
+                    {viewMode === 'rendered' ? (
+                      <FileCode className="w-3.5 h-3.5" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={handleCopy}
@@ -521,12 +718,35 @@ export function ArtifactPane() {
                 type="button"
                 onClick={handleSave}
                 disabled={saving}
-                className="p-1.5 text-gray-400 hover:text-white hover:bg-gray-800 rounded transition-colors"
+                className={cn(
+                  'p-1.5 rounded transition-colors',
+                  isDirty
+                    ? 'text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25'
+                    : 'text-gray-400 hover:text-white hover:bg-gray-800'
+                )}
                 aria-label="Save artifact"
-                title="Save to disk"
+                title={isDirty ? 'Save changes (Cmd/Ctrl+S)' : 'Save to disk'}
               >
                 <Save className="w-3.5 h-3.5" />
               </button>
+              {tab === 'artifacts' && activeArtifact.path && (
+                <button
+                  type="button"
+                  disabled={!activeTreeRoot || !activeConversationId}
+                  onClick={() =>
+                    openMoveToWorkspaceDialog(activeArtifact.path!, activeArtifact.title)
+                  }
+                  className="p-1.5 text-gray-400 hover:text-blue-300 hover:bg-blue-500/15 disabled:opacity-35 rounded transition-colors"
+                  aria-label="Move artifact to workspace"
+                  title={
+                    activeTreeRoot
+                      ? 'Move to workspace'
+                      : 'Attach a project folder to move artifacts to workspace'
+                  }
+                >
+                  <FolderInput className="w-3.5 h-3.5" />
+                </button>
+              )}
             </>
           )}
           <button
@@ -707,84 +927,253 @@ export function ArtifactPane() {
         </div>
       )}
 
+      {moveDialog && activeTreeRoot && (
+        <div
+          role="dialog"
+          aria-label="Move artifact to workspace"
+          className="px-3.5 py-2.5 bg-gray-900/95 border-b border-blue-500/30 space-y-2 text-xs"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-blue-200 flex items-center gap-1.5">
+              <FolderInput className="w-3.5 h-3.5 text-blue-400" />
+              Move to workspace
+            </span>
+            <button
+              type="button"
+              onClick={() => setMoveDialog(null)}
+              className="text-gray-400 hover:text-white"
+              aria-label="Cancel move to workspace"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="space-y-1">
+              <span className="text-[10px] text-gray-400">Workspace folder (optional)</span>
+              <input
+                type="text"
+                value={moveDialog.subdir}
+                placeholder="e.g. docs (blank = root)"
+                onChange={(e) =>
+                  setMoveDialog({ ...moveDialog, subdir: e.target.value, conflict: false })
+                }
+                className="w-full px-2 py-1 bg-gray-950 border border-gray-700 rounded text-xs font-mono text-white focus:outline-none focus:border-blue-500"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[10px] text-gray-400">Filename</span>
+              <input
+                type="text"
+                value={moveDialog.filename}
+                onChange={(e) =>
+                  setMoveDialog({ ...moveDialog, filename: e.target.value, conflict: false })
+                }
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void executeMoveToWorkspace(false);
+                  } else if (e.key === 'Escape') {
+                    setMoveDialog(null);
+                  }
+                }}
+                className="w-full px-2 py-1 bg-gray-950 border border-gray-700 rounded text-xs font-mono text-white focus:outline-none focus:border-blue-500"
+              />
+            </label>
+          </div>
+          {workspaceFiles.some((f) => f.is_dir && !f.name.startsWith('.')) && (
+            <div className="flex items-center gap-1 flex-wrap">
+              <span className="text-[10px] text-gray-500">Folders:</span>
+              <button
+                type="button"
+                onClick={() => setMoveDialog({ ...moveDialog, subdir: '', conflict: false })}
+                className={cn(
+                  'px-1.5 py-0.5 rounded text-[10px] font-mono',
+                  moveDialog.subdir === ''
+                    ? 'bg-blue-500/20 text-blue-300'
+                    : 'bg-gray-800 text-gray-400 hover:text-white'
+                )}
+              >
+                /
+              </button>
+              {workspaceFiles
+                .filter((f) => f.is_dir && !f.name.startsWith('.') && f.name !== 'node_modules')
+                .slice(0, 6)
+                .map((dir) => (
+                  <button
+                    key={dir.path}
+                    type="button"
+                    onClick={() =>
+                      setMoveDialog({ ...moveDialog, subdir: dir.name, conflict: false })
+                    }
+                    className={cn(
+                      'px-1.5 py-0.5 rounded text-[10px] font-mono',
+                      moveDialog.subdir === dir.name
+                        ? 'bg-blue-500/20 text-blue-300'
+                        : 'bg-gray-800 text-gray-400 hover:text-white'
+                    )}
+                  >
+                    {dir.name}/
+                  </button>
+                ))}
+            </div>
+          )}
+          <div className="flex items-center justify-between gap-2 pt-0.5">
+            <label className="flex items-center gap-1.5 text-[11px] text-gray-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={moveDialog.keepCopy}
+                onChange={(e) => setMoveDialog({ ...moveDialog, keepCopy: e.target.checked })}
+                className="rounded border-gray-600 bg-gray-950 text-blue-500"
+              />
+              Keep a copy in Artifacts
+            </label>
+            <div className="flex items-center gap-1.5">
+              {moveDialog.conflict && (
+                <span className="text-[11px] text-amber-300">File exists —</span>
+              )}
+              <button
+                type="button"
+                onClick={() => setMoveDialog(null)}
+                className="px-2.5 py-1 text-gray-400 hover:text-white rounded"
+              >
+                Cancel
+              </button>
+              {moveDialog.conflict ? (
+                <button
+                  type="button"
+                  disabled={moveDialog.busy}
+                  onClick={() => void executeMoveToWorkspace(true)}
+                  className="px-2.5 py-1 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white rounded font-medium"
+                >
+                  Overwrite
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={moveDialog.busy}
+                  onClick={() => void executeMoveToWorkspace(false)}
+                  className="px-2.5 py-1 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded font-medium"
+                >
+                  {moveDialog.keepCopy ? 'Copy to workspace' : 'Move to workspace'}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {moveSuccess && (
+        <div className="px-3 py-2 bg-emerald-950/40 border-b border-emerald-500/30 flex items-center justify-between gap-2 text-xs text-emerald-200">
+          <span className="truncate">
+            {moveSuccess.keptCopy ? 'Copied' : 'Moved'} to{' '}
+            <code className="font-mono text-emerald-100">{moveSuccess.relPath}</code>
+          </span>
+          <div className="flex items-center gap-2 flex-shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                const target = moveSuccess.destPath;
+                setMoveSuccess(null);
+                setTab('files');
+                setRevealFilePath(target);
+                void openFile(target, baseName(target));
+              }}
+              className="text-blue-300 hover:text-blue-200 underline font-medium"
+            >
+              Open in Workspace Files
+            </button>
+            <button
+              type="button"
+              onClick={() => setMoveSuccess(null)}
+              className="text-emerald-300 hover:text-white"
+              aria-label="Dismiss move notification"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="flex flex-1 min-h-0 min-w-0">
         {/* Left column: artifact list (artifacts tab) or workspace navigator (files tab) */}
-        <div
-          className={cn(
-            'min-h-0 overflow-y-auto border-r border-gray-800/80 bg-gray-950/30 p-2 space-y-0.5 animate-fade-in',
-            tab === 'artifacts' ? 'w-80 shrink-0' : `w-[${FILE_NAVIGATOR_WIDTH}px] min-w-[${MIN_FILE_NAVIGATOR_WIDTH}px]`
-          )}
-        >
-          {tab === 'artifacts' ? (
-            <ArtifactList
-              artifacts={artifacts}
-              conversationId={activeConversationId || ''}
-              onOpen={(artifact) => {
-                void openFile(artifact.path, artifact.name);
-              }}
-              onTrash={handleTrashArtifact}
-              onRestore={handleRestoreArtifact}
-              onEmptyTrash={handleEmptyTrash}
-            />
-          ) : showWorkspaceNavigator ? (
-            <nav aria-label="Workspace file navigator">
-              <div className="flex items-center justify-between px-2 py-0.5 text-[10px] text-gray-500">
-                <span
-                  className="truncate font-mono"
-                  title={browsingDir || effectiveWorkspace || 'Standalone brain'}
-                >
-                  {browsingDir || effectiveWorkspace || 'Standalone conversation (no project folder)'}
-                </span>
-                {browsingDir && (
-                  <button
-                    type="button"
-                    onClick={() => setBrowsingDir(null)}
-                    className="text-blue-400 hover:text-blue-300 ml-2 flex-shrink-0"
-                  >
-                    Root
-                  </button>
-                )}
-              </div>
-              {workspaceFilesLoading ? (
-                <p className="text-xs text-gray-500 px-2 py-1 animate-fade-in">Loading workspace files…</p>
-              ) : workspaceFiles.length === 0 ? (
-                <p className="text-xs text-gray-500 px-2 py-1 animate-fade-in">
-                  {browsingDir || effectiveWorkspace
-                    ? `No files listed in ${browsingDir || effectiveWorkspace}`
-                    : 'No workspace folder attached. Move this conversation into a project to browse project files.'}
-                </p>
-              ) : (
-                workspaceFiles.map((entry, idx) => (
-                  <button
-                    key={entry.path}
-                    type="button"
-                    onClick={() => {
-                      if (entry.is_dir) {
-                        setBrowsingDir(entry.path);
-                      } else {
-                        openFile(entry.path, entry.name);
-                      }
-                    }}
-                    className={cn(
-                      'w-full flex items-center gap-2 px-2 py-1 rounded text-xs text-left transition-colors animate-fade-in',
-                      activeArtifact?.path === entry.path
-                        ? 'bg-blue-600/20 text-blue-300'
-                        : 'text-gray-300 hover:bg-gray-800/70'
-                    )}
-                    style={{ animationDelay: `${idx * 20}ms` }}
-                  >
-                    {entry.is_dir ? (
-                      <Folder className="w-3.5 h-3.5 text-amber-400 flex-shrink-0 animate-pulse-subtle" />
-                    ) : (
-                      <FileText className="w-3.5 h-3.5 text-gray-400 flex-shrink-0" />
-                    )}
-                    <span className="truncate flex-1">{entry.name}</span>
-                  </button>
-                ))
-              )}
-            </nav>
-          ) : null}
-        </div>
+        {(tab === 'artifacts' || showWorkspaceNavigator) && (
+          <div
+            style={
+              tab === 'artifacts'
+                ? undefined
+                : {
+                    width: `${Math.max(MIN_FILE_NAVIGATOR_WIDTH, fileNavWidth || FILE_NAVIGATOR_WIDTH)}px`,
+                    minWidth: `${MIN_FILE_NAVIGATOR_WIDTH}px`,
+                  }
+            }
+            className={cn(
+              'relative min-h-0 overflow-y-auto border-r border-gray-800/80 bg-gray-950/30 p-2 space-y-0.5 animate-fade-in shrink-0',
+              tab === 'artifacts' && 'w-72'
+            )}
+          >
+            {tab === 'artifacts' ? (
+              <ArtifactList
+                artifacts={artifacts}
+                conversationId={activeConversationId || ''}
+                onOpen={(artifact) => {
+                  void openFile(artifact.path, artifact.name);
+                }}
+                canMoveToWorkspace={Boolean(activeTreeRoot && activeConversationId)}
+                onMoveToWorkspace={(artifact) =>
+                  openMoveToWorkspaceDialog(artifact.path, artifact.name)
+                }
+                onTrash={handleTrashArtifact}
+                onRestore={handleRestoreArtifact}
+                onEmptyTrash={handleEmptyTrash}
+              />
+            ) : showWorkspaceNavigator ? (
+              <nav aria-label="Workspace file navigator" className="h-full min-h-0">
+                <WorkspaceFileTree
+                  workspaceRoots={workspaceRoots}
+                  activeRoot={activeTreeRoot}
+                  onSelectRoot={(nextRoot) => setSelectedWorkspaceRoot(nextRoot)}
+                  activeFilePath={activeArtifact?.path ?? null}
+                  onOpenFile={(path, name) => {
+                    void openFile(path, name);
+                  }}
+                  onFileMoved={(oldPath, newPath, newName) => {
+                    if (activeArtifact?.path === oldPath) {
+                      setActiveArtifact({
+                        ...activeArtifact,
+                        path: newPath,
+                        title: newName,
+                      });
+                    }
+                    if (activeTreeRoot) {
+                      void fetchWorkspaceFiles(activeTreeRoot, false);
+                    }
+                  }}
+                  onFileDeleted={(deletedPath) => {
+                    if (activeArtifact?.path === deletedPath) {
+                      clearActiveArtifact();
+                    }
+                    if (activeTreeRoot) {
+                      void fetchWorkspaceFiles(activeTreeRoot, false);
+                    }
+                  }}
+                  onError={(msg) => setPaneError(msg)}
+                  externalRefreshToken={treeRefreshToken}
+                  revealFilePath={revealFilePath}
+                  onRevealHandled={() => setRevealFilePath(null)}
+                />
+              </nav>
+            ) : null}
+            {showWorkspaceNavigator && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize workspace file tree"
+                onMouseDown={startFileNavResize}
+                className="absolute right-0 top-0 bottom-0 w-1 cursor-col-resize hover:bg-blue-500/50 active:bg-blue-500/70 transition-colors z-20"
+              />
+            )}
+          </div>
+        )}
 
         {/* Right column: preview pane */}
         <div
@@ -1027,35 +1416,31 @@ export function ArtifactPane() {
 
         {tab === 'browser' && <BrowserViewport />}
 
-        {tab === 'files' ? (
-          activeArtifact ? (
-            viewMode === 'rendered' && isHtmlWidget ? (
-              <iframe
-                title={activeArtifact.title}
-                sandbox="allow-scripts"
-                srcDoc={activeArtifact.content}
-                className="w-full h-96 rounded-xl border border-gray-800 bg-white animate-fade-in"
-              />
-            ) : viewMode === 'rendered' && isMarkdown ? (
-              <MarkdownRenderer content={activeArtifact.content} className="animate-fade-in" />
-            ) : (
-              <pre className="text-xs font-mono text-gray-200 whitespace-pre-wrap bg-gray-950 p-3 rounded-lg border border-gray-800 overflow-x-auto animate-fade-in">
-                {activeArtifact.content}
-              </pre>
-            )
-          ) : (
-            <div className="flex flex-col items-center justify-center h-full text-center text-gray-500 px-4 animate-fade-in">
-              <Code className="w-10 h-10 mb-3 opacity-40 animate-pulse-subtle" />
-              <p className="text-sm font-medium text-gray-400">No artifact selected</p>
-              <p className="text-xs mt-1">
-                Plans, tool outputs, diffs, and workspace files for the active conversation appear
-                here.
-              </p>
-            </div>
-          ))
-        : tab === 'artifacts' ? (
-          activeArtifact ? (
-            activeArtifact.is_binary && activeArtifact.content_base64 ? (
+        {(tab === 'files' || tab === 'artifacts') &&
+          (activeArtifact ? (
+            isEditing ? (
+              <div className="flex flex-col h-full min-h-0 gap-2">
+                <div className="flex items-center justify-between text-[11px] text-gray-400">
+                  <span className="font-mono truncate">{activeArtifact.path || activeArtifact.title}</span>
+                  <span className="text-[10px] text-gray-500 flex-shrink-0">
+                    {isDirty ? 'Unsaved · Cmd/Ctrl+S to save' : 'Saved'}
+                  </span>
+                </div>
+                <textarea
+                  aria-label="Edit file content"
+                  value={editDraft}
+                  onChange={(e) => setEditDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                      e.preventDefault();
+                      void handleSave();
+                    }
+                  }}
+                  spellCheck={false}
+                  className="flex-1 min-h-[320px] w-full resize-none rounded-lg border border-gray-800 bg-gray-950 p-3 font-mono text-xs text-gray-100 leading-relaxed focus:outline-none focus:border-blue-500"
+                />
+              </div>
+            ) : activeArtifact.is_binary && activeArtifact.content_base64 ? (
               <div className="flex flex-col items-center justify-center h-full text-center text-gray-500 px-4 animate-fade-in">
                 <Image className="w-12 h-12 mb-3 opacity-40 animate-pulse-subtle" />
                 <p className="text-sm font-medium text-gray-400">{activeArtifact.title}</p>
@@ -1098,13 +1483,16 @@ export function ArtifactPane() {
           ) : (
             <div className="flex flex-col items-center justify-center h-full text-center text-gray-500 px-4 animate-fade-in">
               <Code className="w-10 h-10 mb-3 opacity-40 animate-pulse-subtle" />
-              <p className="text-sm font-medium text-gray-400">No artifact selected</p>
+              <p className="text-sm font-medium text-gray-400">
+                {tab === 'files' ? 'No file selected' : 'No artifact selected'}
+              </p>
               <p className="text-xs mt-1">
-                Select an artifact from the list to preview it here.
+                {tab === 'files'
+                  ? 'Browse folders in the tree on the left, double-click a folder to focus it, or right-click to create, rename, move, or delete files.'
+                  : 'Select an artifact from the list to preview it or move it into your workspace.'}
               </p>
             </div>
-          )
-        ) : null}
+          ))}
       </div>
       </div>
 

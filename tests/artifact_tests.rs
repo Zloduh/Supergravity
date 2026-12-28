@@ -225,3 +225,94 @@ async fn restore_artifact_rejects_source_outside_trash() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn move_artifact_to_workspace_moves_copies_creates_subdirs_and_guards_conflicts() {
+    with_engine(|agent, home, conv_id| async move {
+        let workspace = home.join("my_project");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        // 1. Move into a nested workspace subfolder (auto-creates parent dirs) and removes brain copy.
+        write_brain_file(&home, &conv_id, "plan.md", "# Plan v1\n");
+        let src1 = brain_dir(&home, &conv_id).join("plan.md");
+        let moved = agent
+            .move_artifact_to_workspace(
+                &conv_id,
+                &src1.to_string_lossy(),
+                &workspace.to_string_lossy(),
+                "docs/plans/plan.md",
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        let moved_path = std::path::PathBuf::from(&moved);
+        assert!(moved_path.exists());
+        assert!(!src1.exists(), "move should remove source from brain dir");
+        assert_eq!(std::fs::read_to_string(&moved_path).unwrap(), "# Plan v1\n");
+
+        // 2. Conflict without overwrite must fail cleanly without clobbering existing file.
+        write_brain_file(&home, &conv_id, "plan_v2.md", "# Plan v2\n");
+        let src2 = brain_dir(&home, &conv_id).join("plan_v2.md");
+        let conflict = agent
+            .move_artifact_to_workspace(
+                &conv_id,
+                &src2.to_string_lossy(),
+                &workspace.to_string_lossy(),
+                "docs/plans/plan.md",
+                false,
+                false,
+            )
+            .await;
+        assert!(conflict.is_err(), "conflict should be rejected");
+        assert!(conflict.unwrap_err().to_string().contains("already exists"));
+        assert_eq!(std::fs::read_to_string(&moved_path).unwrap(), "# Plan v1\n");
+        assert!(src2.exists(), "source must remain intact on conflict");
+
+        // 3. keep_copy=true + overwrite=true overwrites target and retains brain source.
+        agent
+            .move_artifact_to_workspace(
+                &conv_id,
+                &src2.to_string_lossy(),
+                &workspace.to_string_lossy(),
+                "docs/plans/plan.md",
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&moved_path).unwrap(), "# Plan v2\n");
+        assert!(src2.exists(), "keep_copy=true must keep source in brain dir");
+
+        // 4. Path traversal (`..`) and sources outside conversation brain must be rejected.
+        let escape = agent
+            .move_artifact_to_workspace(
+                &conv_id,
+                &src2.to_string_lossy(),
+                &workspace.to_string_lossy(),
+                "../escaped.md",
+                false,
+                false,
+            )
+            .await;
+        assert!(escape.is_err());
+        assert!(!home.join("escaped.md").exists());
+
+        let foreign = home.join("foreign.txt");
+        std::fs::write(&foreign, "secret").unwrap();
+        let outside_src = agent
+            .move_artifact_to_workspace(
+                &conv_id,
+                &foreign.to_string_lossy(),
+                &workspace.to_string_lossy(),
+                "stolen.txt",
+                false,
+                false,
+            )
+            .await;
+        assert!(outside_src.is_err());
+        assert!(foreign.exists());
+        assert!(!workspace.join("stolen.txt").exists());
+    })
+    .await;
+}

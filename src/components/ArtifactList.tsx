@@ -6,6 +6,7 @@ import {
   FileCode,
   Image,
   FileImage,
+  FolderInput,
 } from 'lucide-react';
 import * as agentIpc from '../ipc/agent';
 import { cn } from '../utils/cn';
@@ -32,6 +33,8 @@ export function ArtifactList({
   artifacts,
   conversationId,
   onOpen,
+  onMoveToWorkspace,
+  canMoveToWorkspace = false,
   onTrash,
   onRestore,
   onEmptyTrash,
@@ -39,6 +42,8 @@ export function ArtifactList({
   artifacts: ArtifactInfo[];
   conversationId: string;
   onOpen: (artifact: ArtifactInfo) => void;
+  onMoveToWorkspace?: (artifact: ArtifactInfo) => void;
+  canMoveToWorkspace?: boolean;
   onTrash: (artifact: ArtifactInfo) => void;
   onRestore: (artifact: ArtifactInfo) => void;
   onEmptyTrash: () => void;
@@ -148,6 +153,25 @@ export function ArtifactList({
               </span>
             )}
             <span className="text-[10px] text-gray-500 flex-shrink-0">{formatSize(artifact.size)}</span>
+            {onMoveToWorkspace && (
+              <button
+                type="button"
+                disabled={!canMoveToWorkspace}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onMoveToWorkspace(artifact);
+                }}
+                className="p-1 text-gray-500 hover:text-blue-400 hover:bg-blue-500/10 disabled:opacity-35 rounded"
+                title={
+                  canMoveToWorkspace
+                    ? 'Move to workspace'
+                    : 'Attach a workspace folder to move artifacts'
+                }
+                aria-label={`Move ${artifact.name} to workspace`}
+              >
+                <FolderInput className="w-3 h-3" />
+              </button>
+            )}
             <button
               type="button"
               onClick={(e) => {

@@ -947,6 +947,8 @@ async fn coop_mode_watch_blocks_writes_and_allows_highlights() {
             2,
             Some(10),
             Some(20),
+            Vec::new(),
+            None,
             Some("CrashLoopBackOff".to_string()),
             4_000,
         )
@@ -1702,4 +1704,110 @@ fn wait_until_pattern_matching_supports_regex_and_literal_fallback() {
         invalid_pattern,
         compiled.as_ref()
     ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_vim_pty_edit_with_expect_buffer_and_exit_guard() {
+    if !std::path::Path::new("/usr/bin/vim").exists() {
+        return;
+    }
+    let (manager, tmp) = test_manager().await;
+    let target_file = tmp.path().join("vim_coop_fixture.txt");
+    std::fs::write(&target_file, "").unwrap();
+
+    let terminal = manager
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/usr/bin/vim".to_string()),
+            args: Some(vec![
+                "-u".to_string(),
+                "NONE".to_string(),
+                "-n".to_string(),
+                target_file.to_string_lossy().to_string(),
+            ]),
+            cwd: Some(tmp.path().to_string_lossy().to_string()),
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+    manager
+        .assign_terminal_to_conversation(&terminal.id, "conv-vim-pty")
+        .await
+        .unwrap();
+
+    // Wait for vim to enter the alternate screen buffer.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if manager.get_terminal_modes(&terminal.id).await.active_buffer_name() == "alternate" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "vim did not enter alternate screen buffer in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // Drive vim inside the alternate buffer: insert text, escape, save & quit.
+    let keys = vec![
+        "i".to_string(),
+        "Wait:50ms".to_string(),
+        "h".to_string(),
+        "i".to_string(),
+        "-".to_string(),
+        "s".to_string(),
+        "g".to_string(),
+        "Escape".to_string(),
+        "Wait:50ms".to_string(),
+        ":".to_string(),
+        "w".to_string(),
+        "q".to_string(),
+        "Enter".to_string(),
+    ];
+    let write_res = manager
+        .write_terminal_with_options(
+            "conv-vim-pty",
+            Some(&terminal.id),
+            TerminalWriteOptions {
+                keys: Some(&keys),
+                expect_buffer: Some("alternate"),
+                ..TerminalWriteOptions::default()
+            },
+        )
+        .await;
+    assert_eq!(write_res.status, TerminalWriteStatus::Written);
+    assert!(write_res.bytes_written > 0);
+
+    // Wait for vim to exit and return the terminal to the normal buffer.
+    let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let saved = std::fs::read_to_string(&target_file).unwrap_or_default();
+        let buf = manager.get_terminal_modes(&terminal.id).await.active_buffer_name();
+        if saved.trim() == "hi-sg" && buf == "normal" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < exit_deadline,
+            "vim did not save/exit cleanly (buf={buf}, file={saved:?})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+
+    // Subsequent write expecting alternate buffer must be refused with zero bytes written.
+    let post_exit = manager
+        .write_terminal_with_options(
+            "conv-vim-pty",
+            Some(&terminal.id),
+            TerminalWriteOptions {
+                keys: Some(&["l".to_string(), "s".to_string()]),
+                expect_buffer: Some("alternate"),
+                ..TerminalWriteOptions::default()
+            },
+        )
+        .await;
+    assert_eq!(post_exit.status, TerminalWriteStatus::BufferMismatch);
+    assert_eq!(post_exit.bytes_written, 0);
+
+    let _ = manager.kill_terminal(&terminal.id).await;
 }
