@@ -9,12 +9,17 @@ published.
 
 ### Summary
 
-You can now retry a failed prompt and recall earlier prompts with ↑, and agents can drive terminal apps more safely: `write_terminal` can check the screen before sending keys, send cleanup keys when a wait times out, and decode `\xHH` escapes. Opening a file in Workspace Files no longer jumps to the Artifacts tab, and terminals now know which model is driving them.
+Supergravity can now run as a **local MCP server** so external agents (`agy`, Claude Code, Cursor, or any Streamable HTTP / stdio MCP client) can drive Supergravity's Co-op Terminal and Embedded Browser under your Watch, Co-pilot, and Drive guardrails. You can also retry a failed prompt, recall earlier prompts with ↑/↓, and benefit from major real-time terminal improvements (`RequireScreen`/`ForbidScreen`, `OnTimeout` cleanup keys, `Find` on `write_terminal`, compact diffs, and auto-trimmed `1288×952` vision captures). Opening a file in Workspace Files no longer jumps to the Artifacts tab, and terminals now know which model is driving them.
 
 ### Added
 
-- **Screen guards for `write_terminal` (`RequireScreen` / `ForbidScreen`):** the agent can make a key send depend on what is on screen right now (a regex, optionally limited to rows/columns). If the condition doesn't hold, nothing is sent and the call returns the new status `precondition_failed`, so a pause or confirm key can't fire in the wrong state and keys can't land in a popup. If the screen can't be read, the call refuses instead of guessing.
-- **`OnTimeout` cleanup keys for `write_terminal`:** up to 16 keys sent only when a `WaitUntil` or inline `Until:` step times out, for example `["Escape"]` to close a half-typed command bar or `["Ctrl+c"]` to stop `less +F`. The remaining keys are still skipped, so the app is not left mid-action. `ForbidScreen` also holds these keys back if a popup opened mid-call.
+- **Supergravity Local MCP Server (opt-in host + `--mcp-bridge`):**
+  - Enable in **Settings → MCP → Supergravity Local MCP Server (Host)** or launch with `--enable-mcp-server`. Binds strictly to `127.0.0.1` with a per-launch 256-bit random Bearer token stored in `0600` `~/.supergravity/mcp-server.json` (cleaned up on stop/exit) and rejects browser `Origin` / non-loopback `Host` headers.
+  - Includes a built-in `supergravity --mcp-bridge` stdio-to-HTTP proxy with transparent reconnect across app restarts, plus one-click **Copy Stdio Config** and **Copy HTTP Config** buttons in Settings.
+  - Exposes **15 Co-op Terminal tools** (`open_terminal`, `get_terminal_screen`, `write_terminal`, `wait_for_terminal_change`, `watch_terminal`, `read_terminal`, `terminal_selection`, `highlight_terminal_region`, `capture_terminal_image`, `identify_terminal_app`, `detect_terminal_mode`, `extract_terminal_regions`, `tui_registry_*`) and **13 opt-in Embedded Browser tools** (`open_browser`, `browser_*`), returning native MCP `image/png` blocks for `capture_terminal_image` and `browser_take_screenshot`.
+  - **Explicit per-tab sharing (`MCP` pill):** Existing terminal tabs stay private until you toggle **`MCP`** next to `Watch | Co-pilot | Drive`. External MCP clients inherit all Co-op modes automatically (`Watch` hard-blocks writes, `Co-pilot` pops an `[External MCP]` approval card, `Drive` shows the `Agent →` HUD and yields on `human_took_control`).
+- **Screen guards for `write_terminal` (`RequireScreen` / `ForbidScreen`):** the agent can make a key send depend on what is on screen right now (a regex, optionally limited to rows/columns). If the condition doesn't hold, nothing is sent and the call returns `precondition_failed` (with the requested `IncludeScreen` / `SinceFingerprint` / `Find` snapshot attached when `IncludeScreen: true`), so a pause or confirm key can't fire in the wrong state and keys can't land in a popup. If the screen can't be read, the call refuses instead of guessing.
+- **`OnTimeout` cleanup keys & `Find` locator on `write_terminal`:** up to 16 plain cleanup keys sent only when a `WaitUntil` or inline `Until:` step times out (held back if `ForbidScreen` matches a newly opened modal). Passing `Find` with `IncludeScreen: true` returns exact 0-based `(row, col, text, fg)` matches in `found_cells` in the same call.
 - **`SUPERGRAVITY_MODEL` in terminals:** terminals opened by the agent or from the Terminal tab get an environment variable with the chat's model, so scripts and test harnesses can tell which model drives them.
 - **Retry a failed prompt:** when a send fails and no reply comes back, hover your prompt and press **Retry** next to Copy to resend it (text and images) without a duplicate.
 - **Prompt recall with ↑/↓:** in an empty composer, or with the cursor on the first line, ↑ brings back your earlier prompts in this chat and ↓ steps forward to your draft. Nothing is sent until you press Enter.
@@ -22,23 +27,25 @@ You can now retry a failed prompt and recall earlier prompts with ↑, and agent
 
 ### Fixed
 
+- **`write_terminal` `trigger_timeout` returns the caller's full/diff screen:** When an inline `Until:` step times out with `IncludeScreen: true` (including when `ForbidScreen` withholds `OnTimeout`), `write_terminal` now returns the caller's requested screen/diff/`Find` snapshot instead of the 1×2 cropped trigger-probe region, eliminating an extra read turn when handling popups or modals.
+- **Compact diffs on truecolor TUIs:** Lowered the uniform canvas-background filter in `detectHighlightedRows` to 25% of non-empty rows (filtering two-tone checkerboard/pane canvases), switched `highlighted_rows` diffing to per-row filtering on `SinceFingerprint` diffs, and capped `changed_cells` at 48 runs on large redraws while preserving `changed_rows` and `found_cells`.
 - **Retry under a reply no longer duplicates your prompt:** it replaces the old reply and keeps a single copy of the prompt.
 - **`write_terminal` `Data` now decodes `\xHH` escapes (ASCII `00`-`7F`):** `\x1b` used to arrive as 4 typed characters with no error, for example landing in a TUI's text box when the agent meant Escape. Invalid or non-ASCII forms such as `\xZZ` and `\xC3` still pass through unchanged, and `\\x1b` still sends the literal text.
 - **Workspace Files keeps you on the Files tab:** clicking, creating, renaming or saving a file in Workspace Files no longer switches the pane to Artifacts and hides the folder tree. Artifact cards in chat still open the Artifacts tab.
 
 ### Changed
 
-- **`coop-terminal` skill:** new rules for `OnTimeout` (safe cleanup keys per app; never `q` or `Enter`), for handling a popup after a timeout, and for guarding pause, play, follow and confirm keys with `RequireScreen` / `ForbidScreen`, with k9s, less and htop examples.
+- **`coop-terminal` skill:** added a 1-shot guarded reflex JSON template (`Until:` + `OnTimeout` + `ForbidScreen` + `Find` + `SinceFingerprint`), plus guidance on modal recovery and `k9s`/`less`/`htop` screen guards.
 
 ### Upgrade and compatibility notes
 
-- None. `OnTimeout`, `RequireScreen` and `ForbidScreen` are optional, and calls without them behave exactly as before. Tools that parse `write_terminal` results should expect the new `precondition_failed` status when guards are used.
+- The Local MCP Server is **off by default** (`mcp.expose_server = false`). Enabling it binds only to `127.0.0.1` and requires per-tab `MCP` sharing for pre-existing terminals.
+- `OnTimeout`, `RequireScreen`, `ForbidScreen`, and `Find` on `write_terminal` are optional; calls without them behave as before.
 
 ### Known issues
 
 - Retry resends the prompt text and images but not the excerpts of referenced conversations; the conversation still keeps its references.
-- The PDF preview in Artifacts was checked on macOS only.
-- The path where `ForbidScreen` withholds `OnTimeout` keys because a popup opened mid-call is verified by code review only, not by an automated or live test.
+- The PDF preview in Artifacts and the Local MCP Server (`--mcp-bridge`) were live-verified on macOS; Windows/Linux native checks remain pending on those hosts.
 
 ## [0.1.40] - 2026-12-28
 
