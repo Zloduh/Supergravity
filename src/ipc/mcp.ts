@@ -37,6 +37,32 @@ export function listTools(serverId?: string | null): Promise<MCPTool[]> {
   });
 }
 
+export interface McpHostStatus {
+  running: boolean;
+  url: string | null;
+  port: number | null;
+  discovery_file: string;
+  expose_browser_tools: boolean;
+  shared_terminal_count: number;
+  token_preview: string | null;
+}
+
 export function callTool(request: MCPToolCallRequest): Promise<MCPToolCallResponse> {
   return safeInvoke<MCPToolCallResponse>('call_tool', { request });
+}
+
+export function getMcpHostStatus(): Promise<McpHostStatus> {
+  return safeInvoke<McpHostStatus>('get_mcp_host_status');
+}
+
+export function setMcpHostEnabled(params: {
+  enabled: boolean;
+  exposeBrowserTools?: boolean;
+  port?: number | null;
+}): Promise<McpHostStatus> {
+  return safeInvoke<McpHostStatus>('set_mcp_host_enabled', {
+    enabled: params.enabled,
+    expose_browser_tools: params.exposeBrowserTools ?? null,
+    port: params.port ?? null,
+  });
 }

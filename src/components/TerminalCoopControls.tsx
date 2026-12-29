@@ -1,4 +1,4 @@
-import { Eye, ShieldCheck, Zap, Sparkles, Radio } from 'lucide-react';
+import { Eye, ShieldCheck, Zap, Sparkles, Radio, Plug } from 'lucide-react';
 import { useTerminalStore } from '../stores/terminalStore';
 import { sendTerminalScreenToChat } from './TerminalViewport';
 import type { TerminalCoopMode } from '../types/terminal';
@@ -41,10 +41,15 @@ export function TerminalCoopControls({ terminalId }: { terminalId: string | null
     if (!terminalId) return 'drive' as TerminalCoopMode;
     return state.terminals.find((t) => t.id === terminalId)?.coop_mode ?? 'drive';
   });
+  const mcpShared = useTerminalStore((state) => {
+    if (!terminalId) return false;
+    return Boolean(state.terminals.find((t) => t.id === terminalId)?.mcp_shared);
+  });
   const isWatching = useTerminalStore((state) =>
     terminalId ? state.watchingTerminals.has(terminalId) : false
   );
   const setTerminalCoopMode = useTerminalStore((state) => state.setTerminalCoopMode);
+  const setTerminalMcpShared = useTerminalStore((state) => state.setTerminalMcpShared);
 
   if (!terminalId) return null;
 
@@ -77,6 +82,27 @@ export function TerminalCoopControls({ terminalId }: { terminalId: string | null
           );
         })}
       </div>
+
+      <button
+        type="button"
+        aria-pressed={mcpShared}
+        data-testid={`terminal-mcp-share-${terminalId}`}
+        onClick={() => void setTerminalMcpShared(terminalId, !mcpShared)}
+        title={
+          mcpShared
+            ? 'Shared with external MCP clients (click to unshare)'
+            : 'Share this terminal tab with external MCP clients'
+        }
+        className={cn(
+          'flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium border transition-colors flex-shrink-0',
+          mcpShared
+            ? 'bg-violet-500/20 text-violet-200 border-violet-500/45'
+            : 'border-gray-800 bg-gray-950/60 text-gray-400 hover:text-gray-200 hover:bg-gray-800/70'
+        )}
+      >
+        <Plug className="w-3 h-3" />
+        <span>MCP</span>
+      </button>
 
       {isWatching && (
         <span

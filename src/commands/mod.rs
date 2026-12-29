@@ -198,6 +198,19 @@ pub mod terminal {
     }
 
     #[tauri::command(rename_all = "snake_case")]
+    pub async fn set_terminal_mcp_shared(
+        state: State<'_, AppState>,
+        terminal_id: String,
+        shared: bool,
+    ) -> Result<crate::terminal::Terminal, String> {
+        state
+            .terminal_manager
+            .set_terminal_mcp_shared(&terminal_id, shared)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
     pub async fn resize_terminal(
         state: State<'_, AppState>,
         request: crate::terminal::ResizeTerminalRequest,
@@ -405,6 +418,47 @@ pub mod mcp {
         request: crate::mcp::MCPToolCallRequest,
     ) -> Result<crate::mcp::MCPToolCallResponse, String> {
         state.mcp_client.call_tool(request).await.map_err(|e| e.to_string())
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn get_mcp_host_status(
+        state: State<'_, AppState>,
+    ) -> Result<crate::mcp::server::McpHostStatus, String> {
+        Ok(state.mcp_host_server.status().await)
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn set_mcp_host_enabled(
+        state: State<'_, AppState>,
+        enabled: bool,
+        expose_browser_tools: Option<bool>,
+        port: Option<u16>,
+    ) -> Result<crate::mcp::server::McpHostStatus, String> {
+        let browser_flag = expose_browser_tools;
+        state
+            .config
+            .update(|cfg| {
+                cfg.mcp.expose_server = enabled;
+                if let Some(b) = browser_flag {
+                    cfg.mcp.expose_browser_tools = b;
+                }
+                if let Some(p) = port {
+                    cfg.mcp.expose_port = if p == 0 { None } else { Some(p) };
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if enabled {
+            state
+                .mcp_host_server
+                .start(port, expose_browser_tools)
+                .await
+                .map_err(|e| e.to_string())
+        } else {
+            state.mcp_host_server.stop().await;
+            Ok(state.mcp_host_server.status().await)
+        }
     }
 }
 

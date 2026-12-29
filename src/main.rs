@@ -16,7 +16,7 @@ use supergravity::{
     config::ConfigManager,
     fs::FileWatcher,
     llm::LLMProviderManager,
-    mcp::MCPClientManager,
+    mcp::{MCPClientManager, server::McpHostServer},
     skills::SkillManager,
     terminal::TerminalManager,
 };
@@ -88,7 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    // Parse CLI subcommands (`--help`, `--version`, `projects`, `skills`, `run <prompt>`) or `--screenshot <file.png>`
+    // Parse CLI subcommands (`--help`, `--version`, `--mcp-bridge`, `projects`, `skills`, `run <prompt>`)
     let args: Vec<String> = std::env::args().collect();
     if let Some(subcmd) = args.get(1).map(|s| s.as_str()) {
         match subcmd {
@@ -99,6 +99,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 println!("Usage:");
                 println!("  supergravity                        Launch Tauri Desktop App");
+                println!("  supergravity --enable-mcp-server    Launch Desktop App with local MCP server enabled");
+                println!("  supergravity --mcp-bridge           Run stdio-to-HTTP MCP proxy to running Supergravity");
                 println!("  supergravity run <prompt>           Run an agent task from the terminal CLI");
                 println!("  supergravity projects               List configured multi-folder Projects");
                 println!("  supergravity skills                 List discovered SKILL.md skills");
@@ -109,9 +111,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("supergravity {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
+            "--mcp-bridge" => {
+                let discovery_override = args
+                    .iter()
+                    .position(|a| a == "--mcp-server-file")
+                    .and_then(|i| args.get(i + 1))
+                    .map(std::path::PathBuf::from);
+                if let Err(err) =
+                    supergravity::mcp::bridge_cli::run_stdio_bridge(discovery_override).await
+                {
+                    eprintln!("Supergravity MCP bridge error: {err}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             _ => {}
         }
     }
+
+    let enable_mcp_server_flag = args.iter().any(|a| a == "--enable-mcp-server");
 
     let screenshot_path: Option<std::path::PathBuf> =
         if let Some(idx) = args.iter().position(|a| a == "--screenshot") {
@@ -263,12 +281,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize file watcher
     let fs_watcher = FileWatcher::new()?;
 
+    // Initialize local MCP Host Server (opt-in via Settings -> MCP or --enable-mcp-server)
+    let mcp_host_server = McpHostServer::new(
+        config.clone(),
+        agent_engine.clone(),
+        terminal_manager.clone(),
+        browser_manager.clone(),
+    );
+
     agent_engine.start_scheduler();
 
     let app_state = AppState {
         config: config.clone(),
         llm_providers,
         mcp_client,
+        mcp_host_server,
         agent_engine,
         skill_manager,
         terminal_manager,
@@ -301,6 +328,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::spawn_terminal,
             commands::terminal::write_terminal,
             commands::terminal::set_terminal_coop_mode,
+            commands::terminal::set_terminal_mcp_shared,
             commands::terminal::resize_terminal,
             commands::terminal::kill_terminal,
             commands::terminal::log_frontend,
@@ -327,6 +355,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::mcp::disconnect_server,
             commands::mcp::list_tools,
             commands::mcp::call_tool,
+            commands::mcp::get_mcp_host_status,
+            commands::mcp::set_mcp_host_enabled,
             // Agent operations
             commands::agent::start_agent_task,
             commands::agent::steer_agent_task,
@@ -396,6 +426,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ) {
                 tracing::error!(%error, "Failed to watch config.toml for external edits");
             }
+
+            let mcp_host = state.mcp_host_server.clone();
+            let mcp_cfg = state.config.clone();
+            tauri::async_runtime::spawn(async move {
+                let should_start =
+                    enable_mcp_server_flag || mcp_cfg.get_mcp_config().await.expose_server;
+                if should_start {
+                    if let Err(error) = mcp_host.start(None, None).await {
+                        tracing::error!(%error, "Failed to start Supergravity local MCP server");
+                    }
+                }
+            });
 
             // Set up global shortcuts (ignore errors if already registered or headless)
             #[cfg(desktop)]
@@ -551,6 +593,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Terminals are setsid'd, so they outlive the app unless killed here.
             if let tauri::RunEvent::Exit = event {
                 let state = app_handle.state::<AppState>();
+                state.mcp_host_server.cleanup_sync();
                 let manager = state.terminal_manager.clone();
                 let browser_mgr = state.browser_manager.clone();
                 tauri::async_runtime::block_on(async move {

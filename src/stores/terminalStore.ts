@@ -58,6 +58,7 @@ interface TerminalState {
   ) => Promise<Terminal | null>;
   writeToTerminal: (terminalId: string, data: string) => Promise<void>;
   setTerminalCoopMode: (terminalId: string, mode: TerminalCoopMode) => Promise<void>;
+  setTerminalMcpShared: (terminalId: string, shared: boolean) => Promise<void>;
   setAgentInputHud: (event: TerminalAgentInputEvent) => void;
   setTerminalHighlight: (event: TerminalHighlightEvent) => void;
   clearTerminalHighlight: (terminalId: string) => void;
@@ -295,6 +296,20 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
                     terminals: state.terminals.map((t) =>
                       t.id === payload.terminal_id
                         ? { ...t, coop_mode: payload.coop_mode }
+                        : t
+                    ),
+                  }));
+                })
+                .then((u) => {
+                  registered.push(u);
+                  return u;
+                }),
+              terminalIpc
+                .onTerminalMcpShared((payload) => {
+                  set((state) => ({
+                    terminals: state.terminals.map((t) =>
+                      t.id === payload.terminal_id
+                        ? { ...t, mcp_shared: payload.mcp_shared }
                         : t
                     ),
                   }));
@@ -546,6 +561,27 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       set((state) => ({
         terminals: state.terminals.map((t) =>
           t.id === updated.id ? { ...t, coop_mode: updated.coop_mode ?? mode } : t
+        ),
+      }));
+    } catch (error) {
+      set({ error: formatTauriError(error) });
+    }
+  },
+
+  setTerminalMcpShared: async (terminalId, shared) => {
+    set((state) => ({
+      terminals: state.terminals.map((t) =>
+        t.id === terminalId ? { ...t, mcp_shared: shared } : t
+      ),
+    }));
+    if (!isTauri()) return;
+    try {
+      const updated = await terminalIpc.setTerminalMcpShared(terminalId, shared);
+      set((state) => ({
+        terminals: state.terminals.map((t) =>
+          t.id === updated.id
+            ? { ...t, mcp_shared: updated.mcp_shared ?? shared }
+            : t
         ),
       }));
     } catch (error) {

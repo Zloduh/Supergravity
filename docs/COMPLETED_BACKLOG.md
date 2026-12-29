@@ -8,6 +8,17 @@ All items through v0.1.40 have been released.
 
 ## Waiting for release
 
+### Live MCP dogfooding fixes (`MCP-1`, `MCP-2`, `MCP-4`, `MCP-5`, `MCP-6`)
+- **Change:**
+  - `MCP-5`: `write_terminal` now fetches and returns the caller's requested `IncludeScreen` / `SinceFingerprint` / `Find` snapshot on `trigger_timeout` (including when `ForbidScreen` withholds `OnTimeout`) instead of returning the 1×2 cropped `Until:` probe snapshot.
+  - `MCP-2`: Added optional `Find` locator support to `write_terminal` (with `IncludeScreen: true`), updating `tool_defs.rs` and `resources/builtin-skills/internal-tools/SKILL.md`.
+  - `MCP-1`: Lowered `detectHighlightedRows` uniform canvas-background filter in `src/terminal/screenSnapshot.ts` to 25% of non-empty rows (filtering two-tone checkerboard/pane truecolor canvases) and suppressed unchanged `highlighted_rows` on `SinceFingerprint` diffs.
+  - `MCP-4`: Fixed `attach_terminal_image_block` in `src/mcp/server.rs` to read `"path"` (the field returned by `capture_terminal_image`) in addition to `"file_path"`, restoring native MCP `{ "type": "image", "mimeType": "image/png" }` blocks on the wire.
+  - `MCP-6`: Tightened `MAX_CHANGED_CELL_RUNS` from `128` to `48` and switched `highlighted_rows` diffing to per-row filtering in `src/terminal/screenSnapshot.ts` so simultaneous popup + HUD-swap diffs stay compact (~2–3 KB) instead of spilling past client inline tool-output limits.
+  - `MCP-7`: `write_terminal` now attaches the caller's requested `IncludeScreen` / `SinceFingerprint` / `Find` snapshot on `precondition_failed` (`RequireScreen` / `ForbidScreen` refusal) so modal recovery takes 1 turn instead of 2; added a 1-shot guarded reflex JSON template to `coop-terminal` and `terminal-lab` skills.
+- **Evidence:** `cargo test --lib` (255/255 incl. `write_terminal_trigger_timeout_uses_caller_screen_options_and_find`), `cargo test --test skills_seeding_tests` (3/3), `cargo test --test mcp_host_server_tests` (3/3), `npm run test` (157/157 incl. checkerboard, per-row `highlighted_rows` diff, and 48-run `changed_cells` cap tests), `tsc --noEmit`, `npm run build`, plus live Stage 4→5 MCP re-test (`seed 42`, `tag=agy-mcp-s4-v2`: **Score 350, 0 deaths, 0 findings — clean run**) and Stage 5 from tick 0 (`quiz 1/1` at `9.8 s`, native MCP image block verified live).
+- **Target:** `feat/mcp-server`.
+
 ### `write_terminal` `OnTimeout` cleanup keys and `\xHH` escapes in `Data`
 - **Change:** Optional `OnTimeout` (up to 16 plain keys) is sent only when `WaitUntil` or an inline `Until:` times out, replacing the skipped remaining keys. `Data` decodes `\xHH` for ASCII `00`-`7F`; invalid or non-ASCII forms pass through unchanged.
 - **Evidence:** Unit tests in `src/terminal/tests.rs` (OnTimeout keys, decoder cases incl. `\x+1`, `\xZZ`, `\xC3`, `\\x1b`); live terminal-lab snake runs on the dev build used `OnTimeout: ["p"]` to re-pause after timeouts.

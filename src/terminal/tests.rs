@@ -1923,12 +1923,18 @@ async fn write_terminal_screen_precondition_fails_closed_with_zero_bytes() {
                     keys: Some(&keys),
                     require_screen: require,
                     forbid_screen: forbid,
+                    include_screen: true,
+                    find_pattern: Some("READY"),
                     ..TerminalWriteOptions::default()
                 },
             )
             .await;
         assert_eq!(result.status, TerminalWriteStatus::PreconditionFailed);
         assert_eq!(result.bytes_written, 0);
+        assert!(
+            result.screen.is_some(),
+            "IncludeScreen=true must attach screen snapshot on PreconditionFailed"
+        );
     }
     manager.kill_terminal(&terminal.id).await.unwrap();
 }
@@ -1964,5 +1970,55 @@ async fn spawn_terminal_with_env_exposes_supergravity_model() {
         )
         .await;
     assert_eq!(read.match_found, Some(true), "output={:?}", read.new_output);
+    let _ = manager.kill_terminal(&terminal.id).await;
+}
+
+#[tokio::test]
+async fn write_terminal_trigger_timeout_uses_caller_screen_options_and_find() {
+    let (manager, _tmp) = test_manager().await;
+    let terminal = manager
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/bin/cat".to_string()),
+            args: Some(vec![]),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+    manager
+        .assign_terminal_to_conversation(&terminal.id, "conv-timeout-screen")
+        .await
+        .unwrap();
+
+    // Cropped inline Until: region (10:10:20:21) with caller IncludeScreen=true (uncropped) + Find.
+    // On trigger_timeout, the returned screen must come from the caller's options, not the 1x2 probe.
+    let keys: Vec<String> = vec!["Until:READY@10:10:20:21;timeout=80ms".to_string()];
+    let res = manager
+        .write_terminal_with_options(
+            "conv-timeout-screen",
+            Some(&terminal.id),
+            TerminalWriteOptions {
+                keys: Some(&keys),
+                include_screen: true,
+                max_chars: 8_000,
+                since_fingerprint: Some("fp-prev"),
+                include_row_numbers: true,
+                find_pattern: Some("●"),
+                ..TerminalWriteOptions::default()
+            },
+        )
+        .await;
+    assert_eq!(res.status, TerminalWriteStatus::TriggerTimeout);
+    assert_eq!(res.bytes_written, 0);
+    let screen = res
+        .screen
+        .expect("IncludeScreen=true must attach screen snapshot on trigger_timeout");
+    assert!(
+        screen.region.is_none(),
+        "timeout screen must not inherit the cropped Until: probe region: {:?}",
+        screen.region
+    );
+
     let _ = manager.kill_terminal(&terminal.id).await;
 }

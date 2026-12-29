@@ -1010,4 +1010,217 @@ describe('compact diff, indexed rows, and canvas image helpers', () => {
       assert.ok(Number.isInteger(r.w) && Number.isInteger(r.h));
     }
   });
+
+  it('filters multi-shade checkerboard canvas backgrounds and omits unchanged highlighted_rows on diffs', () => {
+    const cache = new Map();
+    const makeSource = (selectedRow: number, tick: number) => ({
+      rows: 20,
+      cols: 30,
+      buffer: {
+        active: {
+          viewportY: 0,
+          cursorX: 0,
+          cursorY: selectedRow,
+          type: 'alternate',
+          getLine: (row: number) => {
+            const text =
+              row === 0
+                ? `TICK ${tick}`.padEnd(30, ' ')
+                : `Row ${String(row).padStart(2, '0')} content`.padEnd(30, ' ');
+            // Two-tone checkerboard canvas (10 even rows + 9 odd rows) plus 1 selection bar.
+            const rowBg =
+              row === selectedRow ? 0x2563eb : row % 2 === 0 ? 0x101820 : 0x14202b;
+            return {
+              translateToString: () => text,
+              getCell: (col: number) => ({
+                getChars: () => text[col] ?? ' ',
+                getFgColor: () => 0xffffff,
+                getBgColor: () => rowBg,
+                isFgDefault: () => false,
+                isBgDefault: () => false,
+                isFgRGB: () => true,
+                isBgRGB: () => true,
+                isInverse: () => 0,
+              }),
+            };
+          },
+        },
+      },
+      getSelection: () => '',
+    });
+
+    const first = buildTerminalScreenSnapshot(
+      {
+        request_id: 'r-check-1',
+        conversation_id: 'c1',
+        terminal_id: 't1',
+        request_type: 'screen',
+        max_chars: 8000,
+      },
+      makeSource(5, 1),
+      false,
+      cache
+    );
+    // Only the single selection bar row is reported; neither checkerboard bg floods highlighted_rows.
+    assert.deepEqual(first.highlighted_rows, [
+      { row: 5, text: 'Row 05 content', style: 'bg' },
+    ]);
+
+    // Diff where tick changes but selection bar stays on row 5 -> unchanged highlights omitted.
+    const sameHighlightDiff = buildTerminalScreenSnapshot(
+      {
+        request_id: 'r-check-2',
+        conversation_id: 'c1',
+        terminal_id: 't1',
+        request_type: 'screen',
+        max_chars: 8000,
+        since_fingerprint: first.fingerprint,
+      },
+      makeSource(5, 2),
+      false,
+      cache
+    );
+    assert.equal(sameHighlightDiff.diff_applied, true);
+    assert.deepEqual(sameHighlightDiff.highlighted_rows, []);
+
+    // Diff where selection bar moves to row 6 -> new highlighted_rows reported.
+    const movedHighlightDiff = buildTerminalScreenSnapshot(
+      {
+        request_id: 'r-check-3',
+        conversation_id: 'c1',
+        terminal_id: 't1',
+        request_type: 'screen',
+        max_chars: 8000,
+        since_fingerprint: sameHighlightDiff.fingerprint,
+      },
+      makeSource(6, 3),
+      false,
+      cache
+    );
+    assert.equal(movedHighlightDiff.diff_applied, true);
+    assert.deepEqual(movedHighlightDiff.highlighted_rows, [
+      { row: 6, text: 'Row 06 content', style: 'bg' },
+    ]);
+
+    // When two bars exist and only one bar's text changes on a diff, only the changed bar is emitted.
+    const twoBarSource = (statusText: string) => ({
+      rows: 20,
+      cols: 30,
+      buffer: {
+        active: {
+          viewportY: 0,
+          cursorX: 0,
+          cursorY: 0,
+          type: 'alternate',
+          getLine: (row: number) => {
+            const text =
+              row === 0
+                ? 'STATIC HEADER'.padEnd(30, ' ')
+                : row === 1
+                  ? statusText.padEnd(30, ' ')
+                  : `Row ${String(row).padStart(2, '0')}`.padEnd(30, ' ');
+            const rowBg = row <= 1 ? 0x1e293b : 0x0f172a;
+            return {
+              translateToString: () => text,
+              getCell: (col: number) => ({
+                getChars: () => text[col] ?? ' ',
+                getFgColor: () => 0xffffff,
+                getBgColor: () => rowBg,
+                isFgDefault: () => false,
+                isBgDefault: () => false,
+                isFgRGB: () => true,
+                isBgRGB: () => true,
+                isInverse: () => 0,
+              }),
+            };
+          },
+        },
+      },
+      getSelection: () => '',
+    });
+    const baseBars = buildTerminalScreenSnapshot(
+      {
+        request_id: 'r-bar-1',
+        conversation_id: 'c1',
+        terminal_id: 't1',
+        request_type: 'screen',
+        max_chars: 8000,
+      },
+      twoBarSource('SCORE 100'),
+      false,
+      cache
+    );
+    assert.equal(baseBars.highlighted_rows.length, 2);
+
+    const diffBars = buildTerminalScreenSnapshot(
+      {
+        request_id: 'r-bar-2',
+        conversation_id: 'c1',
+        terminal_id: 't1',
+        request_type: 'screen',
+        max_chars: 8000,
+        since_fingerprint: baseBars.fingerprint,
+      },
+      twoBarSource('SCORE 150'),
+      false,
+      cache
+    );
+    assert.equal(diffBars.diff_applied, true);
+    assert.deepEqual(diffBars.highlighted_rows, [
+      { row: 1, text: 'SCORE 150', style: 'bg' },
+    ]);
+  });
+
+  it('bounds changed_cells to 48 runs on large redraws while preserving changed_rows', () => {
+    const cache = new Map();
+    const makeGrid = (fill: string) => ({
+      rows: 20,
+      cols: 30,
+      buffer: {
+        active: {
+          viewportY: 0,
+          cursorX: 0,
+          cursorY: 0,
+          type: 'alternate',
+          getLine: (row: number) => {
+            // Alternating changed/unchanged columns produce 10 distinct runs per row -> 100 runs across 10 rows.
+            const text =
+              row < 10
+                ? Array.from({ length: 10 }, () => `${fill}. `).join('')
+                : ' '.repeat(30);
+            return { translateToString: () => text };
+          },
+        },
+      },
+      getSelection: () => '',
+    });
+    const first = buildTerminalScreenSnapshot(
+      {
+        request_id: 'r-cap-1',
+        conversation_id: 'c1',
+        terminal_id: 't1',
+        request_type: 'screen',
+        max_chars: 8000,
+      },
+      makeGrid('A'),
+      false,
+      cache
+    );
+    const second = buildTerminalScreenSnapshot(
+      {
+        request_id: 'r-cap-2',
+        conversation_id: 'c1',
+        terminal_id: 't1',
+        request_type: 'screen',
+        max_chars: 8000,
+        since_fingerprint: first.fingerprint,
+      },
+      makeGrid('B'),
+      false,
+      cache
+    );
+    assert.equal(second.diff_applied, true);
+    assert.equal(second.changed_rows.length, 10);
+    assert.deepEqual(second.changed_cells, []);
+  });
 });

@@ -52,6 +52,8 @@ pub struct Terminal {
     pub status: TerminalStatus,
     #[serde(default)]
     pub coop_mode: TerminalCoopMode,
+    #[serde(default)]
+    pub mcp_shared: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub last_activity: chrono::DateTime<chrono::Utc>,
 }
@@ -194,6 +196,7 @@ pub struct TerminalWriteOptions<'a> {
     pub since_fingerprint: Option<&'a str>,
     pub include_row_numbers: bool,
     pub region: TerminalRegionBounds,
+    pub find_pattern: Option<&'a str>,
     pub cancel_token: Option<tokio_util::sync::CancellationToken>,
 }
 
@@ -1346,6 +1349,7 @@ impl TerminalManager {
             rows,
             status: TerminalStatus::Running,
             coop_mode: TerminalCoopMode::Drive,
+            mcp_shared: false,
             created_at: now,
             last_activity: now,
         };
@@ -1633,6 +1637,128 @@ impl TerminalManager {
             );
         }
         Ok(updated)
+    }
+
+    /// Explicitly share or unshare a live terminal tab with external MCP clients.
+    pub async fn set_terminal_mcp_shared(
+        &self,
+        terminal_id: &str,
+        shared: bool,
+    ) -> Result<Terminal> {
+        let updated = {
+            let mut terminals = self.terminals.write().await;
+            let Some(terminal) = terminals.get_mut(terminal_id) else {
+                return Err(anyhow::anyhow!("Terminal not found: {terminal_id}"));
+            };
+            terminal.mcp_shared = shared;
+            terminal.clone()
+        };
+        if let Some(handle) = self.app_handle.read().await.as_ref() {
+            let _ = handle.emit(
+                "terminal-mcp-shared",
+                serde_json::json!({
+                    "terminal_id": terminal_id,
+                    "mcp_shared": shared,
+                }),
+            );
+        }
+        Ok(updated)
+    }
+
+    pub async fn shared_mcp_terminal_count(&self) -> usize {
+        self.terminals
+            .read()
+            .await
+            .values()
+            .filter(|t| t.mcp_shared && !matches!(t.status, TerminalStatus::Closed))
+            .count()
+    }
+
+    pub async fn focused_conversation_id(&self) -> Option<String> {
+        self.ui_focused_terminal
+            .read()
+            .await
+            .as_ref()
+            .map(|(conv_id, _)| conv_id.clone())
+    }
+
+    /// Resolve a target terminal for an external MCP client, enforcing explicit
+    /// per-tab sharing (`mcp_shared == true`). Returns `(owner_conversation_id, terminal_id)`.
+    pub async fn resolve_mcp_terminal_target(
+        &self,
+        requested_terminal_id: Option<&str>,
+    ) -> Result<(String, String), String> {
+        if let Some(tid) = requested_terminal_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            if self.closed_terminal_ids.read().await.contains(tid) {
+                return Err(format!("Error: Terminal {tid} has been closed."));
+            }
+            let term = self
+                .get_terminal(tid)
+                .await
+                .ok_or_else(|| format!("Error: No terminal exists with ID {tid}."))?;
+            if !term.mcp_shared {
+                return Err(format!(
+                    "Error: Terminal {tid} is not shared with external MCP clients. Click 'MCP' on the terminal tab in Supergravity or spawn one with open_terminal."
+                ));
+            }
+            let owner = self
+                .terminal_owner(tid)
+                .await
+                .or(term.conversation_id)
+                .ok_or_else(|| {
+                    format!(
+                        "Error: Terminal {tid} is not linked to a conversation; focus its tab first."
+                    )
+                })?;
+            return Ok((owner, tid.to_string()));
+        }
+
+        // No explicit TerminalId: prefer UI-focused terminal if it is shared with MCP.
+        if let Some((focused_conv, focused_tid)) = self.ui_focused_terminal.read().await.clone() {
+            if let Some(term) = self.get_terminal(&focused_tid).await {
+                if term.mcp_shared && !matches!(term.status, TerminalStatus::Closed) {
+                    return Ok((focused_conv, focused_tid));
+                }
+            }
+        }
+
+        // Otherwise, collect all live MCP-shared terminals that have an owning conversation.
+        let shared_list: Vec<(String, String)> = {
+            let terminals = self.terminals.read().await;
+            let owners = self.terminal_owners.read().await;
+            let mut list = Vec::new();
+            for term in terminals.values() {
+                if term.mcp_shared && !matches!(term.status, TerminalStatus::Closed) {
+                    if let Some(owner) = owners
+                        .get(&term.id)
+                        .cloned()
+                        .or_else(|| term.conversation_id.clone())
+                    {
+                        list.push((owner, term.id.clone()));
+                    }
+                }
+            }
+            list.sort_by(|a, b| a.1.cmp(&b.1));
+            list
+        };
+
+        match shared_list.len() {
+            0 => Err(
+                "Error: No terminal is shared with external MCP clients. Call open_terminal to spawn one, or click the 'MCP' share button on an existing terminal tab in Supergravity."
+                    .to_string(),
+            ),
+            1 => Ok(shared_list.into_iter().next().unwrap()),
+            _ => {
+                let ids: Vec<String> = shared_list.into_iter().map(|(_, id)| id).collect();
+                Err(format!(
+                    "Error: Multiple MCP-shared terminals are open ({}). Specify TerminalId or focus the desired tab in Supergravity.",
+                    ids.join(", ")
+                ))
+            }
+        }
     }
 
     pub async fn get_terminal_coop_mode(
@@ -1947,7 +2073,36 @@ impl TerminalManager {
             )
             .await
         {
-            return make_err(
+            let guard_screen = if options.include_screen {
+                let max_chars = if options.max_chars == 0 {
+                    16_000
+                } else {
+                    options.max_chars.min(40_000)
+                };
+                Some(
+                    self.request_terminal_screen_with_options(
+                        conversation_id,
+                        Some(&terminal_id),
+                        TerminalScreenOptions {
+                            max_chars,
+                            since_fingerprint: options.since_fingerprint,
+                            include_row_numbers: options.include_row_numbers,
+                            trim_trailing_spaces: true,
+                            region: options.region,
+                            skip_cache: false,
+                            find_pattern: options.find_pattern,
+                        },
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            let guard_fp = guard_screen
+                .as_ref()
+                .filter(|s| !s.fingerprint.is_empty())
+                .map(|s| s.fingerprint.clone());
+            let mut err = make_err(
                 Some(terminal_id),
                 TerminalWriteStatus::PreconditionFailed,
                 target.resolution,
@@ -1956,6 +2111,9 @@ impl TerminalManager {
                 Some(actual_buffer),
                 idle_ms,
             );
+            err.fingerprint = guard_fp;
+            err.screen = guard_screen;
+            return err;
         }
 
         let mut initial_data = String::new();
@@ -2321,6 +2479,42 @@ impl TerminalManager {
                                 .active_buffer_name()
                                 .to_string();
                             let idle = self.human_idle_ms(&terminal_id).await;
+                            let timeout_screen = if options.include_screen {
+                                let max_chars = if options.max_chars == 0 {
+                                    16_000
+                                } else {
+                                    options.max_chars.min(40_000)
+                                };
+                                Some(
+                                    self.request_terminal_screen_with_options(
+                                        conversation_id,
+                                        Some(&terminal_id),
+                                        TerminalScreenOptions {
+                                            max_chars,
+                                            since_fingerprint: options.since_fingerprint,
+                                            include_row_numbers: options.include_row_numbers,
+                                            trim_trailing_spaces: true,
+                                            region: options.region,
+                                            skip_cache: false,
+                                            find_pattern: options.find_pattern,
+                                        },
+                                    )
+                                    .await,
+                                )
+                            } else {
+                                None
+                            };
+                            let timeout_fp = timeout_screen
+                                .as_ref()
+                                .filter(|s| !s.fingerprint.is_empty())
+                                .map(|s| s.fingerprint.clone())
+                                .or_else(|| {
+                                    if probe.fingerprint.is_empty() {
+                                        None
+                                    } else {
+                                        Some(probe.fingerprint.clone())
+                                    }
+                                });
                             return TerminalWriteResult {
                                 terminal_id: Some(terminal_id),
                                 status: TerminalWriteStatus::TriggerTimeout,
@@ -2345,16 +2539,8 @@ impl TerminalManager {
                                         .saturating_add(started.elapsed().as_millis() as u64),
                                 ),
                                 screen_changed: Some(false),
-                                fingerprint: if probe.fingerprint.is_empty() {
-                                    None
-                                } else {
-                                    Some(probe.fingerprint.clone())
-                                },
-                                screen: if options.include_screen {
-                                    Some(probe)
-                                } else {
-                                    None
-                                },
+                                fingerprint: timeout_fp,
+                                screen: timeout_screen,
                             };
                         }
 
@@ -2717,7 +2903,7 @@ impl TerminalManager {
                         trim_trailing_spaces: true,
                         region: options.region,
                         skip_cache: false,
-                        find_pattern: None,
+                        find_pattern: options.find_pattern,
                     },
                 )
                 .await,

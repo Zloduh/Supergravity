@@ -17,6 +17,7 @@ pub struct AppState {
     pub config: Arc<config::ConfigManager>,
     pub llm_providers: Arc<llm::LLMProviderManager>,
     pub mcp_client: Arc<mcp::MCPClientManager>,
+    pub mcp_host_server: Arc<mcp::server::McpHostServer>,
     pub agent_engine: Arc<agent::AgentEngine>,
     pub skill_manager: Arc<skills::SkillManager>,
     pub terminal_manager: Arc<terminal::TerminalManager>,

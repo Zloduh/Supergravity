@@ -6,7 +6,11 @@
 //! - ~/.mcp.json
 //! - AppConfig MCP servers
 //!
-//! Implements real stdio and SSE JSON-RPC 2.0 transports.
+//! Implements real stdio and SSE JSON-RPC 2.0 transports, plus an opt-in
+//! loopback MCP host server (`server`) and stdio proxy (`bridge_cli`).
+
+pub mod bridge_cli;
+pub mod server;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

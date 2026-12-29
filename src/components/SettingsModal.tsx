@@ -13,7 +13,12 @@ import {
   AlertCircle,
   Eye,
   RotateCcw,
+  Plug,
+  Copy,
+  Check,
 } from 'lucide-react';
+import * as mcpIpc from '../ipc/mcp';
+import type { McpHostStatus } from '../ipc/mcp';
 import { useAppStore } from '../stores/appStore';
 import { isTauri } from '../utils/tauri';
 import {
@@ -224,9 +229,23 @@ export function SettingsModal() {
     });
   }, [settingsOpen, fetchConfig]);
 
+  const [mcpHostStatus, setMcpHostStatus] = useState<McpHostStatus | null>(null);
+  const [mcpHostBusy, setMcpHostBusy] = useState(false);
+  const [mcpHostError, setMcpHostError] = useState<string | null>(null);
+  const [copiedMcpSnippet, setCopiedMcpSnippet] = useState<'stdio' | 'http' | null>(null);
+
   useEffect(() => {
     if (settingsOpen && tab === 'mcp') {
       void fetchMCPServers();
+      if (isTauri()) {
+        void mcpIpc
+          .getMcpHostStatus()
+          .then((st) => {
+            setMcpHostStatus(st);
+            setMcpHostError(null);
+          })
+          .catch((err) => setMcpHostError(String(err)));
+      }
     }
   }, [settingsOpen, tab, fetchMCPServers]);
 
@@ -825,6 +844,160 @@ export function SettingsModal() {
 
           {tab === 'mcp' && (
             <div className="space-y-4">
+              {/* Local Supergravity MCP Host Server */}
+              <div className="p-3.5 rounded-lg border border-violet-500/30 bg-violet-950/15 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <Plug className="w-4 h-4 text-violet-400" />
+                    <span className="text-sm font-medium text-white">
+                      Supergravity Local MCP Server (Host)
+                    </span>
+                    <span
+                      className={`text-[11px] px-2 py-0.5 rounded font-medium ${
+                        mcpHostStatus?.running
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'bg-gray-800 text-gray-400'
+                      }`}
+                    >
+                      {mcpHostStatus?.running
+                        ? `Running · 127.0.0.1:${mcpHostStatus.port}`
+                        : 'Stopped (off by default)'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={mcpHostBusy || !isTauri()}
+                    onClick={async () => {
+                      setMcpHostBusy(true);
+                      setMcpHostError(null);
+                      try {
+                        const next = !(mcpHostStatus?.running ?? false);
+                        const updated = await mcpIpc.setMcpHostEnabled({
+                          enabled: next,
+                          exposeBrowserTools: mcpHostStatus?.expose_browser_tools ?? true,
+                        });
+                        setMcpHostStatus(updated);
+                      } catch (err) {
+                        setMcpHostError(String(err));
+                      } finally {
+                        setMcpHostBusy(false);
+                      }
+                    }}
+                    className={`px-3 py-1 rounded text-xs font-medium transition-colors disabled:opacity-50 ${
+                      mcpHostStatus?.running
+                        ? 'bg-red-600/20 text-red-300 border border-red-500/40 hover:bg-red-600/30'
+                        : 'bg-violet-600 text-white hover:bg-violet-500'
+                    }`}
+                  >
+                    {mcpHostBusy
+                      ? 'Updating…'
+                      : mcpHostStatus?.running
+                        ? 'Stop Server'
+                        : 'Enable Local MCP Server'}
+                  </button>
+                </div>
+                <p className="text-xs text-gray-400">
+                  Expose Supergravity&apos;s live Co-op Terminal &amp; Embedded Browser to external agents
+                  (<code>agy</code>, Claude Code, Cursor) over loopback <code>127.0.0.1</code> with a per-launch
+                  256-bit Bearer token in <code>~/.supergravity/mcp-server.json</code>. Watch, Co-pilot, Drive,
+                  and per-tab <strong>MCP</strong> sharing stay enforced.
+                </p>
+                <div className="flex items-center justify-between gap-3 flex-wrap text-xs">
+                  <label className="flex items-center gap-2 text-gray-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={mcpHostBusy || !isTauri()}
+                      checked={mcpHostStatus?.expose_browser_tools ?? true}
+                      onChange={async (e) => {
+                        setMcpHostBusy(true);
+                        setMcpHostError(null);
+                        try {
+                          const updated = await mcpIpc.setMcpHostEnabled({
+                            enabled: mcpHostStatus?.running ?? false,
+                            exposeBrowserTools: e.target.checked,
+                          });
+                          setMcpHostStatus(updated);
+                        } catch (err) {
+                          setMcpHostError(String(err));
+                        } finally {
+                          setMcpHostBusy(false);
+                        }
+                      }}
+                      className="rounded border-gray-600 bg-gray-900 text-violet-500"
+                    />
+                    <span>Expose Embedded Browser tools (Phase 2: <code>browser_*</code>)</span>
+                  </label>
+                  <span className="text-[11px] text-gray-400">
+                    Shared terminal tabs: <strong className="text-white">{mcpHostStatus?.shared_terminal_count ?? 0}</strong>
+                  </span>
+                </div>
+                {mcpHostStatus?.running && (
+                  <div className="flex items-center gap-2 flex-wrap pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const snippet = JSON.stringify(
+                          {
+                            mcpServers: {
+                              supergravity: {
+                                command: 'supergravity',
+                                args: ['--mcp-bridge'],
+                              },
+                            },
+                          },
+                          null,
+                          2
+                        );
+                        navigator.clipboard?.writeText(snippet).catch(() => {});
+                        setCopiedMcpSnippet('stdio');
+                        setTimeout(() => setCopiedMcpSnippet(null), 1800);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs bg-gray-900 border border-gray-700 text-gray-200 hover:bg-gray-800"
+                    >
+                      {copiedMcpSnippet === 'stdio' ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5 text-gray-400" />
+                      )}
+                      Copy Stdio Config (--mcp-bridge)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const snippet = JSON.stringify(
+                          {
+                            mcpServers: {
+                              supergravity: {
+                                url: mcpHostStatus.url,
+                                headers: {
+                                  Authorization: 'Bearer <token from ~/.supergravity/mcp-server.json>',
+                                },
+                              },
+                            },
+                          },
+                          null,
+                          2
+                        );
+                        navigator.clipboard?.writeText(snippet).catch(() => {});
+                        setCopiedMcpSnippet('http');
+                        setTimeout(() => setCopiedMcpSnippet(null), 1800);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs bg-gray-900 border border-gray-700 text-gray-200 hover:bg-gray-800"
+                    >
+                      {copiedMcpSnippet === 'http' ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5 text-gray-400" />
+                      )}
+                      Copy HTTP Config
+                    </button>
+                  </div>
+                )}
+                {mcpHostError && (
+                  <p className="text-xs text-red-400">{mcpHostError}</p>
+                )}
+              </div>
+
               <div className="flex items-center justify-between">
                 <p className="text-xs text-gray-400">
                   Saved to ~/.supergravity/mcp_config.json (persists across updates) and discovered from ~/.mcp.json and ~/.supergravity/plugins/*/.mcp.json.

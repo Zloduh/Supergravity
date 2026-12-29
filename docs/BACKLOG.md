@@ -39,4 +39,11 @@ observation is not a universal claim.
 
 ## Prioritized feature requests
 
+### Non-blocking background spinal-cord reflex for real-time TUIs
+- **What:** Add a lightweight, cancellable background screen-trigger rule (e.g. via `watch_terminal` or a dedicated `arm_terminal_reflex` mode) that stays armed *between* LLM turns at 30–50 ms fast-sync cadence — automatically injecting a bounded plain-key reaction (e.g. `Ctrl+c` on runaway log flood, `x` on transient TUI banner, or a wall-avoidance turn) and waking the agent while respecting `Watch`, `Co-pilot`, `ExpectBuffer`, and `human_took_control`.
+- **Why:** Controlled 3-way Stage 5 benchmarking (Human `350` vs. Frontier Cloud `225` vs. Local 35B `Qwen4` `25`, see `docs/COOP_TERMINAL_PERCEPTION_CONTROL_STUDY.md` Phase D) showed that synchronous `write_terminal` leaves the terminal unguarded during the ~5–8 s LLM thinking window; a non-blocking spinal-cord reflex bridges unpaused sub-100 ms TUIs and real-time operational guardrails.
+- **Environment:** Observed on macOS arm64, Supergravity `v0.1.41` (`feat/mcp-server`), `80×36` and `122×61` Stage 5 Terminal Lab runs (`90 ms/tick`).
+- **Done when:** An agent can arm a bounded background reflex that fires locally during LLM thinking, disarms automatically on the next `write_terminal` / `Watch` / human input / buffer exit, and is covered by Rust unit tests.
+- **Target:** Next co-op terminal milestone.
+
 (Entry 12 and Co-op Terminal Phases 1–4 shipped in `v0.1.25`; live `btop` binary capture remains to be verified on a host with `btop` installed. Embedded native browser shipped in `v0.1.29`; Windows/Linux backend verification remains pending on those hosts.)

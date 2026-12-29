@@ -5001,3 +5001,160 @@ async fn slash_compact_preserves_compact_and_stop_routing() {
         assert_eq!(user_msg["content"].as_str(), Some("continue work"));
     }
 }
+
+#[tokio::test]
+async fn external_mcp_write_terminal_enforces_copilot_approval_and_denial() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_home_restore, _home) = isolate_home(&tmp).await;
+    let (engine, _captured, _server) = setup_engine_with_mock_provider(&tmp, vec![]).await;
+    let workspace = tmp.path().to_string_lossy().to_string();
+
+    let conv = engine
+        .create_conversation(
+            Some("MCP Co-pilot Test".to_string()),
+            Some(workspace.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let term = engine
+        .inner
+        .terminal_manager
+        .spawn_terminal(crate::terminal::SpawnTerminalRequest {
+            shell: Some("/bin/cat".to_string()),
+            args: Some(vec![]),
+            cwd: Some(workspace.clone()),
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .expect("spawn test terminal");
+    let terminal_id = term.id.clone();
+    engine
+        .inner
+        .terminal_manager
+        .assign_terminal_to_conversation(&terminal_id, &conv.id)
+        .await
+        .unwrap();
+    engine
+        .inner
+        .terminal_manager
+        .set_terminal_mcp_shared(&terminal_id, true)
+        .await
+        .unwrap();
+    engine
+        .inner
+        .terminal_manager
+        .set_terminal_coop_mode(&terminal_id, crate::terminal::TerminalCoopMode::CoPilot)
+        .await
+        .expect("set CoPilot mode");
+
+    // Case 1: Human denies the Co-pilot approval -> 0 bytes written, status = "denied".
+    {
+        let engine_denier = engine.clone();
+        let expected_conv = conv.id.clone();
+        let denier = tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let key = engine_denier
+                    .inner
+                    .pending_approvals
+                    .lock()
+                    .await
+                    .keys()
+                    .next()
+                    .cloned();
+                if let Some(ap_id) = key {
+                    let entry = engine_denier
+                        .inner
+                        .pending_approvals
+                        .lock()
+                        .await
+                        .remove(&ap_id)
+                        .unwrap();
+                    assert_eq!(entry.conversation_id, expected_conv);
+                    let _ = entry.tx.send(false);
+                    return true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        });
+
+        let denied_out = engine
+            .execute_external_mcp_tool(
+                &conv.id,
+                Some(&workspace),
+                "write_terminal",
+                serde_json::json!({
+                    "TerminalId": terminal_id,
+                    "Keys": ["a"],
+                }),
+            )
+            .await;
+        assert!(
+            denier.await.unwrap(),
+            "expected Co-pilot approval request for external MCP write"
+        );
+        let denied_json: serde_json::Value = serde_json::from_str(&denied_out).unwrap();
+        assert_eq!(denied_json["status"], "denied");
+        assert_eq!(denied_json["bytes_written"], 0);
+    }
+
+    // Case 2: Human approves the Co-pilot approval -> write succeeds.
+    {
+        let engine_approver = engine.clone();
+        let approver = tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let key = engine_approver
+                    .inner
+                    .pending_approvals
+                    .lock()
+                    .await
+                    .keys()
+                    .next()
+                    .cloned();
+                if let Some(ap_id) = key {
+                    let entry = engine_approver
+                        .inner
+                        .pending_approvals
+                        .lock()
+                        .await
+                        .remove(&ap_id)
+                        .unwrap();
+                    let _ = entry.tx.send(true);
+                    return true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        });
+
+        let approved_out = engine
+            .execute_external_mcp_tool(
+                &conv.id,
+                Some(&workspace),
+                "write_terminal",
+                serde_json::json!({
+                    "TerminalId": terminal_id,
+                    "Keys": ["a"],
+                }),
+            )
+            .await;
+        assert!(
+            approver.await.unwrap(),
+            "expected Co-pilot approval prompt on second write"
+        );
+        let approved_json: serde_json::Value = serde_json::from_str(&approved_out).unwrap();
+        assert_eq!(approved_json["status"], "written");
+        assert_eq!(approved_json["bytes_written"], 1);
+    }
+
+    let _ = engine.inner.terminal_manager.kill_terminal(&terminal_id).await;
+}

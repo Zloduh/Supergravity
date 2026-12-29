@@ -187,6 +187,7 @@ export interface CachedScreenFrame {
   regionKey?: string;
   capturedAtMs?: number;
   changeSeq?: number;
+  highlightedRows?: TerminalHighlightedRow[];
 }
 
 export interface TerminalScreenCadence {
@@ -246,7 +247,7 @@ function sliceLineColumns(text: string, colStart: number, colEnd: number, isCrop
   return chars.slice(colStart, colEnd + 1).join('');
 }
 
-const MAX_CHANGED_CELL_RUNS = 128;
+const MAX_CHANGED_CELL_RUNS = 48;
 const MAX_FOUND_CELL_MATCHES = 64;
 
 function findPatternMatchesOnScreen(
@@ -418,7 +419,9 @@ function detectHighlightedRows(scans: RowHighlightScan[]): TerminalHighlightedRo
     }
   }
   const canvasBgs = new Set<string>();
-  const uniformThreshold = Math.max(4, Math.ceil(Math.max(nonEmptyRows, 1) * 0.5));
+  // Any single background color covering >= 25% of non-empty rows (at least 4
+  // rows) is a canvas/checkerboard/pane background rather than a selection bar.
+  const uniformThreshold = Math.max(4, Math.ceil(Math.max(nonEmptyRows, 1) * 0.25));
   for (const [bg, count] of bgRowCounts.entries()) {
     if (count >= uniformThreshold) {
       canvasBgs.add(bg);
@@ -555,6 +558,8 @@ export function buildTerminalScreenSnapshot(
       ? Math.max(0, cadence.changeSeq - priorFrame.changeSeq)
       : null;
 
+  const highlightedRows = detectHighlightedRows(rowScans);
+
   if (previousFramesByFingerprint && !request.skip_cache) {
     previousFramesByFingerprint.set(fingerprint, {
       rows: source.rows,
@@ -563,6 +568,7 @@ export function buildTerminalScreenSnapshot(
       regionKey: region.regionKey,
       capturedAtMs: nowMs,
       changeSeq: cadence?.changeSeq,
+      highlightedRows,
     });
     while (previousFramesByFingerprint.size > 16) {
       const oldest = previousFramesByFingerprint.keys().next().value;
@@ -638,7 +644,18 @@ export function buildTerminalScreenSnapshot(
     cursorOffset >= 0 && cursorOffset < rawLines.length
       ? rawLines[cursorOffset].replace(/\s+$/, '')
       : '';
-  const highlightedRows = detectHighlightedRows(rowScans);
+  const returnedHighlightedRows =
+    diffApplied && priorFrame?.highlightedRows !== undefined
+      ? (() => {
+          const priorByRow = new Map(
+            priorFrame.highlightedRows.map((entry) => [entry.row, entry])
+          );
+          return highlightedRows.filter((entry) => {
+            const prev = priorByRow.get(entry.row);
+            return !prev || prev.text !== entry.text || prev.style !== entry.style;
+          });
+        })()
+      : highlightedRows;
   const foundCells = request.find_pattern
     ? findPatternMatchesOnScreen(
         rawLines,
@@ -677,7 +694,7 @@ export function buildTerminalScreenSnapshot(
     changed_rows: changedRows,
     changed_cells: changedCells,
     found_cells: foundCells,
-    highlighted_rows: highlightedRows,
+    highlighted_rows: returnedHighlightedRows,
     elapsed_ms: elapsedMs,
     estimated_tick_ms: estimatedTickMs,
     changes_since_last_read: changesSinceLastRead,

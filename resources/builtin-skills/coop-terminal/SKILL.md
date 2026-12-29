@@ -71,11 +71,13 @@ Each LLM turn takes ~1–3s. Put `Wait:<ms>ms` (or `Wait:<s>s`) and inline `Unti
     "IncludeScreen": true
   }
   ```
-- **Real-time / tick-based TUI (timed route or inline `Until:` reflex):**
-  1. Freeze/pause if supported, read exact `(row, col)` using `IncludeRowNumbers: true` or `"Find": "[@*]"`.
-  2. Send a timed route (`delay_ms = cells_to_move * tick_ms`) or unpause + local `Until:` turn reflex + re-pause in **one** call:
-     `{ "Keys": ["p", "Until:@@5:5:12:12;timeout=4000ms", "Up", "p"], "ExpectBuffer": "alternate", "WaitForChangeMs": 300, "IncludeScreen": true }`.
-- **A timed-out `Until:` skips the rest of `Keys`** (`status: "trigger_timeout"`). Pass `OnTimeout` with plain cleanup keys so the TUI is never left mid-action: `["Escape"]` closes a half-typed vim/k9s command bar or a lazygit popup, `["Ctrl+c"]` stops `less +F` following, `["p"]` re-pauses a game. Pick keys that are safe in an unexpected state; never `q` or `Enter`.
+- **Real-time / tick-based TUI (prefer inline `Until:` reflexes over open-loop `Wait:`):**
+  1. Freeze/pause if supported, read exact `(row, col)` using `IncludeRowNumbers: true` or `"Find": "[@*]"`. Never use open-loop `Wait:<ms>ms` when a visible glyph/text can trigger `Until:`.
+  2. Copy this 1-shot guarded reflex template (unpause + turn + `Until:` + re-pause + `Find` + `SinceFingerprint` in **one** call):
+     ```json
+     { "Keys": ["p", "Up", "Until:@@5:5:12:12;timeout=3000ms", "Right", "p"], "OnTimeout": ["p"], "ForbidScreen": {"Pattern": "^\\s*\\? ", "RowStart": 35, "RowEnd": 35}, "ExpectBuffer": "alternate", "WaitForChangeMs": 300, "IncludeScreen": true, "IncludeRowNumbers": true, "SinceFingerprint": "<prev>", "Find": "[▲▼◀▶]{2}|●" }
+     ```
+- **A timed-out `Until:` skips the rest of `Keys`** (`status: "trigger_timeout"`). With `IncludeScreen: true`, both `trigger_timeout` and `precondition_failed` return your requested diff + `Find` snapshot immediately so you can see any modal that opened without an extra read turn. Pass `OnTimeout` with plain cleanup keys so the TUI is never left mid-action: `["Escape"]` closes a half-typed vim/k9s command bar or a lazygit popup, `["Ctrl+c"]` stops `less +F` following, `["p"]` re-pauses a game. Pick keys that are safe in an unexpected state; never `q` or `Enter`.
 - **A modal can steal cleanup keys.** A confirm dialog, popup, prompt or quiz that opens mid-sequence freezes the screen, so `Until:` times out and `OnTimeout` keys go into the modal's input box, not the app. After any `trigger_timeout`, read the screen first (look for new `╔`/`┌` box rows or a `? `/`[y/N]` prompt in `changed_rows`) and handle the modal explicitly in ONE call: answer or dismiss it, then restore your safe state (e.g. re-pause). Prefer `["Escape"]` over letters as `OnTimeout`: a letter in a text box becomes typed input, while `Escape` usually just closes the box.
 - **Guard state-toggling keys with `RequireScreen` / `ForbidScreen`.** Pause, play, follow and confirm keys do the opposite in the wrong state, and a repeated "answer the prompt" call after the prompt already closed sends its keys to the app instead. Pass `RequireScreen: {"Pattern": ..., "RowStart": r, "RowEnd": r}` for the state you planned from, or `ForbidScreen` for a modal you must not type into. The tool re-reads the screen right before sending and returns `status: "precondition_failed"` with zero bytes if it doesn't hold, so re-read and re-plan. `ForbidScreen` also withholds `OnTimeout` keys if the modal opened mid-call. Examples: k9s delete `RequireScreen: {"Pattern": "Delete"}` before `Enter`; less `ForbidScreen: {"Pattern": "Waiting for data"}` before `F`; htop `ForbidScreen` on its `Search:` bar before single-letter commands.
 

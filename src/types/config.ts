@@ -71,6 +71,9 @@ export interface MCPServerConfig {
 export interface MCPConfig {
   servers: MCPServerConfig[];
   auto_connect: boolean;
+  expose_server?: boolean;
+  expose_browser_tools?: boolean;
+  expose_port?: number | null;
 }
 
 export interface AgentConfig {
@@ -208,6 +211,9 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   mcp: {
     servers: [],
     auto_connect: true,
+    expose_server: false,
+    expose_browser_tools: true,
+    expose_port: null,
   },
   agent: {
     max_iterations: DEFAULT_MAX_ITERATIONS,

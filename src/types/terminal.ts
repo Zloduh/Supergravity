@@ -17,6 +17,7 @@ export interface Terminal {
   rows: number;
   status: TerminalStatus;
   coop_mode?: TerminalCoopMode;
+  mcp_shared?: boolean;
   created_at: string;
   last_activity: string;
 }
@@ -226,6 +227,11 @@ export interface TerminalImageSnapshot {
 export interface TerminalCoopModeEvent {
   terminal_id: string;
   coop_mode: TerminalCoopMode;
+}
+
+export interface TerminalMcpSharedEvent {
+  terminal_id: string;
+  mcp_shared: boolean;
 }
 
 export interface TerminalAgentInputEvent {

@@ -2172,6 +2172,69 @@ impl AgentEngine {
         })
     }
 
+    /// Export tool definitions for the local MCP Host Server without duplicating schemas.
+    pub async fn mcp_exported_tool_definitions(&self) -> Vec<crate::llm::ToolDefinition> {
+        self.inner.build_tool_definitions(true, false).await
+    }
+
+    /// Resolve an active visible conversation (or create a dedicated "External MCP"
+    /// conversation) so tabs and Co-pilot approvals triggered by external MCP clients
+    /// surface directly in the user's UI.
+    pub async fn ensure_mcp_conversation_context(&self) -> (String, Option<String>) {
+        if let Some(focused) = self.inner.terminal_manager.focused_conversation_id().await {
+            if let Some(conv) = self.get_conversation(&focused).await {
+                return (conv.id, conv.workspace_path);
+            }
+        }
+        {
+            let convs = self.inner.conversations.read().await;
+            let parents = self.inner.conversation_parents.read().await;
+            if let Some(latest) = convs
+                .values()
+                .filter(|c| !parents.contains_key(&c.id))
+                .max_by_key(|c| c.updated_at)
+            {
+                return (latest.id.clone(), latest.workspace_path.clone());
+            }
+        }
+        let ws = self.inner.config.get_workspace_config().await;
+        let ws_path = ws
+            .active_project_id
+            .as_deref()
+            .and_then(|pid| ws.projects.iter().find(|p| p.id == pid))
+            .and_then(|p| p.folders.first().map(|f| f.path.clone()))
+            .or_else(|| ws.default_path.clone());
+        match self
+            .create_or_update_conversation(
+                None,
+                Some("External MCP".to_string()),
+                None,
+                ws_path.clone(),
+                ws.active_project_id.clone(),
+                None,
+            )
+            .await
+        {
+            Ok(conv) => (conv.id, conv.workspace_path),
+            Err(_) => ("mcp-external".to_string(), ws_path),
+        }
+    }
+
+    /// Execute a single tool call on behalf of an external MCP client under an
+    /// `mcp-call-*` task ID so Co-pilot approvals carry the `[External MCP]` label.
+    pub async fn execute_external_mcp_tool(
+        &self,
+        conversation_id: &str,
+        workspace_path: Option<&str>,
+        name: &str,
+        args: serde_json::Value,
+    ) -> String {
+        let task_id = format!("mcp-call-{}", Uuid::new_v4().simple());
+        self.inner
+            .execute_tool(conversation_id, &task_id, workspace_path, name, args, true, false)
+            .await
+    }
+
     pub fn start_scheduler(&self) {
         let engine = AgentEngine {
             inner: self.inner.clone(),
@@ -3648,7 +3711,10 @@ impl AgentEngineInner {
             return ApprovalOutcome::SuppressedAfterTimeout;
         }
 
-        let (display_conv_id, source_label) = self.resolve_approval_target(conversation_id).await;
+        let (display_conv_id, mut source_label) = self.resolve_approval_target(conversation_id).await;
+        if source_label.is_none() && task_id.starts_with("mcp-call-") {
+            source_label = Some("External MCP".to_string());
+        }
         let approval_id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         self.pending_approvals.lock().await.insert(

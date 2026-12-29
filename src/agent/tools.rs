@@ -415,6 +415,7 @@ impl AgentEngineInner {
                     "RowEnd",
                     "ColStart",
                     "ColEnd",
+                    "Find",
                 ];
                 if let Some(obj) = args.as_object() {
                     let unknown: Vec<&str> = obj
@@ -522,6 +523,20 @@ impl AgentEngineInner {
                 let region = match parse_terminal_region_bounds(&args) {
                     Ok(v) => v,
                     Err(e) => return e,
+                };
+                let find_pattern = match args.get("Find") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(value)) => {
+                        let trimmed = value.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else if trimmed.len() > 256 {
+                            return "Error: Find must be at most 256 characters.".to_string();
+                        } else {
+                            Some(trimmed)
+                        }
+                    }
+                    Some(_) => return "Error: Find must be a string.".to_string(),
                 };
                 let parsed_wait_until_storage: Option<serde_json::Value> = match args.get("WaitUntil") {
                     Some(serde_json::Value::String(raw)) => {
@@ -688,6 +703,7 @@ impl AgentEngineInner {
                             since_fingerprint,
                             include_row_numbers,
                             region,
+                            find_pattern,
                             cancel_token: Some(cancel_token),
                         },
                     )

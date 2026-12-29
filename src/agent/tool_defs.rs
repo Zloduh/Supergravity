@@ -566,7 +566,8 @@ impl AgentEngineInner {
                             "RowStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting row index (inclusive) when IncludeScreen is true." },
                             "RowEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending row index (inclusive) when IncludeScreen is true." },
                             "ColStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting column index (inclusive) when IncludeScreen is true." },
-                            "ColEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending column index (inclusive) when IncludeScreen is true." }
+                            "ColEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending column index (inclusive) when IncludeScreen is true." },
+                            "Find": { "type": "string", "description": "Optional regex (or literal fallback) up to 256 chars; when IncludeScreen is true, returns up to 64 exact 0-based (row, col, text, fg) matches in found_cells." }
                         }
                     }),
                 ),

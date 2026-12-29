@@ -6,6 +6,7 @@ import type {
   TerminalAgentInputEvent,
   TerminalCoopMode,
   TerminalCoopModeEvent,
+  TerminalMcpSharedEvent,
   TerminalFastSyncEvent,
   TerminalHighlightEvent,
   TerminalOutputEvent,
@@ -39,6 +40,16 @@ export function setTerminalCoopMode(
   return safeInvoke<Terminal>('set_terminal_coop_mode', {
     terminal_id: terminalId,
     mode,
+  });
+}
+
+export function setTerminalMcpShared(
+  terminalId: string,
+  shared: boolean
+): Promise<Terminal> {
+  return safeInvoke<Terminal>('set_terminal_mcp_shared', {
+    terminal_id: terminalId,
+    shared,
   });
 }
 
@@ -106,6 +117,12 @@ export function onTerminalCoopMode(
   handler: (payload: TerminalCoopModeEvent) => void
 ): Promise<UnlistenFn> {
   return safeListen<TerminalCoopModeEvent>('terminal-coop-mode', handler);
+}
+
+export function onTerminalMcpShared(
+  handler: (payload: TerminalMcpSharedEvent) => void
+): Promise<UnlistenFn> {
+  return safeListen<TerminalMcpSharedEvent>('terminal-mcp-shared', handler);
 }
 
 export function onTerminalAgentInput(

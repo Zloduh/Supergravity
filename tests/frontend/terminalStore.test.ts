@@ -552,4 +552,53 @@ describe('terminalStore', () => {
     assert.equal(useTerminalStore.getState().terminalHighlights.has('term-coop'), false);
     assert.equal(useTerminalStore.getState().watchingTerminals.has('term-coop'), false);
   });
+
+  it('toggles per-tab mcp_shared via IPC command and updates on backend event', async () => {
+    const now = '2026-01-01T00:00:00Z';
+    const term = {
+      id: 'term-mcp',
+      conversation_id: 'conv-a',
+      pid: 77,
+      shell: '/bin/zsh',
+      args: [],
+      cwd: '/workspace',
+      cols: 80,
+      rows: 24,
+      status: 'running' as const,
+      coop_mode: 'drive' as const,
+      mcp_shared: false,
+      created_at: now,
+      last_activity: now,
+    };
+    useTerminalStore.setState({ terminals: [term], activeTerminalId: 'term-mcp' });
+    env.setHandler('set_terminal_mcp_shared', (args: { terminal_id: string; shared: boolean }) => ({
+      ...term,
+      mcp_shared: args.shared,
+    }));
+
+    await useTerminalStore.getState().setTerminalMcpShared('term-mcp', true);
+    assert.equal(
+      useTerminalStore.getState().terminals.find((t) => t.id === 'term-mcp')?.mcp_shared,
+      true
+    );
+    assert.deepEqual(
+      env.invocations.find((i) => i.cmd === 'set_terminal_mcp_shared')?.args,
+      { terminal_id: 'term-mcp', shared: true }
+    );
+
+    // Backend-initiated unshare updates store state directly as well.
+    const cleanup = await useTerminalStore.getState().initListeners();
+    try {
+      env.emitEvent('terminal-mcp-shared', {
+        terminal_id: 'term-mcp',
+        mcp_shared: false,
+      });
+      assert.equal(
+        useTerminalStore.getState().terminals.find((t) => t.id === 'term-mcp')?.mcp_shared,
+        false
+      );
+    } finally {
+      cleanup();
+    }
+  });
 });

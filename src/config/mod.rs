@@ -104,6 +104,12 @@ impl std::fmt::Display for LLMProviderType {
 pub struct MCPConfig {
     pub servers: Vec<MCPServerConfig>,
     pub auto_connect: bool,
+    /// Expose Supergravity's live Co-op Terminal & Browser as a local MCP server on 127.0.0.1.
+    pub expose_server: bool,
+    /// Include Phase 2 Embedded Browser tools on the exposed local MCP server.
+    pub expose_browser_tools: bool,
+    /// Optional fixed loopback port (None or 0 = OS-assigned ephemeral port).
+    pub expose_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -447,6 +453,9 @@ impl Default for MCPConfig {
         Self {
             servers: vec![],
             auto_connect: true,
+            expose_server: false,
+            expose_browser_tools: true,
+            expose_port: None,
         }
     }
 }
