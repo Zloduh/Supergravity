@@ -286,7 +286,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
               path: firstFile.path,
               content: res.is_binary ? '[Binary file]' : res.content,
               language: firstFile.name.endsWith('.md') ? 'markdown' : 'text',
-            });
+            }, 'files');
           } catch {
             // ignore read error
           }

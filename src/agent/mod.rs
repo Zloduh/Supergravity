@@ -3964,12 +3964,13 @@ impl AgentEngineInner {
                 .llm_providers
                 .resolve_provider(effective_provider_id.as_deref())
                 .await;
-            let chosen_model = model
-                .clone()
-                .or_else(|| conversation.model.clone())
-                .or_else(|| llm_config.default_model.clone())
-                .or_else(|| provider.as_ref().and_then(|p| p.models.first().map(|m| m.id.clone())))
-                .unwrap_or_default();
+            let chosen_model = pick_model([
+                model.clone(),
+                conversation.model.clone(),
+                llm_config.default_model.clone(),
+                provider.as_ref().and_then(|p| p.models.first().map(|m| m.id.clone())),
+            ])
+            .unwrap_or_default();
             let effective_ctx = AgentEngineInner::effective_context_length(
                 provider
                     .as_ref()
@@ -5657,3 +5658,46 @@ fn strip_active_turn_images(
 #[cfg(test)]
 mod tests;
 
+
+/// Model fallback order: per-turn, conversation, configured default, provider's first model.
+impl AgentEngine {
+    pub async fn terminal_env(&self, conversation_id: Option<&str>) -> HashMap<String, String> {
+        self.inner.terminal_env(conversation_id).await
+    }
+}
+
+impl AgentEngineInner {
+    pub async fn terminal_env(&self, conversation_id: Option<&str>) -> HashMap<String, String> {
+        let (conv_model, conv_provider) = match conversation_id {
+            Some(id) => self
+                .conversations
+                .read()
+                .await
+                .get(id)
+                .map(|c| (c.model.clone(), c.provider_id.clone()))
+                .unwrap_or_default(),
+            None => Default::default(),
+        };
+        let provider = self.llm_providers.resolve_provider(conv_provider.as_deref()).await;
+        pick_model([
+            conv_model,
+            self.config.get_llm_config().await.default_model,
+            provider.as_ref().and_then(|p| p.models.first().map(|m| m.id.clone())),
+        ])
+        .map(|m| HashMap::from([("SUPERGRAVITY_MODEL".to_string(), m)]))
+        .unwrap_or_default()
+    }
+}
+
+pub(crate) fn pick_model<const N: usize>(candidates: [Option<String>; N]) -> Option<String> {
+    candidates.into_iter().flatten().find(|m| !m.trim().is_empty())
+}
+
+#[cfg(test)]
+mod pick_model_tests {
+    #[test]
+    fn skips_missing_and_blank_models() {
+        assert_eq!(super::pick_model([None, Some(" ".into()), Some("d".into())]), Some("d".into()));
+        assert_eq!(super::pick_model::<2>([None, None]), None);
+    }
+}

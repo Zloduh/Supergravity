@@ -1487,7 +1487,7 @@ export function MainContent() {
                 showInlineThinking={showInlineThinking}
                 compact={compactMode}
                 onPreviewArtifact={(title, content, language) =>
-                  setActiveArtifact({ title, content, language })
+                  setActiveArtifact({ title, content, language }, 'artifacts')
                 }
               />
             );
@@ -1647,7 +1647,7 @@ export function MainContent() {
                     showInlineThinking={showInlineThinking}
                 compact={compactMode}
                     onPreviewArtifact={(title, content, language) =>
-                      setActiveArtifact({ title, content, language })
+                      setActiveArtifact({ title, content, language }, 'artifacts')
                     }
                   />
                 )}
@@ -1701,7 +1701,7 @@ export function MainContent() {
                   path: pr.path,
                   content: pr.content,
                   language: 'markdown',
-                })
+                }, 'artifacts')
               }
               onDecision={(approved, fb) => submitPlanReview(pr.review_id, approved, fb)}
             />

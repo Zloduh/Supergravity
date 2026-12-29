@@ -427,3 +427,29 @@ describe('appStore', () => {
     assert.deepEqual(writtenConfig?.agent.command_allowlist, ['git status']);
   });
 });
+
+describe('appStore setActiveArtifact tab handling', () => {
+  const file = { title: 'a.ts', path: '/w/a.ts', content: 'x' };
+
+  it('keeps the Workspace Files tab when opening a file from it', () => {
+    useAppStore.setState({ artifactPaneTab: 'files', activeArtifact: null, artifactPaneOpen: true });
+    useAppStore.getState().setActiveArtifact(file);
+    assert.equal(useAppStore.getState().artifactPaneTab, 'files');
+    assert.equal(useAppStore.getState().activeArtifact?.path, '/w/a.ts');
+  });
+
+  it('opens Artifacts for chat artifact cards even from the Files tab', () => {
+    useAppStore.setState({ artifactPaneTab: 'files', activeArtifact: null });
+    useAppStore.getState().setActiveArtifact({ title: 'plan.md', content: '#' }, 'artifacts');
+    assert.equal(useAppStore.getState().artifactPaneTab, 'artifacts');
+  });
+
+  it('switches to Artifacts from other tabs by default, and null keeps the tab', () => {
+    useAppStore.setState({ artifactPaneTab: 'terminal', activeArtifact: null });
+    useAppStore.getState().setActiveArtifact(file);
+    assert.equal(useAppStore.getState().artifactPaneTab, 'artifacts');
+    useAppStore.setState({ artifactPaneTab: 'files' });
+    useAppStore.getState().setActiveArtifact(null);
+    assert.equal(useAppStore.getState().artifactPaneTab, 'files');
+  });
+});

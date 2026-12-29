@@ -155,7 +155,8 @@ interface AppState {
       content_base64?: string;
       is_binary?: boolean;
       mime?: string;
-    } | null
+    } | null,
+    targetTab?: AuxTab
   ) => void;
   clearActiveArtifact: () => void;
   setTheme: (theme: ThemeMode) => void;
@@ -304,10 +305,13 @@ export const useAppStore = create<AppState>((set, get) => {
       set({ projectModalOpen: open, editingProjectId: open ? projectId ?? null : null }),
     setArtifactPaneOpen: (open) => set({ artifactPaneOpen: open }),
     setArtifactPaneTab: (tab) => set({ artifactPaneTab: tab }),
-    setActiveArtifact: (artifact) =>
+    setActiveArtifact: (artifact, targetTab) =>
       set((state) => {
         const nextOpen = !!artifact;
-        const nextTab = artifact ? 'artifacts' : state.artifactPaneTab;
+        // Files-tab opens/renames/saves must not yank the user to Artifacts.
+        const nextTab = !artifact
+          ? state.artifactPaneTab
+          : targetTab ?? (state.artifactPaneTab === 'files' ? 'files' : 'artifacts');
         return {
           activeArtifact: artifact,
           artifactPaneOpen: nextOpen,

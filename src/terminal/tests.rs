@@ -17,6 +17,11 @@ fn terminal_input_decodes_documented_escapes_and_enforces_decoded_byte_limit() {
         "\u{1b}[A\u{3}\u{1b}\r\n\t\\q"
     );
     assert!(decode_terminal_escapes(r"\u12X4").is_err());
+    assert_eq!(decode_terminal_escapes(r"\x1b[A\x03").unwrap(), "\u{1b}[A\u{3}");
+    assert_eq!(decode_terminal_escapes(r"\xZZ\x1").unwrap(), r"\xZZ\x1");
+    assert_eq!(decode_terminal_escapes(r"\xC3").unwrap(), r"\xC3");
+    assert_eq!(decode_terminal_escapes(r"\x+1").unwrap(), r"\x+1");
+    assert_eq!(decode_terminal_escapes(r"\\x1b").unwrap(), r"\x1b");
     assert_eq!(
         decode_terminal_escapes(&r"\u00E9".repeat(8_000))
             .unwrap()
@@ -1809,5 +1814,155 @@ async fn real_vim_pty_edit_with_expect_buffer_and_exit_guard() {
     assert_eq!(post_exit.status, TerminalWriteStatus::BufferMismatch);
     assert_eq!(post_exit.bytes_written, 0);
 
+    let _ = manager.kill_terminal(&terminal.id).await;
+}
+
+#[tokio::test]
+async fn write_terminal_inline_until_timeout_sends_only_on_timeout_keys() {
+    let (manager, _tmp) = test_manager().await;
+    let terminal = manager
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/bin/cat".to_string()),
+            args: Some(vec![]),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+    manager
+        .assign_terminal_to_conversation(&terminal.id, "conv-on-timeout")
+        .await
+        .unwrap();
+    let keys: Vec<String> = ["a", "Until:READY;timeout=100ms", "b", "c"]
+        .iter()
+        .map(|k| k.to_string())
+        .collect();
+    let cleanup = vec!["z".to_string()];
+
+    // Without a frontend handle the probe never matches, so the inline Until: times out.
+    let with_cleanup = manager
+        .write_terminal_with_options(
+            "conv-on-timeout",
+            Some(&terminal.id),
+            TerminalWriteOptions {
+                keys: Some(&keys),
+                on_timeout: Some(&cleanup),
+                ..TerminalWriteOptions::default()
+            },
+        )
+        .await;
+    assert_eq!(with_cleanup.status, TerminalWriteStatus::TriggerTimeout);
+    assert_eq!(with_cleanup.bytes_written, 2, "expected only \"a\" + OnTimeout \"z\"");
+    assert_eq!(with_cleanup.trigger_matched, Some(false));
+    assert!(with_cleanup
+        .reason
+        .as_deref()
+        .is_some_and(|r| r.contains("OnTimeout keys sent")));
+
+    let without_cleanup = manager
+        .write_terminal_with_options(
+            "conv-on-timeout",
+            Some(&terminal.id),
+            TerminalWriteOptions {
+                keys: Some(&keys),
+                ..TerminalWriteOptions::default()
+            },
+        )
+        .await;
+    assert_eq!(without_cleanup.status, TerminalWriteStatus::TriggerTimeout);
+    assert_eq!(without_cleanup.bytes_written, 1, "remaining keys must still be skipped");
+    assert_eq!(manager.active_fast_sync_waiters(&terminal.id), 0);
+
+    manager.kill_terminal(&terminal.id).await.unwrap();
+}
+
+#[test]
+fn screen_guard_mismatch_checks_require_and_forbid() {
+    let guard = TerminalScreenGuard {
+        pattern: r"(?m)^\? ".to_string(),
+        region: TerminalRegionBounds::default(),
+    };
+    let quiz_open = "field\n? Which key moves UP right now?";
+    let quiz_closed = "field\nQUIZ ok +25";
+    assert!(screen_guard_mismatch(quiz_open, &guard, true).is_none());
+    assert!(screen_guard_mismatch(quiz_closed, &guard, true).is_some());
+    assert!(screen_guard_mismatch(quiz_open, &guard, false).is_some());
+    assert!(screen_guard_mismatch(quiz_closed, &guard, false).is_none());
+}
+
+#[tokio::test]
+async fn write_terminal_screen_precondition_fails_closed_with_zero_bytes() {
+    let (manager, _tmp) = test_manager().await;
+    let terminal = manager
+        .spawn_terminal(SpawnTerminalRequest {
+            shell: Some("/bin/cat".to_string()),
+            args: Some(vec![]),
+            cwd: None,
+            cols: Some(80),
+            rows: Some(24),
+        })
+        .await
+        .unwrap();
+    manager
+        .assign_terminal_to_conversation(&terminal.id, "conv-precondition")
+        .await
+        .unwrap();
+    let keys = vec!["p".to_string()];
+    let guard = TerminalScreenGuard {
+        pattern: "READY".to_string(),
+        region: TerminalRegionBounds::default(),
+    };
+    // Without a frontend handle the screen is unreadable, so both guards must refuse.
+    for (require, forbid) in [(Some(guard.clone()), None), (None, Some(guard.clone()))] {
+        let result = manager
+            .write_terminal_with_options(
+                "conv-precondition",
+                Some(&terminal.id),
+                TerminalWriteOptions {
+                    keys: Some(&keys),
+                    require_screen: require,
+                    forbid_screen: forbid,
+                    ..TerminalWriteOptions::default()
+                },
+            )
+            .await;
+        assert_eq!(result.status, TerminalWriteStatus::PreconditionFailed);
+        assert_eq!(result.bytes_written, 0);
+    }
+    manager.kill_terminal(&terminal.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn spawn_terminal_with_env_exposes_supergravity_model() {
+    let (manager, _tmp) = test_manager().await;
+    let terminal = manager
+        .spawn_terminal_with_env(
+            SpawnTerminalRequest {
+                shell: Some("/bin/sh".to_string()),
+                args: Some(vec!["-c".to_string(), "echo MODEL=[$SUPERGRAVITY_MODEL]; sleep 2".to_string()]),
+                cwd: None,
+                cols: Some(80),
+                rows: Some(24),
+            },
+            HashMap::from([("SUPERGRAVITY_MODEL".to_string(), "test/model-x".to_string())]),
+        )
+        .await
+        .unwrap();
+    manager
+        .assign_terminal_to_conversation(&terminal.id, "conv-model-env")
+        .await
+        .unwrap();
+    let read = manager
+        .read_terminal(
+            "conv-model-env",
+            Some(&terminal.id),
+            TerminalReadSince::Offset(0),
+            3_000,
+            Some("MODEL=[test/model-x]"),
+            16_000,
+        )
+        .await;
+    assert_eq!(read.match_found, Some(true), "output={:?}", read.new_output);
     let _ = manager.kill_terminal(&terminal.id).await;
 }

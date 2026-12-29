@@ -151,7 +151,7 @@ pub mod terminal {
     ) -> Result<crate::terminal::Terminal, String> {
         let terminal = state
             .terminal_manager
-            .spawn_terminal(request)
+            .spawn_terminal_with_env(request, state.agent_engine.terminal_env(conversation_id.as_deref()).await)
             .await
             .map_err(|e| e.to_string())?;
         if let Some(conversation_id) = conversation_id.filter(|id| !id.trim().is_empty()) {

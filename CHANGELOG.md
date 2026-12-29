@@ -5,6 +5,35 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.41] - 2026-12-29
+
+### Summary
+
+Agents can now drive terminal apps more safely: `write_terminal` can check the screen before sending keys, send cleanup keys when a wait times out, and decode `\xHH` escapes. Opening a file in Workspace Files no longer jumps to the Artifacts tab, and terminals now know which model is driving them.
+
+### Added
+
+- **Screen guards for `write_terminal` (`RequireScreen` / `ForbidScreen`):** the agent can make a key send depend on what is on screen right now (a regex, optionally limited to rows/columns). If the condition doesn't hold, nothing is sent and the call returns the new status `precondition_failed`, so a pause or confirm key can't fire in the wrong state and keys can't land in a popup. If the screen can't be read, the call refuses instead of guessing.
+- **`OnTimeout` cleanup keys for `write_terminal`:** up to 16 keys sent only when a `WaitUntil` or inline `Until:` step times out, for example `["Escape"]` to close a half-typed command bar or `["Ctrl+c"]` to stop `less +F`. The remaining keys are still skipped, so the app is not left mid-action. `ForbidScreen` also holds these keys back if a popup opened mid-call.
+- **`SUPERGRAVITY_MODEL` in terminals:** terminals opened by the agent or from the Terminal tab get an environment variable with the chat's model, so scripts and test harnesses can tell which model drives them.
+
+### Fixed
+
+- **`write_terminal` `Data` now decodes `\xHH` escapes (ASCII `00`-`7F`):** `\x1b` used to arrive as 4 typed characters with no error, for example landing in a TUI's text box when the agent meant Escape. Invalid or non-ASCII forms such as `\xZZ` and `\xC3` still pass through unchanged, and `\\x1b` still sends the literal text.
+- **Workspace Files keeps you on the Files tab:** clicking, creating, renaming or saving a file in Workspace Files no longer switches the pane to Artifacts and hides the folder tree. Artifact cards in chat still open the Artifacts tab.
+
+### Changed
+
+- **`coop-terminal` skill:** new rules for `OnTimeout` (safe cleanup keys per app; never `q` or `Enter`), for handling a popup after a timeout, and for guarding pause, play, follow and confirm keys with `RequireScreen` / `ForbidScreen`, with k9s, less and htop examples.
+
+### Upgrade and compatibility notes
+
+- None. `OnTimeout`, `RequireScreen` and `ForbidScreen` are optional, and calls without them behave exactly as before. Tools that parse `write_terminal` results should expect the new `precondition_failed` status when guards are used.
+
+### Known issues
+
+- The path where `ForbidScreen` withholds `OnTimeout` keys because a popup opened mid-call is verified by code review only, not by an automated or live test.
+
 ## [0.1.40] - 2026-12-28
 
 ### Summary

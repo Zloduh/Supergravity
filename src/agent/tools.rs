@@ -403,6 +403,9 @@ impl AgentEngineInner {
                     "Keys",
                     "ExpectBuffer",
                     "WaitUntil",
+                    "OnTimeout",
+                    "RequireScreen",
+                    "ForbidScreen",
                     "WaitForChangeMs",
                     "IncludeScreen",
                     "MaxChars",
@@ -455,6 +458,26 @@ impl AgentEngineInner {
                         Some(parsed)
                     }
                     Some(_) => return "Error: Keys must be an array of strings.".to_string(),
+                };
+                let on_timeout = match args.get("OnTimeout") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::Array(items)) => {
+                        if items.len() > 16 {
+                            return "Error: OnTimeout accepts at most 16 keys.".to_string();
+                        }
+                        let mut parsed = Vec::with_capacity(items.len());
+                        for item in items {
+                            match item.as_str() {
+                                Some(v) if v.starts_with("Wait:") || v.starts_with("Until:") || v.starts_with("WaitUntil:") => {
+                                    return "Error: OnTimeout accepts plain keys only (no Wait:/Until: steps).".to_string();
+                                }
+                                Some(v) => parsed.push(v.to_string()),
+                                None => return "Error: OnTimeout items must be strings.".to_string(),
+                            }
+                        }
+                        Some(parsed)
+                    }
+                    Some(_) => return "Error: OnTimeout must be an array of strings.".to_string(),
                 };
                 if data.is_none() && keys.is_none() {
                     return "Error: provide Data, Keys, or both.".to_string();
@@ -544,6 +567,30 @@ impl AgentEngineInner {
                             .to_string()
                     }
                 };
+                let parse_screen_guard = |name: &str| -> Result<Option<crate::terminal::TerminalScreenGuard>, String> {
+                    match args.get(name) {
+                        None | Some(serde_json::Value::Null) => Ok(None),
+                        Some(obj @ serde_json::Value::Object(_)) => {
+                            let pattern = match obj.get("Pattern").and_then(|v| v.as_str()) {
+                                Some(p) if !p.is_empty() && p.len() <= 256 => p.to_string(),
+                                _ => return Err(format!("Error: {name}.Pattern must be a non-empty string of at most 256 chars.")),
+                            };
+                            Ok(Some(crate::terminal::TerminalScreenGuard {
+                                pattern,
+                                region: parse_terminal_region_bounds(obj)?,
+                            }))
+                        }
+                        Some(_) => Err(format!("Error: {name} must be an object with Pattern and optional RowStart/RowEnd/ColStart/ColEnd.")),
+                    }
+                };
+                let require_screen = match parse_screen_guard("RequireScreen") {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                let forbid_screen = match parse_screen_guard("ForbidScreen") {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
                 // Co-pilot mode requires explicit user confirmation before writing.
                 // Pin the resolved terminal ID so focus changes during the prompt
                 // cannot redirect approved keystrokes into a different terminal.
@@ -553,10 +600,13 @@ impl AgentEngineInner {
                     .get_terminal_coop_mode(conversation_id, terminal_id)
                     .await
                 {
-                    let input_preview = crate::terminal::format_agent_input_summary(
+                    let mut input_preview = crate::terminal::format_agent_input_summary(
                         data,
                         keys.as_deref(),
                     );
+                    if let Some(cleanup) = on_timeout.as_deref() {
+                        input_preview.push_str(&format!(" · OnTimeout {}", crate::terminal::format_agent_input_summary(None, Some(cleanup))));
+                    }
                     let short_id = &resolved_tid[..resolved_tid.len().min(8)];
                     let command_preview = format!("terminal({short_id}): {input_preview}");
                     let summary = if let Some(buf) = expect_buffer {
@@ -629,6 +679,9 @@ impl AgentEngineInner {
                             keys: keys.as_deref(),
                             expect_buffer,
                             wait_until,
+                            on_timeout: on_timeout.as_deref(),
+                            require_screen,
+                            forbid_screen,
                             wait_for_change_ms,
                             include_screen,
                             max_chars,
@@ -706,15 +759,19 @@ impl AgentEngineInner {
                         t
                     }
                     None => {
+                        let env = self.terminal_env(Some(conversation_id)).await;
                         let mut terminal = match self
                             .terminal_manager
-                            .spawn_terminal(crate::terminal::SpawnTerminalRequest {
-                                shell: None,
-                                args: None,
-                                cwd,
-                                cols: None,
-                                rows: None,
-                            })
+                            .spawn_terminal_with_env(
+                                crate::terminal::SpawnTerminalRequest {
+                                    shell: None,
+                                    args: None,
+                                    cwd,
+                                    cols: None,
+                                    rows: None,
+                                },
+                                env,
+                            )
                             .await
                         {
                             Ok(t) => t,

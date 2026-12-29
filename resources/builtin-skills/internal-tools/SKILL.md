@@ -48,7 +48,7 @@ nested object. Required status applies to the object containing that field.
 | `edit_file` | `Path`, `Edits[].Target`, `Edits[].Replacement` | `Target`, `Replacement`, `Edits` | `enable_write` |
 | `run_command` | `CommandLine`, `WaitMsBeforeAsync`, `toolSummary` | `IsDaemon` | `enable_write` |
 | `manage_task` | `Action` | `TaskId`, `Input` | `enable_write` |
-| `write_terminal` | `WaitUntil.Pattern` | `TerminalId`, `Data`, `Keys`, `ExpectBuffer`, `WaitUntil`, `WaitUntil.TimeoutMs`, `WaitUntil.RowStart`, `WaitUntil.RowEnd`, `WaitUntil.ColStart`, `WaitUntil.ColEnd`, `WaitForChangeMs`, `IncludeScreen`, `MaxChars`, `SinceFingerprint`, `IncludeRowNumbers`, `RowStart`, `RowEnd`, `ColStart`, `ColEnd` | `enable_write` |
+| `write_terminal` | `WaitUntil.Pattern`, `RequireScreen.Pattern`, `ForbidScreen.Pattern` | `TerminalId`, `Data`, `Keys`, `ExpectBuffer`, `WaitUntil`, `WaitUntil.TimeoutMs`, `WaitUntil.RowStart`, `WaitUntil.RowEnd`, `WaitUntil.ColStart`, `WaitUntil.ColEnd`, `OnTimeout`, `RequireScreen`, `RequireScreen.RowStart`, `RequireScreen.RowEnd`, `RequireScreen.ColStart`, `RequireScreen.ColEnd`, `ForbidScreen`, `ForbidScreen.RowStart`, `ForbidScreen.RowEnd`, `ForbidScreen.ColStart`, `ForbidScreen.ColEnd`, `WaitForChangeMs`, `IncludeScreen`, `MaxChars`, `SinceFingerprint`, `IncludeRowNumbers`, `RowStart`, `RowEnd`, `ColStart`, `ColEnd` | `enable_write` |
 | `terminal_selection_writeback` | `Replacement`, `Mode` | `TerminalId` | `enable_write` |
 | `open_terminal` | — | `Command`, `Cwd`, `TerminalId` | `enable_write` |
 | `open_browser` | `Url` | `PageId`, `NewTab` | `enable_write` |

@@ -477,7 +477,7 @@ impl AgentEngineInner {
                 ),
                 Self::tool_def(
                     "write_terminal",
-                    "Send input to a terminal owned by this conversation. Provide Data (raw text with \\uXXXX, \\e, \\r, \\n, \\t escapes), Keys (semantic key names such as Up, Down, Left, Right, Enter, Tab, Shift+Tab, Escape, Backspace, Delete, Home, End, PageUp, PageDown, Space, F1-F12, Ctrl+<key>, Alt+<key>, single characters, paced Wait:<ms>ms / Wait:<s>s delays such as Wait:300ms, or inline screen-only Until:<pattern>[@r0:r1[:c0:c1]][;timeout=<ms>ms] reflex steps such as Until:@@5:5:12:12;timeout=3000ms — encoded automatically for the terminal's live DECCKM cursor-key mode and aborted immediately if the user types, switches to Watch, hits Stop, or leaves ExpectBuffer), or both (Data followed by Keys). Unknown parameter keys are rejected with zero bytes written. No newline is appended automatically; use Keys: [\"Enter\"] or \\r. Set ExpectBuffer=\"alternate\" when driving a TUI to prevent keys from leaking into a shell if the TUI exited. Set WaitForChangeMs and IncludeScreen=true to write, wait for the redraw, and return the updated screen in one call. Decoded input is limited to 16000 UTF-8 bytes.",
+                    "Send input to a terminal owned by this conversation. Provide Data (raw text with \\uXXXX, \\xHH (ASCII 00-7F), \\e, \\r, \\n, \\t escapes), Keys (semantic key names such as Up, Down, Left, Right, Enter, Tab, Shift+Tab, Escape, Backspace, Delete, Home, End, PageUp, PageDown, Space, F1-F12, Ctrl+<key>, Alt+<key>, single characters, paced Wait:<ms>ms / Wait:<s>s delays such as Wait:300ms, or inline screen-only Until:<pattern>[@r0:r1[:c0:c1]][;timeout=<ms>ms] reflex steps such as Until:@@5:5:12:12;timeout=3000ms — encoded automatically for the terminal's live DECCKM cursor-key mode and aborted immediately if the user types, switches to Watch, hits Stop, or leaves ExpectBuffer), or both (Data followed by Keys). Unknown parameter keys are rejected with zero bytes written. No newline is appended automatically; use Keys: [\"Enter\"] or \\r. Set ExpectBuffer=\"alternate\" when driving a TUI to prevent keys from leaking into a shell if the TUI exited. Set WaitForChangeMs and IncludeScreen=true to write, wait for the redraw, and return the updated screen in one call. Decoded input is limited to 16000 UTF-8 bytes.",
                     serde_json::json!({
                         "type": "object",
                         "properties": {
@@ -503,6 +503,36 @@ impl AgentEngineInner {
                                     "RowEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending row index (inclusive) for matching." },
                                     "ColStart": { "type": "integer", "minimum": 0, "description": "Optional 0-based starting column index (inclusive) for matching." },
                                     "ColEnd": { "type": "integer", "minimum": 0, "description": "Optional 0-based ending column index (inclusive) for matching." }
+                                },
+                                "required": ["Pattern"]
+                            },
+                            "OnTimeout": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "maxItems": 16,
+                                "description": "Optional plain cleanup keys (no Wait:/Until:) sent only when WaitUntil or an inline Until: step times out, replacing the skipped remaining keys, e.g. [\"Escape\"] to close a half-typed prompt or [\"Ctrl+c\"] to stop less +F. Still subject to ExpectBuffer, Watch mode, and human takeover; status stays trigger_timeout."
+                            },
+                            "RequireScreen": {
+                                "type": "object",
+                                "description": "Optional precondition: right before sending anything, re-read the screen and refuse the whole write (status precondition_failed, zero bytes) unless Pattern matches within the optional region. Use it so state-toggling keys (pause, play, confirm) are only sent in the state you planned from, e.g. a prompt on the last row. Fails closed if the screen cannot be read.",
+                                "properties": {
+                                    "Pattern": { "type": "string", "description": "Regex (or literal fallback) up to 256 chars, matched against the region text." },
+                                    "RowStart": { "type": "integer", "minimum": 0 },
+                                    "RowEnd": { "type": "integer", "minimum": 0 },
+                                    "ColStart": { "type": "integer", "minimum": 0 },
+                                    "ColEnd": { "type": "integer", "minimum": 0 }
+                                },
+                                "required": ["Pattern"]
+                            },
+                            "ForbidScreen": {
+                                "type": "object",
+                                "description": "Optional precondition: refuse the write (status precondition_failed, zero bytes) if Pattern matches within the optional region, e.g. a modal, quiz or [y/N] prompt you must not type into. Re-checked before OnTimeout keys: if it matches then, the cleanup keys are withheld. Fails closed if the screen cannot be read.",
+                                "properties": {
+                                    "Pattern": { "type": "string", "description": "Regex (or literal fallback) up to 256 chars, matched against the region text." },
+                                    "RowStart": { "type": "integer", "minimum": 0 },
+                                    "RowEnd": { "type": "integer", "minimum": 0 },
+                                    "ColStart": { "type": "integer", "minimum": 0 },
+                                    "ColEnd": { "type": "integer", "minimum": 0 }
                                 },
                                 "required": ["Pattern"]
                             },

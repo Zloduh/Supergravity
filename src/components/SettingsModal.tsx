@@ -1062,7 +1062,7 @@ export function SettingsModal() {
                             path: inspectedSkillContent.path,
                             content: inspectedSkillContent.content,
                             language: 'markdown',
-                          });
+                          }, 'artifacts');
                           setArtifactPaneOpen(true);
                           setSettingsOpen(false);
                         }}

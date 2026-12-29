@@ -146,6 +146,7 @@ pub enum TerminalWriteStatus {
     Written,
     TriggerTimeout,
     BufferMismatch,
+    PreconditionFailed,
     ReadOnly,
     HumanTookControl,
     Cancelled,
@@ -169,12 +170,24 @@ pub struct TerminalWaitUntil {
     pub region: TerminalRegionBounds,
 }
 
+#[derive(Debug, Clone)]
+pub struct TerminalScreenGuard {
+    pub pattern: String,
+    pub region: TerminalRegionBounds,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TerminalWriteOptions<'a> {
     pub data: Option<&'a str>,
     pub keys: Option<&'a [String]>,
     pub expect_buffer: Option<&'a str>,
     pub wait_until: Option<TerminalWaitUntil>,
+    /// Plain keys sent only when a WaitUntil / inline Until: step times out, replacing the skipped steps.
+    pub on_timeout: Option<&'a [String]>,
+    /// Refuse the write unless this matches a fresh screen read.
+    pub require_screen: Option<TerminalScreenGuard>,
+    /// Refuse the write (and withhold OnTimeout keys) if this matches a fresh screen read.
+    pub forbid_screen: Option<TerminalScreenGuard>,
     pub wait_for_change_ms: Option<u64>,
     pub include_screen: bool,
     pub max_chars: usize,
@@ -732,6 +745,21 @@ fn decode_terminal_escapes(data: &str) -> std::result::Result<String, String> {
                 Some('r') => decoded.push('\r'),
                 Some('t') => decoded.push('\t'),
                 Some('\\') => decoded.push('\\'),
+                Some('x') => {
+                    // ASCII only: \x80-\xFF would become 2-byte UTF-8, not the raw byte the caller meant
+                    let hex: String = chars.clone().take(2).collect();
+                    match u8::from_str_radix(&hex, 16) {
+                        Ok(byte) if hex.len() == 2 && hex.chars().all(|c| c.is_ascii_hexdigit()) && byte < 0x80 => {
+                            chars.next();
+                            chars.next();
+                            decoded.push(byte as char);
+                        }
+                        _ => {
+                            decoded.push('\\');
+                            decoded.push('x');
+                        }
+                    }
+                }
                 Some(other) => {
                     decoded.push('\\');
                     decoded.push(other);
@@ -803,6 +831,34 @@ fn matches_wait_until_pattern(
     match compiled_re {
         Some(re) => re.is_match(viewport_text),
         None => viewport_text.contains(pattern),
+    }
+}
+
+fn screen_probe_options(region: TerminalRegionBounds) -> TerminalScreenOptions<'static> {
+    TerminalScreenOptions {
+        max_chars: 16_000,
+        since_fingerprint: None,
+        include_row_numbers: false,
+        trim_trailing_spaces: true,
+        region,
+        skip_cache: true,
+        find_pattern: None,
+    }
+}
+
+fn screen_guard_mismatch(
+    viewport_text: &str,
+    guard: &TerminalScreenGuard,
+    must_match: bool,
+) -> Option<String> {
+    let re = regex::RegexBuilder::new(&guard.pattern)
+        .size_limit(256 * 1024)
+        .build()
+        .ok();
+    match (must_match, matches_wait_until_pattern(viewport_text, &guard.pattern, re.as_ref())) {
+        (true, false) => Some(format!("RequireScreen pattern {:?} is not on screen", guard.pattern)),
+        (false, true) => Some(format!("ForbidScreen pattern {:?} is on screen", guard.pattern)),
+        _ => None,
     }
 }
 
@@ -1248,6 +1304,15 @@ impl TerminalManager {
     }
 
     pub async fn spawn_terminal(&self, request: SpawnTerminalRequest) -> Result<Terminal> {
+        self.spawn_terminal_with_env(request, HashMap::new()).await
+    }
+
+    /// Like `spawn_terminal`, plus extra environment variables that override the configured ones.
+    pub async fn spawn_terminal_with_env(
+        &self,
+        request: SpawnTerminalRequest,
+        extra_env: HashMap<String, String>,
+    ) -> Result<Terminal> {
         let terminal_config = self.config.get_terminal_config().await;
 
         let shell = Self::resolve_shell_from_config(request.shell.as_deref(), &terminal_config);
@@ -1259,7 +1324,8 @@ impl TerminalManager {
             .or_else(|| terminal_config.cwd.clone().filter(|s| !s.trim().is_empty()));
         let cols = request.cols.unwrap_or(terminal_config.cols).max(1);
         let rows = request.rows.unwrap_or(terminal_config.rows).max(1);
-        let env_vars = terminal_config.env.clone();
+        let mut env_vars = terminal_config.env.clone();
+        env_vars.extend(extra_env);
 
         let id = Uuid::new_v4().to_string();
         let now = chrono::Utc::now();
@@ -1688,6 +1754,40 @@ impl TerminalManager {
         .await
     }
 
+    async fn screen_guard_violation(
+        &self,
+        conversation_id: &str,
+        terminal_id: &str,
+        require: Option<&TerminalScreenGuard>,
+        forbid: Option<&TerminalScreenGuard>,
+    ) -> Option<String> {
+        for (guard, must_match) in [(require, true), (forbid, false)] {
+            let Some(guard) = guard else { continue };
+            let probe = self
+                .request_terminal_screen_with_options(
+                    conversation_id,
+                    Some(terminal_id),
+                    screen_probe_options(guard.region),
+                )
+                .await;
+            // Fail closed: an unreadable screen cannot prove the precondition.
+            if probe.status != TerminalScreenStatus::Available {
+                return Some(format!(
+                    "the screen could not be read to verify the precondition ({})",
+                    probe.reason.as_deref().unwrap_or("unavailable")
+                ));
+            }
+            // A cut-off read could hide a modal, so it cannot prove the precondition either.
+            if probe.truncated {
+                return Some("the screen is too large to check in one read; add RowStart/RowEnd to the guard".to_string());
+            }
+            if let Some(reason) = screen_guard_mismatch(&probe.viewport_text, guard, must_match) {
+                return Some(reason);
+            }
+        }
+        None
+    }
+
     pub async fn write_terminal_with_options(
         &self,
         conversation_id: &str,
@@ -1838,6 +1938,26 @@ impl TerminalManager {
             );
         }
 
+        if let Some(reason) = self
+            .screen_guard_violation(
+                conversation_id,
+                &terminal_id,
+                options.require_screen.as_ref(),
+                options.forbid_screen.as_ref(),
+            )
+            .await
+        {
+            return make_err(
+                Some(terminal_id),
+                TerminalWriteStatus::PreconditionFailed,
+                target.resolution,
+                target.candidates,
+                Some(format!("Refused write: {reason}. No input was sent; re-read the screen and re-plan.")),
+                Some(actual_buffer),
+                idle_ms,
+            );
+        }
+
         let mut initial_data = String::new();
         if let Some(data) = options.data.filter(|d| !d.is_empty()) {
             match decode_terminal_escapes(data) {
@@ -1970,7 +2090,13 @@ impl TerminalManager {
             .filter(|ms| *ms > 0)
             .map(|_| self.enter_fast_sync(&terminal_id));
 
-        for (idx, chunk) in plan.into_iter().enumerate() {
+        let mut queue: std::collections::VecDeque<ExecChunk> = plan.into();
+        let mut next_idx = 0usize;
+        let mut on_timeout_fired = false;
+        let mut timeout_reason: Option<String> = None;
+        while let Some(chunk) = queue.pop_front() {
+            let idx = next_idx;
+            next_idx += 1;
             match chunk {
                 ExecChunk::WaitUntil(trigger) => {
                     if trigger.pattern.is_empty() {
@@ -2137,15 +2263,7 @@ impl TerminalManager {
                             .request_terminal_screen_with_options(
                                 conversation_id,
                                 Some(&terminal_id),
-                                TerminalScreenOptions {
-                                    max_chars: 16_000,
-                                    since_fingerprint: None,
-                                    include_row_numbers: false,
-                                    trim_trailing_spaces: true,
-                                    region: trigger.region,
-                                    skip_cache: true,
-                                    find_pattern: None,
-                                },
+                                screen_probe_options(trigger.region),
                             )
                             .await;
                         if probe.status == TerminalScreenStatus::Available
@@ -2166,6 +2284,37 @@ impl TerminalManager {
 
                         let now = std::time::Instant::now();
                         if now >= deadline {
+                            let withheld = match options.forbid_screen.as_ref() {
+                                Some(g) if options.on_timeout.is_some_and(|k| !k.is_empty()) => {
+                                    self.screen_guard_violation(conversation_id, &terminal_id, None, Some(g)).await
+                                }
+                                _ => None,
+                            };
+                            if let Some(cleanup) = options
+                                .on_timeout
+                                .filter(|k| !k.is_empty())
+                                .filter(|_| withheld.is_none())
+                            {
+                                on_timeout_fired = true;
+                                trigger_matched = Some(false);
+                                trigger_waited_ms = Some(
+                                    trigger_waited_ms
+                                        .unwrap_or(0)
+                                        .saturating_add(started.elapsed().as_millis() as u64),
+                                );
+                                timeout_reason = Some(format!(
+                                    "WaitUntil pattern {:?} did not match rendered screen within {} ms (remaining keys skipped; OnTimeout keys sent)",
+                                    trigger.pattern,
+                                    timeout.as_millis()
+                                ));
+                                queue.clear();
+                                queue.push_back(ExecChunk::Payload {
+                                    raw_prefix: String::new(),
+                                    keys: cleanup.to_vec(),
+                                    hud: format!("OnTimeout {}", format_agent_input_summary(None, Some(cleanup))),
+                                });
+                                break;
+                            }
                             let buf = self
                                 .get_terminal_modes(&terminal_id)
                                 .await
@@ -2179,9 +2328,13 @@ impl TerminalManager {
                                 candidates: target.candidates,
                                 bytes_written: total_bytes_written,
                                 reason: Some(format!(
-                                    "WaitUntil pattern {:?} did not match rendered screen within {} ms (remaining keys skipped)",
+                                    "WaitUntil pattern {:?} did not match rendered screen within {} ms (remaining keys skipped{})",
                                     trigger.pattern,
-                                    timeout.as_millis()
+                                    timeout.as_millis(),
+                                    withheld
+                                        .as_deref()
+                                        .map(|w| format!("; OnTimeout keys withheld because {w}"))
+                                        .unwrap_or_default()
                                 )),
                                 active_buffer: Some(buf),
                                 human_idle_ms: idle,
@@ -2412,8 +2565,8 @@ impl TerminalManager {
                     // when it is the last step in the plan so fast TUI redraws cannot race
                     // ahead of the waiter, and record the write timestamp so stale pre-write
                     // debounced flushes are skipped.
-                    if final_payload_is_tail
-                        && Some(idx) == last_payload_idx
+                    if ((final_payload_is_tail && Some(idx) == last_payload_idx)
+                        || (on_timeout_fired && queue.is_empty()))
                         && wait_ms.is_some_and(|ms| ms > 0)
                     {
                         final_write_started_ms =
@@ -2492,7 +2645,7 @@ impl TerminalManager {
 
         // Handle wait-only or trailing-Wait/Until plans cleanly so WaitForChangeMs
         // waits for changes after the final step rather than stale earlier flushes.
-        if !final_payload_is_tail && wait_ms.is_some_and(|ms| ms > 0) {
+        if !final_payload_is_tail && !on_timeout_fired && wait_ms.is_some_and(|ms| ms > 0) {
             final_write_started_ms = Some(chrono::Utc::now().timestamp_millis().max(0) as u64);
             screen_change_rx = self
                 .screen_changes
@@ -2581,11 +2734,15 @@ impl TerminalManager {
 
         TerminalWriteResult {
             terminal_id: Some(terminal_id),
-            status: TerminalWriteStatus::Written,
+            status: if timeout_reason.is_some() {
+                TerminalWriteStatus::TriggerTimeout
+            } else {
+                TerminalWriteStatus::Written
+            },
             resolution: target.resolution,
             candidates: target.candidates,
             bytes_written: total_bytes_written,
-            reason: None,
+            reason: timeout_reason,
             active_buffer: Some(latest_buffer),
             human_idle_ms: idle_ms,
             trigger_matched,
