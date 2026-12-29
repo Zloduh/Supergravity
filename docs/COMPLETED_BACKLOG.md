@@ -27,3 +27,18 @@ All items through v0.1.40 have been released.
 - **Change:** Terminals spawned by `open_terminal` and by the Terminal tab get `SUPERGRAVITY_MODEL` = the conversation's model, falling back to the default model, then the active provider's first model. One shared `AgentEngine::terminal_env` serves both spawn paths.
 - **Evidence:** `spawn_terminal_with_env_exposes_supergravity_model` and `pick_model` unit tests; live check on the dev build (2026-12-29): a Terminal-tab shell printed `[unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M]`, and the spawn log showed the same value.
 - **Target:** `v0.1.41`.
+
+### Retry a failed prompt + Up-arrow prompt recall
+- **Change:** A **Retry** button (on hover, next to Copy) on the last prompt when no reply came back; it resends text and images without a duplicate prompt. The assistant-side Retry now goes through the same `retryLastPrompt`, so it no longer duplicates the prompt either. The backend drops the already-saved copy (`drop_retried_prompt`) only when the last saved user message matches. Composer ↑/↓ cycles the conversation's earlier prompts, restores the draft, never while the slash picker is open, and resets on chat switch.
+- **Evidence:** `promptHistory.test.ts` (3), `retryLastPrompt` store tests (3, incl. `retry: true` reaching `start_agent_task`), `drop_retried_prompt` Rust test; live checks on the dev build (2026-12-29): ↑ recall, Retry on a failed prompt (prompt shown once), Retry under a reply. Audit: 1 fixed (history reset on chat switch), 1 known issue, 1 test added.
+- **Target:** `v0.1.41`.
+
+### Artifact viewer: PDF preview verified
+- **Change:** Stages 0–4 and 6 shipped earlier; the remaining open check was PDF preview in a real Tauri webview.
+- **Evidence:** PDF preview renders in the dev build on macOS (2026-12-29); `artifact_tests` 8/8.
+- **Target:** `v0.1.41`.
+
+### Terminal vision capture auto-trim and 1288x952 OCR floor cap
+- **Change:** Auto-trim blank trailing margins on uncropped `capture_terminal_image` snapshots while preserving true 0-based rulers, and lower the capture cap from `2400×1800` (`8×18` / `13px`) to `1288×952` (`7×15` / `11px`, 28px-patch aligned) based on empirical `k9s` resolution sweep benchmarking.
+- **Evidence:** `terminalScreenSnapshot.test.ts` (`153/153` frontend tests pass), `npx tsc --noEmit`, `npm run build`.
+- **Target:** `v0.1.41`.

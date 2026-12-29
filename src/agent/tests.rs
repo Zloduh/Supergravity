@@ -1950,6 +1950,7 @@ async fn start_agent_task_rejects_concurrent_turn_on_same_conversation() {
 
     let err = engine
         .start_agent_task(StartAgentTaskRequest {
+            retry: false,
             conversation_id: Some(conv.id),
             prompt: "second".to_string(),
             images: vec![],
@@ -4481,6 +4482,7 @@ async fn slash_plan_forces_plan_review_without_artifact_metadata() {
 
     let task = engine
         .start_agent_task(StartAgentTaskRequest {
+            retry: false,
             conversation_id: None,
             prompt: "/plan add dark mode".to_string(),
             system_prompt: None,
@@ -4544,6 +4546,7 @@ async fn slash_teamwork_swarm_and_browser_force_orchestration_pack() {
 
         let task = engine
             .start_agent_task(StartAgentTaskRequest {
+                retry: false,
                 conversation_id: None,
                 prompt: prompt.to_string(),
                 system_prompt: None,
@@ -4595,6 +4598,7 @@ async fn slash_schedule_nudges_only_when_no_task_created() {
 
         let task = engine
             .start_agent_task(StartAgentTaskRequest {
+                retry: false,
                 conversation_id: None,
                 prompt: "/schedule remind me daily".to_string(),
                 system_prompt: None,
@@ -4676,6 +4680,7 @@ async fn slash_schedule_nudges_only_when_no_task_created() {
 
         let task = engine
             .start_agent_task(StartAgentTaskRequest {
+                retry: false,
                 conversation_id: None,
                 prompt: "/schedule remind me daily".to_string(),
                 system_prompt: None,
@@ -4729,6 +4734,7 @@ async fn slash_schedule_nudges_only_when_no_task_created() {
 
         let task = engine
             .start_agent_task(StartAgentTaskRequest {
+                retry: false,
                 conversation_id: None,
                 prompt: "/schedule remind me daily".to_string(),
                 system_prompt: None,
@@ -4784,6 +4790,7 @@ async fn slash_learn_gates_boundary_and_nudges_without_write() {
 
         let task = engine
             .start_agent_task(StartAgentTaskRequest {
+                retry: false,
                 conversation_id: None,
                 prompt: "/learn always use TS".to_string(),
                 system_prompt: None,
@@ -4850,6 +4857,7 @@ async fn slash_learn_gates_boundary_and_nudges_without_write() {
 
         let task = engine
             .start_agent_task(StartAgentTaskRequest {
+                retry: false,
                 conversation_id: None,
                 prompt: "/learn always use TS".to_string(),
                 system_prompt: None,
@@ -4888,6 +4896,7 @@ async fn slash_grill_me_goal_and_boost_wire_prompts_and_inventory() {
 
         let task = engine
             .start_agent_task(StartAgentTaskRequest {
+                retry: false,
                 conversation_id: None,
                 prompt: prompt.to_string(),
                 system_prompt: None,
@@ -4925,6 +4934,7 @@ async fn slash_compact_preserves_compact_and_stop_routing() {
 
         let task = engine
             .start_agent_task(StartAgentTaskRequest {
+                retry: false,
                 conversation_id: None,
                 prompt: prompt.to_string(),
                 system_prompt: None,
@@ -4958,6 +4968,7 @@ async fn slash_compact_preserves_compact_and_stop_routing() {
 
         let task = engine
             .start_agent_task(StartAgentTaskRequest {
+                retry: false,
                 conversation_id: None,
                 prompt: "/Compact continue work".to_string(),
                 system_prompt: None,

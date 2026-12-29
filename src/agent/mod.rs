@@ -776,6 +776,8 @@ pub struct StartAgentTaskRequest {
     pub worktree_mode: Option<crate::config::WorktreeMode>,
     #[serde(default)]
     pub referenced_conversations: Vec<ConversationReference>,
+    #[serde(default)]
+    pub retry: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1087,6 +1089,9 @@ impl AgentEngine {
                     let is_compact_request =
                         AgentEngineInner::parse_compact_command(&request.prompt).is_some();
                     if !is_compact_request {
+                        if request.retry {
+                            drop_retried_prompt(&mut c.messages, &request.prompt);
+                        }
                         if c.messages.is_empty() && c.title == "New Conversation" {
                             c.title = request.prompt.chars().take(48).collect();
                         }
@@ -1615,6 +1620,7 @@ impl AgentEngine {
     pub async fn send_message(&self, request: SendMessageRequest) -> Result<Conversation> {
         let _task = self
             .start_agent_task(StartAgentTaskRequest {
+                retry: false,
                 conversation_id: Some(request.conversation_id.clone()),
                 prompt: request.content,
                 images: request.images,
@@ -2347,6 +2353,7 @@ impl AgentEngine {
 
             let started = self
                 .start_agent_task(StartAgentTaskRequest {
+                    retry: false,
                     conversation_id: reuse_conv_id.clone(),
                     prompt: formatted_prompt,
                     images: vec![],
@@ -2456,6 +2463,7 @@ fn spawn_delayed_agent_task(
         }
         if let Err(error) = engine_clone
             .start_agent_task(StartAgentTaskRequest {
+                retry: false,
                 conversation_id,
                 prompt: format!("[Scheduled Timer Fired] {}", prompt),
                 images: vec![],
@@ -5699,5 +5707,40 @@ mod pick_model_tests {
     fn skips_missing_and_blank_models() {
         assert_eq!(super::pick_model([None, Some(" ".into()), Some("d".into())]), Some("d".into()));
         assert_eq!(super::pick_model::<2>([None, None]), None);
+    }
+}
+
+// Retry resends a prompt the backend may already have saved; drop that copy and its partial reply.
+pub(crate) fn drop_retried_prompt(messages: &mut Vec<ConversationMessage>, prompt: &str) {
+    if let Some(i) = messages.iter().rposition(|m| m.role == "user") {
+        if messages[i].content == prompt {
+            messages.truncate(i);
+        }
+    }
+}
+
+#[cfg(test)]
+mod drop_retried_prompt_tests {
+    use super::*;
+    fn m(role: &str, content: &str) -> ConversationMessage {
+        ConversationMessage {
+            id: content.into(),
+            role: role.into(),
+            content: content.into(),
+            images: vec![],
+            reasoning_content: None,
+            created_at: Utc::now(),
+            tool_calls: None,
+            tool_call_id: None,
+            tool_name: None,
+        }
+    }
+    #[test]
+    fn drops_saved_prompt_and_reply_only_when_it_matches() {
+        let mut v = vec![m("user", "a"), m("assistant", "x"), m("user", "b"), m("assistant", "y")];
+        drop_retried_prompt(&mut v, "b");
+        assert_eq!(v.iter().map(|x| x.content.as_str()).collect::<Vec<_>>(), ["a", "x"]);
+        drop_retried_prompt(&mut v, "never saved");
+        assert_eq!(v.len(), 2);
     }
 }

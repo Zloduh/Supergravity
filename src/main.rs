@@ -205,6 +205,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let task = agent_engine
                     .start_agent_task(supergravity::agent::StartAgentTaskRequest {
+                        retry: false,
                         conversation_id: None,
                         prompt,
                         images: vec![],

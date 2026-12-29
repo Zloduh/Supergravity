@@ -956,3 +956,31 @@ describe('conversationStore', () => {
     cleanup();
   });
 });
+
+describe('retryLastPrompt', () => {
+  const seed = (messages: any[]) => {
+    const conv = { id: 'c1', title: 't', messages, created_at: '', updated_at: '' } as any;
+    useConversationStore.setState({ conversations: [conv], activeConversationId: 'c1', activeConversation: conv, isStreaming: false, error: 'boom' });
+  };
+  const users = () => useConversationStore.getState().conversations[0].messages.filter((m: any) => m.role === 'user');
+  it('resends a failed prompt without duplicating it', async () => {
+    seed([{ id: 'u1', role: 'user', content: 'hi', created_at: '' }]);
+    await useConversationStore.getState().retryLastPrompt();
+    assert.deepEqual(users().map((m: any) => m.content), ['hi']);
+  });
+  it('regenerate drops the old reply and keeps one prompt', async () => {
+    seed([{ id: 'u1', role: 'user', content: 'hi', created_at: '' }, { id: 'a1', role: 'assistant', content: 'old', created_at: '' }]);
+    await useConversationStore.getState().regenerateLastResponse();
+    const msgs = useConversationStore.getState().conversations[0].messages;
+    assert.deepEqual(users().map((m: any) => m.content), ['hi']);
+    assert.ok(!msgs.some((m: any) => m.content === 'old'));
+  });
+  it('tells the backend it is a retry', async () => {
+    seed([{ id: 'u1', role: 'user', content: 'hi', created_at: '' }]);
+    env.invocations.length = 0;
+    await useConversationStore.getState().retryLastPrompt();
+    const start = env.invocations.find((i: any) => i.cmd === 'start_agent_task');
+    assert.ok(start, 'start_agent_task was not invoked');
+    assert.equal(JSON.stringify(start.args).includes('"retry":true'), true);
+  });
+});

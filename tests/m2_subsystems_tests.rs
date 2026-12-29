@@ -517,6 +517,7 @@ async fn agent_engine_synchronous_user_message_scoped_provider_and_brain_isolati
     // Also test start_agent_task directly without existing conversation
     let direct_task = agent
         .start_agent_task(StartAgentTaskRequest {
+            retry: false,
             conversation_id: None,
             prompt: "Direct task".to_string(),
             images: vec![],

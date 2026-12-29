@@ -44,6 +44,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { cn } from '../utils/cn';
+import { userPrompts, stepHistory, isFailedTurn } from '../utils/promptHistory';
 import { isLinux, isTauri } from '../utils/tauri';
 import * as agentIpc from '../ipc/agent';
 import {
@@ -664,6 +665,7 @@ export function MainContent() {
     setActiveConversation,
     sendMessage,
     regenerateLastResponse,
+    retryLastPrompt,
     stopActiveConversation,
     createConversation,
     setConversationReasoningEffort,
@@ -883,8 +885,15 @@ export function MainContent() {
     el.style.height = `${Math.min(180, Math.max(48, el.scrollHeight))}px`;
   };
 
+  const [historyIndex, setHistoryIndex] = useState(-1);
+  const historyDraft = useRef('');
+  useEffect(() => {
+    setHistoryIndex(-1);
+  }, [activeConversationId]);
+
   const handleInputChange = (val: string) => {
     setInput(val);
+    setHistoryIndex(-1);
     const isSlash = val.startsWith('/') && !val.includes(' ');
     setShowSlashPicker(isSlash);
     if (isSlash) {
@@ -1035,6 +1044,7 @@ export function MainContent() {
     // running halts the active task immediately instead of queuing advisory text.
     if (isStreaming && attachments.length === 0 && isStopIntentMessage(rawPrompt)) {
       setInput('');
+      setHistoryIndex(-1);
       setShowSlashPicker(false);
       setShowFilePicker(false);
       if (textareaRef.current) {
@@ -1535,6 +1545,26 @@ export function MainContent() {
                     )}
                     <span>{copiedMsgId === message.id ? 'Copied' : 'Copy'}</span>
                   </button>
+                  {isFailedTurn(activeConversation?.messages ?? [], isStreaming) &&
+                    activeConversation?.messages[activeConversation.messages.length - 1]?.id === message.id && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          retryLastPrompt(
+                            activeConversationId || undefined,
+                            activeProviderId || undefined,
+                            selectedModel || undefined,
+                            activeConversation?.workspace_path || activeWorkspace
+                          )
+                        }
+                        className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-white/5 hover:text-gray-200 transition-colors"
+                        aria-label="Retry prompt"
+                        title="Retry prompt"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Retry</span>
+                      </button>
+                    )}
                 </div>
               </div>
             );
@@ -2105,6 +2135,28 @@ export function MainContent() {
                   e.preventDefault();
                   e.currentTarget.blur();
                   return;
+                }
+                if (
+                  !showSlashPicker &&
+                  !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey &&
+                  (e.key === 'ArrowUp' || e.key === 'ArrowDown')
+                ) {
+                  const el = e.currentTarget;
+                  const onEdge =
+                    e.key === 'ArrowUp'
+                      ? !el.value.slice(0, el.selectionStart).includes('\n')
+                      : !el.value.slice(el.selectionEnd).includes('\n');
+                  if (onEdge && (e.key === 'ArrowUp' || historyIndex >= 0)) {
+                    const prompts = userPrompts(activeConversation?.messages ?? []);
+                    const next = stepHistory(prompts, historyIndex, e.key);
+                    if (next !== historyIndex) {
+                      e.preventDefault();
+                      if (historyIndex === -1) historyDraft.current = el.value;
+                      setHistoryIndex(next);
+                      setInput(next === -1 ? historyDraft.current : prompts[next]);
+                      return;
+                    }
+                  }
                 }
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();

@@ -4,6 +4,7 @@ import type {
 } from '../types';
 import {
   resolveScreenRegion,
+  type ScreenRegionBounds,
   type TerminalScreenCell,
   type TerminalScreenSource,
 } from './screenSnapshot';
@@ -79,23 +80,28 @@ export interface TerminalCanvasMetrics {
   height: number;
 }
 
+export const TERMINAL_IMAGE_MAX_WIDTH = 1288;
+export const TERMINAL_IMAGE_MAX_HEIGHT = 952;
+
 export function computeTerminalCanvasMetrics(
   cols: number,
   rows: number,
   includeRuler: boolean
 ): TerminalCanvasMetrics {
-  const maxWidth = 2400;
-  const maxHeight = 1800;
+  // Empirically tuned to the ~1200px long-edge VLM OCR floor and snapped to
+  // 28px patch boundaries (46x34 = 1,564 max patches vs 3,168+ at 2400x1800).
+  const maxWidth = TERMINAL_IMAGE_MAX_WIDTH;
+  const maxHeight = TERMINAL_IMAGE_MAX_HEIGHT;
   const safeCols = Math.max(1, cols);
   const safeRows = Math.max(1, rows);
-  const padX = 10;
-  const padY = 8;
-  const gutterLeft = includeRuler ? 34 : 0;
-  const gutterTop = includeRuler ? 20 : 0;
+  const padX = 8;
+  const padY = 6;
+  const gutterLeft = includeRuler ? 32 : 0;
+  const gutterTop = includeRuler ? 18 : 0;
 
-  const baseCellWidth = 8;
-  const baseCellHeight = 18;
-  const baseFontSize = 13;
+  const baseCellWidth = 7;
+  const baseCellHeight = 15;
+  const baseFontSize = 11;
 
   const availWidth = Math.max(64, maxWidth - padX * 2 - gutterLeft);
   const availHeight = Math.max(64, maxHeight - padY * 2 - gutterTop);
@@ -124,6 +130,90 @@ export function computeTerminalCanvasMetrics(
     gutterTop,
     width,
     height,
+  };
+}
+
+/**
+ * Auto-trim empty blank margins around terminal content when the caller did
+ * not specify an explicit crop region. Preserves true 0-based rowStart/colStart
+ * so rulers stay exact while avoiding wasting 70-90% of VLM vision tokens on
+ * empty black background on large viewports (e.g. 237x68).
+ */
+export function trimEmptyCaptureBounds(
+  source: TerminalScreenSource,
+  region: ScreenRegionBounds,
+  hasExplicitCrop: boolean
+): ScreenRegionBounds {
+  if (hasExplicitCrop) return region;
+  const buffer = source.buffer.active;
+  let minRow = Number.POSITIVE_INFINITY;
+  let maxRow = -1;
+  let minCol = Number.POSITIVE_INFINITY;
+  let maxCol = -1;
+
+  for (let row = region.rowStart; row <= region.rowEnd && row < source.rows; row += 1) {
+    const line = buffer.getLine(buffer.viewportY + row);
+    const fallbackText = line?.translateToString(false) ?? '';
+    for (let col = region.colStart; col <= region.colEnd && col < source.cols; col += 1) {
+      const cell = line?.getCell?.(col);
+      const ch = cell?.getChars ? cell.getChars() : fallbackText[col] ?? '';
+      const hasGlyph = ch.length > 0 && ch.trim().length > 0;
+      const hasBg = Boolean(cell?.isBgDefault && !cell.isBgDefault());
+      const hasInverse = Boolean(cell?.isInverse?.());
+      const isCursor = row === buffer.cursorY && col === buffer.cursorX;
+      if (hasGlyph || hasBg || hasInverse || isCursor) {
+        if (row < minRow) minRow = row;
+        if (row > maxRow) maxRow = row;
+        if (col < minCol) minCol = col;
+        if (col > maxCol) maxCol = col;
+      }
+    }
+  }
+
+  if (maxRow < 0 || maxCol < 0) {
+    const fallbackRowEnd = Math.min(region.rowEnd, region.rowStart + 23);
+    const fallbackColEnd = Math.min(region.colEnd, region.colStart + 79);
+    const isCropped =
+      region.rowStart > 0 ||
+      fallbackRowEnd < source.rows - 1 ||
+      region.colStart > 0 ||
+      fallbackColEnd < source.cols - 1;
+    return {
+      rowStart: region.rowStart,
+      rowEnd: fallbackRowEnd,
+      colStart: region.colStart,
+      colEnd: fallbackColEnd,
+      isCropped,
+      regionKey: `${region.rowStart}:${fallbackRowEnd}:${region.colStart}:${fallbackColEnd}`,
+    };
+  }
+
+  // Keep origin anchored at 0 when content starts near top/left; trim large blank margins.
+  const rowStart = minRow <= 4 ? region.rowStart : Math.max(region.rowStart, minRow - 1);
+  const colStart = minCol <= 4 ? region.colStart : Math.max(region.colStart, minCol - 1);
+  const minSpanRows = Math.min(source.rows, 6);
+  const minSpanCols = Math.min(source.cols, 24);
+  const rowEnd = Math.min(
+    region.rowEnd,
+    Math.max(maxRow + 1, rowStart + minSpanRows - 1)
+  );
+  const colEnd = Math.min(
+    region.colEnd,
+    Math.max(maxCol + 1, colStart + minSpanCols - 1)
+  );
+  const isCropped =
+    rowStart > 0 ||
+    rowEnd < Math.max(0, source.rows - 1) ||
+    colStart > 0 ||
+    colEnd < Math.max(0, source.cols - 1);
+
+  return {
+    rowStart,
+    rowEnd,
+    colStart,
+    colEnd,
+    isCropped,
+    regionKey: `${rowStart}:${rowEnd}:${colStart}:${colEnd}`,
   };
 }
 
@@ -285,7 +375,16 @@ export function renderTerminalScreenToImage(
   }
 
   const includeRuler = Boolean(request.include_ruler);
-  const region = resolveScreenRegion(source.rows, source.cols, request);
+  const hasExplicitCrop =
+    (request.row_start !== null && request.row_start !== undefined) ||
+    (request.row_end !== null && request.row_end !== undefined) ||
+    (request.col_start !== null && request.col_start !== undefined) ||
+    (request.col_end !== null && request.col_end !== undefined);
+  const region = trimEmptyCaptureBounds(
+    source,
+    resolveScreenRegion(source.rows, source.cols, request),
+    hasExplicitCrop
+  );
   const cropRows = Math.max(1, region.rowEnd - region.rowStart + 1);
   const cropCols = Math.max(1, region.colEnd - region.colStart + 1);
   const metrics = computeTerminalCanvasMetrics(cropCols, cropRows, includeRuler);

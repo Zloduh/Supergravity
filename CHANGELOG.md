@@ -9,16 +9,20 @@ published.
 
 ### Summary
 
-Agents can now drive terminal apps more safely: `write_terminal` can check the screen before sending keys, send cleanup keys when a wait times out, and decode `\xHH` escapes. Opening a file in Workspace Files no longer jumps to the Artifacts tab, and terminals now know which model is driving them.
+You can now retry a failed prompt and recall earlier prompts with ↑, and agents can drive terminal apps more safely: `write_terminal` can check the screen before sending keys, send cleanup keys when a wait times out, and decode `\xHH` escapes. Opening a file in Workspace Files no longer jumps to the Artifacts tab, and terminals now know which model is driving them.
 
 ### Added
 
 - **Screen guards for `write_terminal` (`RequireScreen` / `ForbidScreen`):** the agent can make a key send depend on what is on screen right now (a regex, optionally limited to rows/columns). If the condition doesn't hold, nothing is sent and the call returns the new status `precondition_failed`, so a pause or confirm key can't fire in the wrong state and keys can't land in a popup. If the screen can't be read, the call refuses instead of guessing.
 - **`OnTimeout` cleanup keys for `write_terminal`:** up to 16 keys sent only when a `WaitUntil` or inline `Until:` step times out, for example `["Escape"]` to close a half-typed command bar or `["Ctrl+c"]` to stop `less +F`. The remaining keys are still skipped, so the app is not left mid-action. `ForbidScreen` also holds these keys back if a popup opened mid-call.
 - **`SUPERGRAVITY_MODEL` in terminals:** terminals opened by the agent or from the Terminal tab get an environment variable with the chat's model, so scripts and test harnesses can tell which model drives them.
+- **Retry a failed prompt:** when a send fails and no reply comes back, hover your prompt and press **Retry** next to Copy to resend it (text and images) without a duplicate.
+- **Prompt recall with ↑/↓:** in an empty composer, or with the cursor on the first line, ↑ brings back your earlier prompts in this chat and ↓ steps forward to your draft. Nothing is sent until you press Enter.
+- **Faster, auto-trimmed terminal vision (`capture_terminal_image`):** uncropped terminal captures now auto-trim empty blank margins (keeping exact 0-based ruler coordinates) and cap resolution at `1288×952` (`7×15` cell / `11px` font, 28px-patch aligned), cutting vision token load significantly on large terminals without losing text legibility.
 
 ### Fixed
 
+- **Retry under a reply no longer duplicates your prompt:** it replaces the old reply and keeps a single copy of the prompt.
 - **`write_terminal` `Data` now decodes `\xHH` escapes (ASCII `00`-`7F`):** `\x1b` used to arrive as 4 typed characters with no error, for example landing in a TUI's text box when the agent meant Escape. Invalid or non-ASCII forms such as `\xZZ` and `\xC3` still pass through unchanged, and `\\x1b` still sends the literal text.
 - **Workspace Files keeps you on the Files tab:** clicking, creating, renaming or saving a file in Workspace Files no longer switches the pane to Artifacts and hides the folder tree. Artifact cards in chat still open the Artifacts tab.
 
@@ -32,6 +36,8 @@ Agents can now drive terminal apps more safely: `write_terminal` can check the s
 
 ### Known issues
 
+- Retry resends the prompt text and images but not the excerpts of referenced conversations; the conversation still keeps its references.
+- The PDF preview in Artifacts was checked on macOS only.
 - The path where `ForbidScreen` withholds `OnTimeout` keys because a popup opened mid-call is verified by code review only, not by an automated or live test.
 
 ## [0.1.40] - 2026-12-28

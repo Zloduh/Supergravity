@@ -102,6 +102,7 @@ export interface StartAgentTaskRequest {
   project_id?: string | null;
   worktree_mode?: WorktreeMode | null;
   referenced_conversations?: ConversationReference[];
+  retry?: boolean;
 }
 
 export interface SendMessageRequest {

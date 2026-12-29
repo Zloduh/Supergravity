@@ -13,6 +13,9 @@ const {
   resolveCellColorHex,
   computeTerminalCanvasMetrics,
   drawBlockElementGlyph,
+  TERMINAL_IMAGE_MAX_WIDTH,
+  TERMINAL_IMAGE_MAX_HEIGHT,
+  trimEmptyCaptureBounds,
 } = await import('../../src/terminal/screenImage.ts');
 
 describe('terminal screen snapshots', () => {
@@ -450,12 +453,80 @@ describe('compact diff, indexed rows, and canvas image helpers', () => {
     assert.ok(withRuler.width > noRuler.width);
     assert.ok(withRuler.height > noRuler.height);
 
-    // Ultrawide + tall terminal scales cell dimensions so every col and row fits inside 2400x1800.
+    // Ultrawide + tall terminal scales cell dimensions so every col and row fits inside the
+    // empirically tuned VLM OCR cap (1288x952, 28px-patch aligned) without clipping.
     const huge = computeTerminalCanvasMetrics(350, 120, true);
-    assert.ok(huge.width <= 2400);
-    assert.ok(huge.height <= 1800);
+    assert.ok(huge.width <= TERMINAL_IMAGE_MAX_WIDTH);
+    assert.ok(huge.height <= TERMINAL_IMAGE_MAX_HEIGHT);
+    assert.equal(TERMINAL_IMAGE_MAX_WIDTH % 28, 0);
+    assert.equal(TERMINAL_IMAGE_MAX_HEIGHT % 28, 0);
     assert.ok(huge.padX * 2 + huge.gutterLeft + 350 * huge.cellWidth <= huge.width + 1);
     assert.ok(huge.padY * 2 + huge.gutterTop + 120 * huge.cellHeight <= huge.height + 1);
+  });
+
+  it('auto-trims empty margins on uncropped captures while preserving explicit crop bounds', () => {
+    const rows = 68;
+    const cols = 237;
+    // Simulate a 237x68 terminal with k9s content only in rows 0..23, cols 0..104.
+    const source = {
+      rows,
+      cols,
+      buffer: {
+        active: {
+          viewportY: 0,
+          cursorX: 10,
+          cursorY: 23,
+          type: 'alternate' as const,
+          getLine(idx: number) {
+            const text =
+              idx <= 23 ? `${'x'.repeat(105)}`.padEnd(cols, ' ') : ' '.repeat(cols);
+            return {
+              translateToString: () => text,
+              getCell(col: number) {
+                const ch = text[col] ?? ' ';
+                return {
+                  getChars: () => ch,
+                  getWidth: () => 1,
+                  getFgColor: () => 7,
+                  isFgDefault: () => true,
+                  isBgDefault: () => true,
+                  isInverse: () => 0,
+                };
+              },
+            };
+          },
+        },
+      },
+      getSelection: () => '',
+    };
+
+    const fullRegion = {
+      rowStart: 0,
+      rowEnd: rows - 1,
+      colStart: 0,
+      colEnd: cols - 1,
+      isCropped: false,
+      regionKey: `0:${rows - 1}:0:${cols - 1}`,
+    };
+
+    const trimmed = trimEmptyCaptureBounds(source, fullRegion, false);
+    assert.equal(trimmed.rowStart, 0);
+    assert.equal(trimmed.colStart, 0);
+    assert.equal(trimmed.rowEnd, 24);
+    assert.equal(trimmed.colEnd, 105);
+
+    // Explicit crops must never be altered by auto-trim.
+    const explicit = trimEmptyCaptureBounds(source, fullRegion, true);
+    assert.deepEqual(explicit, fullRegion);
+
+    // Trimmed k9s capture fits in far fewer pixels/patches than a full 237x68 capture.
+    const trimmedMetrics = computeTerminalCanvasMetrics(
+      trimmed.colEnd - trimmed.colStart + 1,
+      trimmed.rowEnd - trimmed.rowStart + 1,
+      true
+    );
+    assert.ok(trimmedMetrics.width < 900);
+    assert.ok(trimmedMetrics.height < 500);
   });
 
   it('detects inverse and distinct-bg TUI selection bars while ignoring uniform canvas backgrounds', () => {

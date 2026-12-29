@@ -101,9 +101,16 @@ interface ConversationState {
     projectId?: string | null,
     worktreeMode?: WorktreeMode | null,
     images?: string[],
-    referencedConversations?: Array<{ conversation_id: string; excerpt?: string | null }>
+    referencedConversations?: Array<{ conversation_id: string; excerpt?: string | null }>,
+    retry?: boolean
   ) => Promise<void>;
   regenerateLastResponse: (
+    conversationId?: string,
+    providerId?: string,
+    model?: string,
+    workspacePath?: string
+  ) => Promise<void>;
+  retryLastPrompt: (
     conversationId?: string,
     providerId?: string,
     model?: string,
@@ -915,7 +922,8 @@ export const useConversationStore = create<ConversationState>((set, get) => {
       projectId,
       worktreeMode,
       images: string[] = [],
-      referencedConversations: Array<{ conversation_id: string; excerpt?: string | null }> = []
+      referencedConversations: Array<{ conversation_id: string; excerpt?: string | null }> = [],
+      retry = false
     ) => {
       const stateSnapshot = get();
       if (
@@ -1010,6 +1018,7 @@ export const useConversationStore = create<ConversationState>((set, get) => {
           project_id: projectId ?? null,
           worktree_mode: effectiveMode ?? null,
           referenced_conversations: referencedConversations,
+          retry,
         });
         set((state) => ({
           tasks: upsertTask(state.tasks, task),
@@ -1020,29 +1029,46 @@ export const useConversationStore = create<ConversationState>((set, get) => {
       }
     },
 
-    regenerateLastResponse: async (conversationId, providerId, model, workspacePath) => {
+    regenerateLastResponse: (conversationId, providerId, model, workspacePath) =>
+      get().retryLastPrompt(conversationId, providerId, model, workspacePath),
+
+    retryLastPrompt: async (conversationId, providerId, model, workspacePath) => {
       const targetId = conversationId || get().activeConversationId;
       if (!targetId) {
-        set({ error: 'No active conversation to regenerate' });
+        set({ error: 'No active conversation to retry' });
         return;
       }
       const conv = get().conversations.find((c) => c.id === targetId);
-      const lastUserMessage = [...(conv?.messages || [])]
-        .reverse()
-        .find((m) => m.role === 'user');
-      if (!lastUserMessage) {
-        set({ error: 'No user message found to regenerate' });
+      const messages = conv?.messages || [];
+      const idx = messages.map((m) => m.role).lastIndexOf('user');
+      if (!conv || idx < 0) {
+        set({ error: 'No user message found to retry' });
         return;
       }
+      const last = messages[idx];
+      set((state) => {
+        const updated = state.conversations.map((c) =>
+          c.id === targetId ? { ...c, messages: c.messages.slice(0, idx) } : c
+        );
+        return {
+          conversations: updated,
+          activeConversation:
+            state.activeConversationId === targetId
+              ? updated.find((c) => c.id === targetId) || state.activeConversation
+              : state.activeConversation,
+        };
+      });
       await get().sendMessage(
         targetId,
-        lastUserMessage.content,
+        last.content,
         providerId,
         model,
         workspacePath,
-        conv?.project_id ?? null,
-        conv?.worktree_mode ?? get().activeWorktreeMode,
-        lastUserMessage.images ?? []
+        conv.project_id ?? null,
+        conv.worktree_mode ?? get().activeWorktreeMode,
+        last.images ?? [],
+        [],
+        true
       );
     },
 
