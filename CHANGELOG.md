@@ -5,6 +5,31 @@ release workflow publishes the matching version entry and appends download
 formats; a tag without a matching entry fails before a GitHub Release is
 published.
 
+## [0.1.42] - 2026-12-30
+
+### Summary
+
+Working with files in chat is smoother: the `@` picker finds files anywhere in your workspace, you can drag files from Finder or the workspace tree into the composer, and a new **Add to Chat** action marks files for the conversation. The workspace tree no longer collapses while a reply streams, and terminals (including running TUI apps) survive a page reload.
+
+### Added
+
+- **Add to Chat from the workspace tree:** hover a file and press the chat icon, or right-click it and choose **Add to Chat**, to insert an `@path` mention. Files already mentioned in your message show a blue dot; choose **Remove from Chat** to take them out.
+- **Drag files into the composer:** drag a file from the workspace tree to add an `@path` mention, or drag a file from Finder to attach it.
+
+### Fixed
+
+- **`@` picker finds nested files:** typing `@MainCon` now offers `src/components/MainContent.tsx`, not just top-level folders. Ignored paths stay hidden. Use ↑/↓ to move, Enter or Tab to pick, Esc to close.
+- **Workspace tree keeps its state:** expanded folders and the selection no longer reset every time the chat updates. They reset only when you switch workspace.
+- **Terminals survive a page reload:** after **Reload**, running terminals (and TUI apps in them) reappear with their recent output, and the side pane reopens on the tab you had open.
+- **Dropping a file outside the composer** no longer opens it in the app window.
+- **Right-click menu in the workspace tree** now appears.
+
+### Known issues
+
+- Drag and drop was verified on macOS only. Linux keeps the native drop handler; Windows now uses the web drop path and is not yet verified on a Windows host.
+- A restored terminal replays at most its last 250 KB of output.
+- Context chips and multi-select **Add N to Chat** are not included yet.
+
 ## [0.1.41] - 2026-12-29
 
 ### Summary
