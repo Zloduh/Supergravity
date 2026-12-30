@@ -1,0 +1,13 @@
+# Frontend files hot-reload through Vite; restarting the Rust app for them kills live terminals.
+*.ts
+*.tsx
+*.css
+*.html
+/*.md
+docs/
+Doc/
+tests/
+e2e/
+.agents/
+node_modules/
+dist/

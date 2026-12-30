@@ -142,6 +142,7 @@ function App() {
           return;
         }
         cleanupTerminalListeners = releaseTerminalListeners;
+        void useTerminalStore.getState().fetchTerminals();
 
         await Promise.all([
           fetchConfig(),

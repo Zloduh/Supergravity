@@ -1,4 +1,7 @@
 import { useState, useRef, useMemo, useEffect } from 'react';
+import { listDir as listDirIpc } from '../ipc/fs';
+import { rankWorkspaceFiles } from '../utils/chatContext';
+import type { DirEntry } from '../types';
 import {
   filterPendingForConversation,
   useConversationStore,
@@ -744,6 +747,8 @@ export function MainContent() {
   const [showFilePicker, setShowFilePicker] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [fileFilter, setFileFilter] = useState('');
+  const [mentionFiles, setMentionFiles] = useState<{ root: string; entries: DirEntry[] } | null>(null);
+  const [mentionSel, setMentionSel] = useState(0);
   const [attachments, setAttachments] = useState<
     Array<{ name: string; type: string; content: string; isImage: boolean }>
   >([]);
@@ -807,16 +812,18 @@ export function MainContent() {
     const items: Array<{ category: string; label: string; value: string; sub: string }> = [];
 
     // 1. Files & Folders
-    for (const f of workspaceFiles) {
-      if (!q || f.name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q)) {
-        items.push({
-          category: f.is_dir ? 'Folder' : 'File',
-          label: f.name,
-          value: f.path,
-          sub: f.path,
-        });
-      }
-      if (items.length >= 6) break;
+    for (const f of rankWorkspaceFiles(
+      mentionFiles?.entries ?? workspaceFiles,
+      fileFilter,
+      mentionFiles?.root ?? '',
+      6
+    )) {
+      items.push({
+        category: f.is_dir ? 'Folder' : 'File',
+        label: f.name,
+        value: f.path,
+        sub: f.rel,
+      });
     }
 
     // 2. Project Folders
@@ -871,6 +878,7 @@ export function MainContent() {
     return items.slice(0, 10);
   }, [
     workspaceFiles,
+    mentionFiles,
     fileFilter,
     activeProject?.folders,
     conversations,
@@ -903,14 +911,23 @@ export function MainContent() {
     const atMatch = /(?:^|\s)@([^\s]*)$/.exec(val);
     if (atMatch) {
       setFileFilter(atMatch[1] || '');
-      setShowFilePicker(true);
-      if (workspaceFiles.length === 0) {
+      setMentionSel(0);
+      if (!showFilePicker) {
         const effectiveWs =
           activeConversation?.workspace_path ||
           activeProject?.folders?.[0]?.path ||
           activeWorkspace;
-        fetchWorkspaceFiles(effectiveWs, false);
+        if (effectiveWs) {
+          listDirIpc({
+            path: effectiveWs,
+            recursive: true,
+            ignore_patterns: useAppStore.getState().config.workspace.ignored_patterns,
+          })
+            .then((res) => setMentionFiles({ root: effectiveWs, entries: res.entries }))
+            .catch(() => {});
+        }
       }
+      setShowFilePicker(true);
     } else {
       setShowFilePicker(false);
     }
@@ -962,11 +979,22 @@ export function MainContent() {
 
   // Attach files dropped from the OS (file paths, not File objects).
   // Needed on Linux/WebKitGTK where native HTML5 drag events never fire.
-  const handleDroppedPaths = async (paths: string[]) => {
+  const handleDroppedPaths = async (droppedPaths: string[]) => {
+    let paths = droppedPaths;
     if (paths.length === 0) return;
-    // On macOS/Windows the native HTML5 onDrop already attached these files,
-    // so skip to avoid duplicates.
-    if (!isLinux()) return;
+    const ws = (
+      activeConversation?.workspace_path ||
+      activeProject?.folders?.[0]?.path ||
+      activeWorkspace ||
+      ''
+    ).replace(/\/+$/, '');
+    const inWs = ws ? paths.filter((p) => p === ws || p.startsWith(`${ws}/`)) : [];
+    if (inWs.length > 0) {
+      const sep = input && !/\s$/.test(input) ? ' ' : '';
+      setInput(`${input}${sep}${inWs.map((p) => `@${p}`).join(' ')} `);
+      textareaRef.current?.focus();
+    }
+    paths = paths.filter((p) => !inWs.includes(p));
     const { readFile } = await import('../ipc/fs');
     const { basename } = await import('@tauri-apps/api/path');
     for (const p of paths) {
@@ -995,6 +1023,21 @@ export function MainContent() {
     }
   };
 
+  const droppedPathsRef = useRef(handleDroppedPaths);
+  droppedPathsRef.current = handleDroppedPaths;
+  const composerFormRef = useRef<HTMLFormElement>(null);
+
+  // A file dropped outside a drop target would make the webview navigate to it.
+  useEffect(() => {
+    const blockStrayDrop = (e: DragEvent) => e.preventDefault();
+    window.addEventListener('dragover', blockStrayDrop);
+    window.addEventListener('drop', blockStrayDrop);
+    return () => {
+      window.removeEventListener('dragover', blockStrayDrop);
+      window.removeEventListener('drop', blockStrayDrop);
+    };
+  }, []);
+
   // Listen for OS-level drag & drop forwarded from Rust (tauri://drag-*).
   // On Linux/WebKitGTK the native HTML5 onDrop never fires, so this is the
   // only path that delivers dropped files.
@@ -1006,10 +1049,19 @@ export function MainContent() {
     (async () => {
       const { listen } = await import('@tauri-apps/api/event');
       if (cancelled) return;
-      unlistenDrop = await listen<string[]>('tauri://drag-drop', (e) => {
-        const paths = e.payload ?? [];
-        if (paths.length > 0) void handleDroppedPaths(paths);
-      });
+      // Tauri 2 sends { paths, position }; older builds sent a bare array.
+      unlistenDrop = await listen<{ paths: string[]; position: { x: number; y: number } }>(
+        'tauri://drag-drop',
+        (e) => {
+          setDragActive(false);
+          const { paths, position } = e.payload ?? {};
+          if (!paths?.length || !position) return;
+          // shortcut: wry passes view coordinates through unscaled; verify on a HiDPI Linux host.
+          const hit = document.elementFromPoint(position.x, position.y);
+          if (!composerFormRef.current?.contains(hit)) return;
+          void droppedPathsRef.current(paths);
+        }
+      );
       unlistenLeave = await listen('tauri://drag-leave', () => {
         setDragActive(false);
       });
@@ -1944,12 +1996,15 @@ export function MainContent() {
               <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400">
                 Attach @ Context (Files, Folders, Conversations, Rules, MCP)
               </div>
-              {matchingMentions.map((item) => (
+              {matchingMentions.map((item, idx) => (
                 <button
                   key={`${item.category}:${item.value}`}
                   type="button"
+                  role="option"
+                  aria-selected={idx === Math.min(mentionSel, matchingMentions.length - 1)}
+                  onMouseEnter={() => setMentionSel(idx)}
                   onClick={() => insertFileMention(item)}
-                  className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-gray-800 flex items-center gap-2 text-xs text-gray-200"
+                  className={`w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-gray-800 flex items-center gap-2 text-xs text-gray-200 ${idx === Math.min(mentionSel, matchingMentions.length - 1) ? 'bg-gray-800' : ''}`}
                 >
                   <span className="px-1.5 py-0.5 text-[10px] rounded bg-gray-800 text-indigo-300 border border-gray-700 flex-shrink-0">
                     {item.category}
@@ -2020,6 +2075,7 @@ export function MainContent() {
           />
 
           <form
+            ref={composerFormRef}
             onSubmit={handleSendMessage}
             onDragOver={(e) => {
               e.preventDefault();
@@ -2032,7 +2088,13 @@ export function MainContent() {
             onDrop={(e) => {
               e.preventDefault();
               setDragActive(false);
-              handleFilesAttached(e.dataTransfer?.files || null);
+              const treePath = e.dataTransfer?.getData('application/x-supergravity-path');
+              if (treePath) {
+                setInput(`${input}${input && !/\s$/.test(input) ? ' ' : ''}@${treePath} `);
+                textareaRef.current?.focus();
+                return;
+              }
+              if (!isLinux()) handleFilesAttached(e.dataTransfer?.files || null);
             }}
             className={cn(
               'flex flex-col gap-2 bg-gray-950/90 border border-gray-800 rounded-xl p-3 focus-within:border-blue-500/70 transition-colors shadow-inner',
@@ -2097,6 +2159,24 @@ export function MainContent() {
                 }
               }}
               onKeyDown={(e) => {
+                if (showFilePicker && matchingMentions.length > 0) {
+                  const n = matchingMentions.length;
+                  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setMentionSel((prev) => (prev + (e.key === 'ArrowDown' ? 1 : n - 1)) % n);
+                    return;
+                  }
+                  if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+                    e.preventDefault();
+                    insertFileMention(matchingMentions[Math.min(mentionSel, n - 1)]);
+                    return;
+                  }
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setShowFilePicker(false);
+                    return;
+                  }
+                }
                 if (showSlashPicker && slashItems.length > 0) {
                   if (e.key === 'ArrowDown') {
                     e.preventDefault();

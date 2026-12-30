@@ -1156,7 +1156,7 @@ export function ArtifactPane() {
                       void fetchWorkspaceFiles(activeTreeRoot, false);
                     }
                   }}
-                  onError={(msg) => setPaneError(msg)}
+                  onError={setPaneError}
                   externalRefreshToken={treeRefreshToken}
                   revealFilePath={revealFilePath}
                   onRevealHandled={() => setRevealFilePath(null)}

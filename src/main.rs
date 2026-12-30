@@ -333,6 +333,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::kill_terminal,
             commands::terminal::log_frontend,
             commands::terminal::list_terminals,
+            commands::terminal::get_terminal_output,
             commands::terminal::focus_terminal_for_conversation,
             commands::terminal::clear_ui_focused_terminal,
             commands::terminal::respond_terminal_state,
@@ -531,34 +532,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             #[cfg(not(target_os = "linux"))]
             let _ = screenshot_path;
-
-            // Forward OS-level drag & drop events to the webview as tauri://drag-*
-            // events. On Linux (WebKitGTK) the native HTML5 dragover/drop events
-            // never reach the page, so the frontend listens for these instead.
-            #[cfg(desktop)]
-            if let Some(window) = app.get_webview_window("main") {
-                let win = window.clone();
-                window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::DragDrop(drag_event) = event {
-                        use tauri::DragDropEvent;
-                        match drag_event {
-                            DragDropEvent::Enter { paths, .. } => {
-                                let _ = win.emit_to("main", "tauri://drag-enter", paths);
-                            }
-                            DragDropEvent::Over { .. } => {
-                                let _ = win.emit_to("main", "tauri://drag-over", ());
-                            }
-                            DragDropEvent::Drop { paths, .. } => {
-                                let _ = win.emit_to("main", "tauri://drag-drop", paths);
-                            }
-                            DragDropEvent::Leave => {
-                                let _ = win.emit_to("main", "tauri://drag-leave", ());
-                            }
-                            _ => {}
-                        }
-                    }
-                });
-            }
 
             // System tray disabled - tauri-plugin-tray not available in v2
             // #[cfg(desktop)]

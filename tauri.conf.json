@@ -26,7 +26,8 @@
         "center": true,
         "focus": true,
         "visible": true,
-        "label": "main"
+        "label": "main",
+        "dragDropEnabled": false
       }
     ],
     "security": {

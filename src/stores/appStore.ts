@@ -237,6 +237,18 @@ function ensureSystemThemeListener() {
   }
 }
 
+// Survives a page reload (terminals do too) but not an app restart.
+const PANE_KEY = 'supergravity.auxPane';
+const savedPane: { open: boolean; tab: string } | null = (() => {
+  try {
+    return typeof sessionStorage === 'undefined'
+      ? null
+      : JSON.parse(sessionStorage.getItem(PANE_KEY) ?? 'null');
+  } catch {
+    return null;
+  }
+})();
+
 export const useAppStore = create<AppState>((set, get) => {
   ensureSystemThemeListener();
 
@@ -265,8 +277,8 @@ export const useAppStore = create<AppState>((set, get) => {
     commandPaletteOpen: false,
     settingsOpen: false,
     settingsTab: 'providers',
-    artifactPaneOpen: false,
-    artifactPaneTab: 'artifacts' as AuxTab,
+    artifactPaneOpen: savedPane?.open ?? false,
+    artifactPaneTab: (savedPane?.tab ?? 'artifacts') as AuxTab,
     activeArtifact: null,
     artifacts: [],
     theme: 'dark',
@@ -1278,3 +1290,10 @@ export const useAppStore = create<AppState>((set, get) => {
     },
   };
 });
+
+if (typeof sessionStorage !== 'undefined') {
+  useAppStore.subscribe((st, prev) => {
+    if (st.artifactPaneOpen === prev.artifactPaneOpen && st.artifactPaneTab === prev.artifactPaneTab) return;
+    sessionStorage.setItem(PANE_KEY, JSON.stringify({ open: st.artifactPaneOpen, tab: st.artifactPaneTab }));
+  });
+}

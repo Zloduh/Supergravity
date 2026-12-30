@@ -234,6 +234,14 @@ pub mod terminal {
     }
 
     #[tauri::command(rename_all = "snake_case")]
+    pub async fn get_terminal_output(
+        state: State<'_, AppState>,
+        terminal_id: String,
+    ) -> Result<Option<String>, String> {
+        Ok(state.terminal_manager.get_output(&terminal_id).await)
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
     pub async fn focus_terminal_for_conversation(
         state: State<'_, AppState>,
         terminal_id: String,

@@ -400,6 +400,14 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     set({ loading: true, error: null });
     try {
       const terminals = await terminalIpc.listTerminals();
+      // After a page reload the store is empty but the PTYs live on; replay their saved output.
+      const history = new Map<string, string>();
+      await Promise.all(
+        terminals.map(async (t) => {
+          const data = await terminalIpc.getTerminalOutput(t.id).catch(() => null);
+          if (data) history.set(t.id, data);
+        })
+      );
       set((state) => {
         const terminalIds = new Set(terminals.map((terminal) => terminal.id));
         const terminalOwners = new Map<string, string>();
@@ -416,6 +424,11 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
         const output = new Map(
           [...state.output].filter(([terminalId]) => terminalIds.has(terminalId))
         );
+        for (const [terminalId, data] of history) {
+          const live = output.get(terminalId) ?? '';
+          // Keep live output only if it already holds more than the snapshot.
+          if (!live || data.endsWith(live) || data.length >= live.length) output.set(terminalId, data);
+        }
         const outputTruncated = new Set(
           [...state.outputTruncated].filter((terminalId) => terminalIds.has(terminalId))
         );

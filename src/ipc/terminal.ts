@@ -65,6 +65,10 @@ export function listTerminals(): Promise<Terminal[]> {
   return safeInvoke<Terminal[]>('list_terminals');
 }
 
+export function getTerminalOutput(terminalId: string): Promise<string | null> {
+  return safeInvoke<string | null>('get_terminal_output', { terminal_id: terminalId });
+}
+
 export function focusTerminalForConversation(
   terminalId: string,
   conversationId: string

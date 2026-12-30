@@ -46,4 +46,10 @@ observation is not a universal claim.
 - **Done when:** An agent can arm a bounded background reflex that fires locally during LLM thinking, disarms automatically on the next `write_terminal` / `Watch` / human input / buffer exit, and is covered by Rust unit tests.
 - **Target:** Next co-op terminal milestone.
 
+### Context chips and multi-select "Add N to Chat"
+- **What:** Show workspace context as removable chips above the composer instead of inline `@path` text, and add tree multi-select with **Add N to Chat** (deduped).
+- **Why:** Deferred from the "Add to Chat" item (2026-12-30). The tree has no multi-select yet, and `@path` text plus the blue dot covered the core need.
+- **Done when:** Chips can be added and removed from every entry point, multi-select adds each file once, and helper tests pass.
+- **Target:** Unscheduled.
+
 (Entry 12 and Co-op Terminal Phases 1–4 shipped in `v0.1.25`; live `btop` binary capture remains to be verified on a host with `btop` installed. Embedded native browser shipped in `v0.1.29`; Windows/Linux backend verification remains pending on those hosts.)

@@ -8,6 +8,31 @@ All items through v0.1.40 have been released.
 
 ## Waiting for release
 
+### `@` picker finds nested workspace files
+- **Change:** The picker loads one recursive `listDir` (honors `ignored_patterns`), ranks by basename via `rankWorkspaceFiles` (`src/utils/chatContext.ts`), and supports ↑/↓, Enter/Tab and Esc.
+- **Evidence:** `tests/frontend/chatContext.test.ts`; Verified by the user in a macOS dev build (2026-12-30): `@MainCon` inserts `src/components/MainContent.tsx`.
+- **Target:** Next release.
+
+### Drag and drop into the composer
+- **Change:** Tree rows set `application/x-supergravity-path`, and a tree drop adds `@path`. The main window sets `dragDropEnabled: false` so HTML5 drops reach the page on macOS/Windows; `tauri.linux.conf.json` keeps the native handler on Linux. Removed the duplicate `tauri://drag-drop` forwarder in `src/main.rs`. Stray drops outside drop targets are blocked so the webview no longer opens the file.
+- **Evidence:** `tests/frontend/composerTreeDrop.test.ts`; Verified by the user in a macOS dev build (2026-12-30): Finder → composer attaches, tree → composer adds `@path`, tree → folder still moves, drops elsewhere do nothing. Linux and Windows not verified.
+- **Target:** Next release.
+
+### Workspace tree keeps expanded folders during chat updates
+- **Change:** `WorkspaceFileTree` holds `onError` in a ref so `loadDirectory` is stable and the root-reset effect runs only on a root change; `ArtifactPane` passes `setPaneError` directly.
+- **Evidence:** `tests/frontend/workspaceFileTreeReset.test.ts`; Verified by the user in a macOS dev build (2026-12-30): folders stay open while a reply streams.
+- **Target:** Next release.
+
+### "Add to Chat" from the workspace tree
+- **Change:** A hover icon and a right-click **Add to Chat / Remove from Chat** item toggle `@path` in the composer draft; a blue dot marks files mentioned in the draft. The context menu renders through a portal so it is no longer hidden.
+- **Evidence:** `toggleMention` / `isMentioned` tests in `tests/frontend/chatContext.test.ts`; Verified by the user in a macOS dev build (2026-12-30). Chips and multi-select are deferred to `BACKLOG.md`.
+- **Target:** Next release.
+
+### Terminals survive a page reload
+- **Change:** New `get_terminal_output` command; app startup calls `fetchTerminals`, which reattaches running PTYs and replays their saved output (last 250 KB). The right pane's open state and tab persist in `sessionStorage`. `.taurignore` stops frontend edits from restarting the dev app.
+- **Evidence:** `tests/frontend/terminalReattach.test.ts`, `tests/frontend/auxPanePersist.test.ts`, `cargo check`; Verified by the user in a macOS dev build (2026-12-30): terminal tab returns after **Reload**; dev log showed 0 app restarts after a `.ts` change.
+- **Target:** Next release.
+
 ### Live MCP dogfooding fixes (`MCP-1`, `MCP-2`, `MCP-4`, `MCP-5`, `MCP-6`)
 - **Change:**
   - `MCP-5`: `write_terminal` now fetches and returns the caller's requested `IncludeScreen` / `SinceFingerprint` / `Find` snapshot on `trigger_timeout` (including when `ForbidScreen` withholds `OnTimeout`) instead of returning the 1×2 cropped `Until:` probe snapshot.

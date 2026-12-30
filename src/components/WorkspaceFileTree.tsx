@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useAppStore } from '../stores/appStore';
+import { isMentioned, toggleMention } from '../utils/chatContext';
 import {
   ArrowLeft,
   ArrowRight,
@@ -14,6 +17,7 @@ import {
   FolderOpen,
   FolderPlus,
   FoldVertical,
+  MessageSquarePlus,
   MoveRight,
   Pencil,
   RefreshCw,
@@ -98,6 +102,11 @@ export function WorkspaceFileTree({
   onRevealHandled?: () => void;
 }) {
   const normRoot = activeRoot ? normalizePath(activeRoot) : '';
+  const composerDraft = useAppStore((st) => st.composerDraft);
+  const toggleInChat = (path: string) => {
+    const st = useAppStore.getState();
+    st.setComposerDraft(toggleMention(st.composerDraft, path));
+  };
 
   const [navHistory, setNavHistory] = useState<NavHistoryState>(() => createNavHistory(normRoot));
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set());
@@ -119,6 +128,10 @@ export function WorkspaceFileTree({
   const focusedDir =
     (navHistory.index >= 0 ? navHistory.stack[navHistory.index] : '') || normRoot;
 
+  // Parents often pass an inline onError; a ref keeps loadDirectory stable so the root-reset effect doesn't re-fire on every parent render.
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+
   const loadDirectory = useCallback(
     async (dirPath: string) => {
       const target = normalizePath(dirPath);
@@ -136,7 +149,7 @@ export function WorkspaceFileTree({
         const res = await fsIpc.listDir({ path: target, recursive: false });
         setDirCache((prev) => ({ ...prev, [target]: sortTreeEntries(res.entries) }));
       } catch (err) {
-        onError(formatTauriError(err));
+        onErrorRef.current(formatTauriError(err));
       } finally {
         setLoadingDirs((prev) => {
           const next = new Set(prev);
@@ -145,7 +158,7 @@ export function WorkspaceFileTree({
         });
       }
     },
-    [onError]
+    []
   );
 
   // Reset navigation state when workspace root changes.
@@ -599,6 +612,7 @@ export function WorkspaceFileTree({
                       setDraggedEntry(entry);
                       e.dataTransfer.effectAllowed = 'move';
                       e.dataTransfer.setData('text/plain', entry.path);
+                      e.dataTransfer.setData('application/x-supergravity-path', entry.path);
                     }}
                     onDragEnd={() => {
                       setDraggedEntry(null);
@@ -693,7 +707,28 @@ export function WorkspaceFileTree({
                       <FileText className="w-3.5 h-3.5 text-gray-400 flex-shrink-0" />
                     )}
                     <span className="truncate flex-1">{entry.name}</span>
+                    {!entry.is_dir && isMentioned(composerDraft, entry.path) && (
+                      <span
+                        className="w-1.5 h-1.5 rounded-full bg-blue-400 flex-shrink-0"
+                        title="In chat"
+                        aria-label="In chat"
+                      />
+                    )}
                     <span className="hidden group-hover:flex items-center gap-0.5 flex-shrink-0">
+                      {!entry.is_dir && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleInChat(entry.path);
+                          }}
+                          className="p-0.5 text-gray-500 hover:text-blue-300 hover:bg-gray-700 rounded"
+                          title={isMentioned(composerDraft, entry.path) ? 'Remove from Chat' : 'Add to Chat'}
+                          aria-label={`${isMentioned(composerDraft, entry.path) ? 'Remove' : 'Add'} ${entry.name} ${isMentioned(composerDraft, entry.path) ? 'from' : 'to'} chat`}
+                        >
+                          <MessageSquarePlus className="w-3 h-3" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={(e) => {
@@ -1001,7 +1036,8 @@ export function WorkspaceFileTree({
       </div>
 
       {/* Context menu */}
-      {contextMenu && (
+      {contextMenu &&
+        createPortal(
         <div
           role="menu"
           style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
@@ -1081,6 +1117,21 @@ export function WorkspaceFileTree({
             <Copy className="w-3.5 h-3.5 text-gray-400" />
             Duplicate
           </button>
+          {!contextMenu.entry.is_dir && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const p = contextMenu.entry.path;
+                setContextMenu(null);
+                toggleInChat(p);
+              }}
+              className="w-full flex items-center gap-2 px-2 py-1 rounded hover:bg-gray-800 text-left"
+            >
+              <MessageSquarePlus className="w-3.5 h-3.5 text-blue-400" />
+              {isMentioned(composerDraft, contextMenu.entry.path) ? 'Remove from Chat' : 'Add to Chat'}
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"
@@ -1104,7 +1155,8 @@ export function WorkspaceFileTree({
             <Trash2 className="w-3.5 h-3.5" />
             Delete
           </button>
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );
